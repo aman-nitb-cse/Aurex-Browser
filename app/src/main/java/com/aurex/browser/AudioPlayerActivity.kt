@@ -200,7 +200,7 @@ class AudioPlayerActivity : ComponentActivity() {
         ensureChannel()
         registerNotifReceiver()
         initMediaSession()
-        if (intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND) {
+        if (intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
             BrowserState.onExternalPlayerStarting()
         }
         loadFromIntent(intent)
@@ -225,20 +225,63 @@ class AudioPlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun extractExternalUris(i: Intent?): List<Uri> {
+        if (i == null) return emptyList()
+        val out = ArrayList<Uri>()
+        fun addUnique(u: Uri?) {
+            if (u != null && u !in out) out.add(u)
+        }
+        when (i.action) {
+            Intent.ACTION_VIEW -> {
+                addUnique(i.data)
+                i.clipData?.let { cd ->
+                    for (idx in 0 until cd.itemCount) addUnique(cd.getItemAt(idx)?.uri)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val stream: Uri? = if (Build.VERSION.SDK_INT >= 33) {
+                    i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    i.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                addUnique(stream)
+                i.clipData?.let { cd ->
+                    for (idx in 0 until cd.itemCount) addUnique(cd.getItemAt(idx)?.uri)
+                }
+                addUnique(i.data)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list: ArrayList<Uri>? = if (Build.VERSION.SDK_INT >= 33) {
+                    i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    i.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list?.forEach { addUnique(it) }
+                i.clipData?.let { cd ->
+                    for (idx in 0 until cd.itemCount) addUnique(cd.getItemAt(idx)?.uri)
+                }
+            }
+            else -> addUnique(i.data)
+        }
+        return out
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        val extUris = extractExternalUris(intent)
         val hasTarget = !intent.getStringExtra("path").isNullOrBlank() ||
             !intent.getStringExtra("url").isNullOrBlank() ||
-            intent.data != null ||
-            (intent.action == Intent.ACTION_SEND && intent.hasExtra(Intent.EXTRA_STREAM))
+            extUris.isNotEmpty()
         // Notification tap / bring-to-front carries no audio URI: keep the running player intact!
         if (!hasTarget) return
         val incomingUri = intent.getStringExtra("path")?.takeIf { it.isNotBlank() }?.let { Uri.fromFile(File(it)).toString() }
             ?: intent.getStringExtra("url")?.takeIf { it.isNotBlank() }
-            ?: intent.data?.toString()
+            ?: extUris.firstOrNull()?.toString()
         val curUri = queue.getOrNull(currentIndex)?.uri
-        if (!incomingUri.isNullOrBlank() && incomingUri == curUri) return
-        if (intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND) {
+        if (extUris.size <= 1 && !incomingUri.isNullOrBlank() && incomingUri == curUri) return
+        if (intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
             BrowserState.onExternalPlayerStarting()
         }
         setIntent(intent)
@@ -371,10 +414,8 @@ class AudioPlayerActivity : ComponentActivity() {
         errorText = null
         val pathExtra = i.getStringExtra("path")?.takeIf { it.isNotBlank() }
         val urlExtra = i.getStringExtra("url")?.takeIf { it.isNotBlank() }
-        val dataUri = i.data ?: if (i.action == Intent.ACTION_SEND) {
-            @Suppress("DEPRECATION")
-            i.getParcelableExtra(Intent.EXTRA_STREAM)
-        } else null
+        val extUris = extractExternalUris(i)
+        val dataUri = extUris.firstOrNull()
         val ua = i.getStringExtra("ua")
         val cookie = i.getStringExtra("cookie")
         val referer = i.getStringExtra("referer")
@@ -409,7 +450,8 @@ class AudioPlayerActivity : ComponentActivity() {
         val items = ArrayList<AudioTrackItem>()
         var startIdx = 0
 
-        if (primaryFile != null) {
+        val multiShared = extUris.size > 1 && pathExtra == null && urlExtra == null
+        if (!multiShared && primaryFile != null) {
             // Auto-discover all downloaded audio files in the same directory so Prev/Next & Queue work out of the box!
             val siblings = primaryFile.parentFile
                 ?.listFiles { f -> f.isFile && MediaTools.isAudioFile(f) && !f.name.startsWith(".") && f.length() > 1024L }
@@ -437,19 +479,75 @@ class AudioPlayerActivity : ComponentActivity() {
                     )
                 )
             }
+        } else if (extUris.size > 1 && urlExtra == null) {
+            // Multiple shared audio files (ACTION_SEND_MULTIPLE) -> build full playback queue!
+            for (u in extUris) {
+                val uStr = u.toString()
+                val localF = if (u.scheme.equals("file", true)) u.path?.let { File(it) }?.takeIf { it.isFile } else null
+                val cName = if (u.scheme.equals("content", true)) resolveContentName(u) else ""
+                val tName = localF?.nameWithoutExtension
+                    ?: cName.ifBlank { uStr.substringBefore('?').substringAfterLast('/').substringBeforeLast('.').ifBlank { "Audio" } }
+                val ext = localF?.extension?.uppercase(Locale.US)
+                    ?: cName.substringAfterLast('.', "").uppercase(Locale.US).takeIf { it.length in 2..5 }
+                    ?: uStr.substringBefore('?').substringAfterLast('.', "").uppercase(Locale.US).takeIf { it.length in 2..5 }
+                    ?: "AUDIO"
+                val dlHit = localF?.let { dlByPath[it.absolutePath] } ?: dlByName[tName.lowercase(Locale.US)]
+                items.add(
+                    AudioTrackItem(
+                        uri = uStr,
+                        title = tName,
+                        file = localF,
+                        formatTag = ext,
+                        sizeBytes = localF?.length() ?: 0L,
+                        sourceUrl = dlHit?.url.orEmpty()
+                    )
+                )
+            }
         } else {
             val targetUri = urlExtra ?: dataUri?.toString()
             if (targetUri.isNullOrBlank()) {
-                finish()
-                return
+                // Launched as Default Music App (`CATEGORY_APP_MUSIC`): load Aurex Downloads audio library if available!
+                val dlDir = getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                val savedAudio = dlDir
+                    ?.listFiles { f -> f.isFile && MediaTools.isAudioFile(f) && !f.name.startsWith(".") && f.length() > 1024L }
+                    ?.sortedByDescending { it.lastModified() }
+                    .orEmpty()
+                if (savedAudio.isNotEmpty()) {
+                    savedAudio.forEach { f ->
+                        val dlHit = dlByPath[f.absolutePath] ?: dlByName[f.name.lowercase(Locale.US)]
+                        items.add(
+                            AudioTrackItem(
+                                uri = Uri.fromFile(f).toString(),
+                                title = f.nameWithoutExtension.ifBlank { f.name },
+                                file = f,
+                                formatTag = f.extension.uppercase(Locale.US),
+                                sizeBytes = f.length(),
+                                sourceUrl = dlHit?.url.orEmpty()
+                            )
+                        )
+                    }
+                } else {
+                    runCatching {
+                        startActivity(
+                            Intent(this, MainActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                                .putExtra(MainActivity.EXTRA_OPEN, "downloads")
+                        )
+                    }
+                    finish()
+                    return
+                }
+            } else {
+                val name = givenTitle.ifBlank {
+                    if (contentDisp.isNotBlank()) contentDisp
+                    else targetUri.substringBefore('?').substringAfterLast('/').substringBeforeLast('.').ifBlank { "Audio" }
+                }
+                val ext = contentDisp.substringAfterLast('.', "").uppercase(Locale.US).takeIf { it.length in 2..5 }
+                    ?: targetUri.substringBefore('?').substringAfterLast('.', "").uppercase(Locale.US).takeIf { it.length in 2..5 }
+                    ?: "AUDIO"
+                val srcUrl = givenSourceUrl.ifBlank { matchedContentDl?.url.orEmpty() }
+                items.add(AudioTrackItem(uri = targetUri, title = name, file = null, formatTag = ext, sourceUrl = srcUrl))
             }
-            val name = givenTitle.ifBlank {
-                if (contentDisp.isNotBlank()) contentDisp
-                else targetUri.substringBefore('?').substringAfterLast('/').substringBeforeLast('.').ifBlank { "Audio" }
-            }
-            val ext = targetUri.substringBefore('?').substringAfterLast('.', "").uppercase(Locale.US).takeIf { it.length in 2..5 } ?: "AUDIO"
-            val srcUrl = givenSourceUrl.ifBlank { matchedContentDl?.url.orEmpty() }
-            items.add(AudioTrackItem(uri = targetUri, title = name, file = null, formatTag = ext, sourceUrl = srcUrl))
         }
 
         queue.clear()

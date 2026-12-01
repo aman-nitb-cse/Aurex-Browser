@@ -142,7 +142,8 @@ fun SafariButton(
     enabled: Boolean = true,
     accent: Boolean = false,
     badge: String? = null,
-    tint: Color? = null
+    tint: Color? = null,
+    onLongClick: (() -> Unit)? = null
 ) {
     val style = LocalGlassStyle.current
     val description = contentDescription
@@ -162,6 +163,7 @@ fun SafariButton(
         }
         GlowPress(
             onClick = onClick,
+            onLongClick = onLongClick,
             modifier = Modifier.fillMaxSize().then(bg),
             shape = CircleShape,
             enabled = enabled

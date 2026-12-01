@@ -265,7 +265,8 @@ fun GlassIconButton(
     filled: Boolean = true,
     accent: Boolean = false,
     enabled: Boolean = true,
-    badge: String? = null
+    badge: String? = null,
+    onLongClick: (() -> Unit)? = null
 ) {
     val style = LocalGlassStyle.current
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
@@ -276,6 +277,7 @@ fun GlassIconButton(
         }
         GlowPress(
             onClick = onClick,
+            onLongClick = onLongClick,
             modifier = Modifier.fillMaxSize().then(bg),
             shape = CircleShape,
             enabled = enabled,
@@ -820,6 +822,7 @@ fun GroupedRow(
     index: Int,
     count: Int,
     onClick: (() -> Unit)? = null,
+    onLongClick: (() -> Unit)? = null,
     dividerInset: Dp = 62.dp,
     content: @Composable RowScope.() -> Unit
 ) {
@@ -843,7 +846,13 @@ fun GroupedRow(
         Row(
             Modifier
                 .fillMaxWidth()
-                .then(if (onClick != null) Modifier.clickableHaptic(onClick = onClick) else Modifier)
+                .then(
+                when {
+                    onLongClick != null -> Modifier.tapOrHold(onTap = { onClick?.invoke() }, onHold = onLongClick)
+                    onClick != null -> Modifier.clickableHaptic(onClick = onClick)
+                    else -> Modifier
+                }
+            )
                 .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             content = content

@@ -39,7 +39,8 @@ internal object NetworkAdvisor {
         val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return true
         val net = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(net) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
     fun isMetered(ctx: Context): Boolean {
@@ -57,6 +58,8 @@ internal object NetworkAdvisor {
         val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return false
         val net = cm.activeNetwork ?: return true
         val caps = cm.getNetworkCapabilities(net) ?: return false
+        // VPN tun interfaces often report dummy low kernel link speeds (e.g. 100 kbps) even on fast Wi-Fi.
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
         val downKbps = caps.linkDownstreamBandwidthKbps
         return downKbps in 1..2_500
     }
@@ -74,13 +77,16 @@ internal object NetworkAdvisor {
         val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return "Unknown"
         val net = cm.activeNetwork ?: return "Offline"
         val caps = cm.getNetworkCapabilities(net) ?: return "Offline"
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return "Offline"
-        val transport = when {
+        val hasVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && !hasVpn) return "Offline"
+        val base = when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+            hasVpn -> "VPN"
             else -> "Online"
         }
+        val transport = if (hasVpn && base != "VPN") "$base · VPN" else base
         return when {
             isDataSaverOn(ctx) -> "$transport · Data Saver"
             isMetered(ctx) -> "$transport · Metered"

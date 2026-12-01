@@ -408,10 +408,14 @@ private fun appVersion(): String {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
-    // -1 = root list, 0..10 = a section (same numbering the old tabs used).
+    // -1 = root list, 0..19 = a section (same numbering the old tabs used).
     var page by remember { mutableIntStateOf(if (s.settingsTab in 1..PAGE_TITLES.lastIndex) s.settingsTab else -1) }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { s.settingsTab = 0 }
+    }
     var confirmClear by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
+    var showWallpaperEditor by remember { mutableStateOf(false) }
     // Search is the standard floating button (same as Downloads); results show while it holds a query.
     var query by remember { mutableStateOf("") }
     var pwQuery by remember { mutableStateOf("") }
@@ -457,7 +461,8 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                     onBack = { endSearch() },
                     open = { p -> endSearch(); go(p) },
                     onClearData = { confirmClear = true },
-                    onReset = { confirmReset = true }
+                    onReset = { confirmReset = true },
+                    onOpenWallpaper = { endSearch(); showWallpaperEditor = true }
                 )
             } else AnimatedContent(
                 targetState = page,
@@ -487,7 +492,7 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                     )
                     when (p) {
                         -1 -> SettingsRoot(s) { go(it) }
-                        0 -> AppearanceSettings(s)
+                        0 -> AppearanceSettings(s, onOpenWallpaper = { showWallpaperEditor = true })
                         1 -> ToolbarSettings(s)
                         2 -> SwipeSettings(s)
                         3 -> DownloadSettings(s)
@@ -560,6 +565,15 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
             onDismiss = { confirmReset = false }
         )
     }
+    if (showWallpaperEditor) {
+        WallpaperEditorModal(
+            onDismiss = { showWallpaperEditor = false },
+            onSaved = { msg ->
+                showWallpaperEditor = false
+                s.notify(msg)
+            }
+        )
+    }
     }
 }
 
@@ -575,7 +589,8 @@ private fun SettingsSearchView(
     onBack: () -> Unit,
     open: (Int) -> Unit,
     onClearData: () -> Unit,
-    onReset: () -> Unit
+    onReset: () -> Unit,
+    onOpenWallpaper: () -> Unit
 ) {
     val q = query.trim()
     Column(Modifier.fillMaxSize()) {
@@ -596,7 +611,7 @@ private fun SettingsSearchView(
                     SEARCH_PAGES.forEach { p ->
                         SearchSection(PAGE_TITLES[p], { open(p) }) {
                             when (p) {
-                                0 -> AppearanceSettings(s)
+                                0 -> AppearanceSettings(s, onOpenWallpaper = onOpenWallpaper)
                                 5 -> PrivacySettings(s, onClearData, open)
                                 3 -> DownloadSettings(s)
                                 4 -> MediaSettings(s)
@@ -759,7 +774,23 @@ private fun LanguageSettings(s: BrowserState, open: (Int) -> Unit) {
 private fun AppLanguageSettings() {
     val deviceSub = if (AppLang.deviceSupported()) AppLang.deviceName()
         else "English (${AppLang.deviceName()} unavailable)"
+    val activeCode = AppLang.ui
     SettingsScroll {
+        if (activeCode != "en") {
+            val dl = AppLang.packOf(activeCode)
+            val busy = dl.phase == LangPhase.QUEUED || dl.phase == LangPhase.DOWNLOADING || dl.phase == LangPhase.TRANSLATING
+            val statusVal = when (dl.phase) {
+                LangPhase.QUEUED -> "Waiting…"
+                LangPhase.DOWNLOADING -> "Downloading"
+                LangPhase.TRANSLATING -> "${(dl.progress * 100).toInt()}%"
+                else -> AppLang.nameOfUi()
+            }
+            SGroup(footer = "Re-translate using improved glossary & offline engine") {
+                act("Refresh translations", AppleIcons.Refresh, cBlue, value = statusVal) {
+                    if (!busy) AppLang.refreshPack(activeCode)
+                }
+            }
+        }
         SGroup(footer = "Downloads ~30 MB once per language for offline use.") {
             row(INSET, "Auto Device language") {
                 AppLangRow(AppLang.AUTO, "Auto", deviceSub)
@@ -960,8 +991,9 @@ private fun CreditsSettings(s: BrowserState, onClose: () -> Unit) {
 // ── Appearance ───────────────────────────────────────────────────────────────
 
 @Composable
-private fun AppearanceSettings(s: BrowserState) {
+private fun AppearanceSettings(s: BrowserState, onOpenWallpaper: () -> Unit) {
     val appCtx = androidx.compose.ui.platform.LocalContext.current
+    val hasWp = remember(StartWallpaper.version) { StartWallpaper.hasWallpaper(appCtx) }
     SettingsScroll {
         SGroup(header = "Theme") {
             seg("Theme", listOf("Auto", "Light", "Dark"), s.themeMode) { s.themeMode = it; s.save() }
@@ -982,9 +1014,20 @@ private fun AppearanceSettings(s: BrowserState) {
                 onChange = { s.textZoom = it.roundToInt() }, onFinish = { s.applySettings(); s.save() }
             )
         }
-        SGroup(header = "Start page") {
-            sw("Favorites", s.showHomeSites) { s.showHomeSites = it; s.save() }
-            sw("Recent sites", s.showRecent) { s.showRecent = it; s.save() }
+        SGroup(
+            header = "Start page",
+            footer = "Hold empty space on the home screen to shake and reposition bookmarks. Hold any item to edit or delete it."
+        ) {
+            act(
+                "Wallpaper",
+                AppleIcons.Image,
+                cTeal,
+                value = if (hasWp) "Custom" else "None"
+            ) { onOpenWallpaper() }
+            sw("Aurex header", s.showHomeBrand) { s.showHomeBrand = it; s.save() }
+            sw("Bookmarks", s.showHomeSites) { s.showHomeSites = it; s.save() }
+            sw("Frequently visited", s.showHomeFrequent) { s.showHomeFrequent = it; s.save() }
+            sw("Recent history", s.showRecent) { s.showRecent = it; s.save() }
         }
         SGroup(header = "Feel") {
             seg("Haptic feedback", listOf("Off", "Light", "Medium", "Strong"), s.hapticLevel) { lvl ->
@@ -1113,6 +1156,9 @@ private fun ToolbarSettings(s: BrowserState) {
                         s.autoHide = it; s.barVisible = true; s.save()
                     }
                 }
+            }
+            SGroup {
+                act("Reset toolbar", AppleIcons.Refresh, cGray) { s.resetToolbar() }
             }
         }
 
@@ -1441,11 +1487,17 @@ private fun SwipeSettings(s: BrowserState) {
             }
         }
         SGroup(header = "Press & hold") {
-            sw("Hold Tabs for new tab", s.holdTabsNewTab) {
+            sw("Hold Tabs for full manager", s.holdTabsNewTab, "Tap opens quick tray · hold opens full screen") {
                 s.holdTabsNewTab = it; s.save()
             }
             sw("Hold menu for Settings", s.holdMenuSettings) {
                 s.holdMenuSettings = it; s.save()
+            }
+            sw("Hold Bookmark for list", s.holdBookmarkList) {
+                s.holdBookmarkList = it; s.save()
+            }
+            sw("Hold + for Private tab", s.holdNewTabPrivate, "Opens incognito with keyboard ready") {
+                s.holdNewTabPrivate = it; s.save()
             }
         }
         SGroup(
@@ -1639,6 +1691,28 @@ private fun MediaSettings(s: BrowserState) {
     val curHostQ = remember(s.siteQualityVersion, curHost) { SiteQualityPrefs.forHost(ctx, curHost) }
 
     SettingsScroll {
+        SGroup(
+            header = "System integration",
+            footer = "Set Aurex as your default Video or Music player in Android Settings, or share any video/audio to play in Aurex."
+        ) {
+            act(
+                "Default video & audio player",
+                AppleIcons.PlayCircle,
+                cBlue,
+                value = "Android settings"
+            ) {
+                val intents = listOf(
+                    android.content.Intent(android.provider.Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+                    android.content.Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:${ctx.packageName}")
+                    )
+                )
+                for (itIntent in intents) {
+                    if (runCatching { ctx.startActivity(itIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) break
+                }
+            }
+        }
         SGroup(header = "Playback") {
             sw("Floating media button", s.mediaFab) {
                 s.mediaFab = it; s.save()
@@ -1989,9 +2063,16 @@ private fun GeneralSettings(s: BrowserState, onReset: () -> Unit) {
                 sw("Network-aware loading", s.networkAware, "Save mobile data & use offline cache") {
                     s.networkAware = it; s.save()
                 }
+                sw("Keep previous page on Back", s.keepBackPageLoaded, "Avoid reloading pages when going back") {
+                    s.keepBackPageLoaded = it; s.save()
+                }
                 sw("Desktop site", s.desktop) { s.toggleDesktop() }
             }
             SGroup(header = "Tabs") {
+                seg("Tabs position", listOf("Top", "Bottom"), if (s.tabsBottom) 1 else 0) { idx ->
+                    s.tabsBottom = (idx == 1)
+                    s.save()
+                }
                 seg("New tab opens", listOf("Start page", "Search", "Custom"), s.newTabBehavior) { m ->
                     s.newTabBehavior = m
                     s.save()

@@ -193,4 +193,11 @@ object AppleIcons {
     val SkipNext = icon("SkipNext") { f("M5.8 5.4v13.2a.8.8 0 0 0 1.25.66l8.75-6.6a.8.8 0 0 0 0-1.32l-8.75-6.6a.8.8 0 0 0-1.25.66z", rr(16.6f, 5f, 2.4f, 14f, 1.1f)) }
     val Shuffle = icon("Shuffle") { s("M17.5 4.5l3 3-3 3", "M3.5 16.5h3.2c1.6 0 2.9-.8 3.8-2.1l3.2-4.8c.9-1.3 2.2-2.1 3.8-2.1h3", "M17.5 13.5l3 3-3 3", "M3.5 7.5h3.2c1.2 0 2.2.5 3 1.4", "M13.8 14.8c.8 1.1 2 1.7 3.5 1.7h3.2") }
     val QueueMusic = icon("QueueMusic") { s("M4 6.5h11", "M4 11.5h11", "M4 16.5h7", "M18.5 17.5V9.5l3.5-1"); f(circ(16.5f, 17.5f, 2.2f)) }
+
+    val Link = icon("Link") { s("M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.2", "M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07L13.3 18.8") }
+    val RotateRight = icon("RotateRight") { s("M19 5v5h-5", "M18.6 10A7.5 7.5 0 1 0 19 14.5") }
+
+    val AddHome = icon("AddHome") { s(rr(4f, 4f, 16f, 16f, 4f), "M12 8.5v7M8.5 12h7") }
+
+    val Edit = icon("Edit") { s("M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4L16.5 3.5z") }
 }

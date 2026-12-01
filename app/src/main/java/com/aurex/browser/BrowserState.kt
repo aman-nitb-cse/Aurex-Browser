@@ -140,6 +140,8 @@ class Tab(val id: Int, val incognito: Boolean) {
     @Volatile var hasGoogleVideo: Boolean = false
     /** True while reloading after a Desktop/Mobile mode flip so HTTP cache is bypassed once and restored on finish. */
     var freshReloadOnce: Boolean = false
+    /** One-shot cached back navigation: restores normal cacheMode on next onPageFinished/Error. */
+    var restoreCacheOnFinish: Boolean = false
     /** Last playing video's intrinsic size and on-page bounds (0..1 fractions). */
     var videoWidth by mutableIntStateOf(0)
     var videoHeight by mutableIntStateOf(0)
@@ -230,9 +232,13 @@ val TAB_GROUP_COLORS = listOf(
 
 val TAB_GROUP_ICONS = listOf("folder", "work", "star", "video", "code", "book", "news", "search")
 
-data class Bookmark(val url: String, val title: String, val time: Long, val folder: String = "")
-data class HistoryEntry(val url: String, val title: String, val time: Long)
+data class Bookmark(val url: String, val title: String, val time: Long)
+private val historyEntryIdSeq = java.util.concurrent.atomic.AtomicInteger(1)
+data class HistoryEntry(val url: String, val title: String, val time: Long) {
+    val id: Int = historyEntryIdSeq.getAndIncrement()
+}
 data class ScreenshotData(val bitmap: Bitmap, val fullPage: Boolean, val title: String, val screens: Float = 1f)
+data class HomeShortcutPrompt(val url: String, val defaultLabel: String, val favicon: Bitmap?)
 data class Snack(val id: Long, val text: String)
 data class JsDialogState(
     val title: String,
@@ -268,11 +274,10 @@ enum class MenuAction(val id: String, val label: String) {
     DARKSITE("darksite", "Dark mode"),
     READER("reader", "Reader mode"),
     TTS("tts", "Read aloud"),
-    SAVE_OFFLINE("offline", "Save offline"),
-    OFFLINE_PAGES("offline_list", "Offline pages"),
     PASSWORDS("passwords", "Passwords"),
     PRINT("print", "Print / PDF"),
     SPLIT("split", "Split screen"),
+    ADD_HOME("add_home", "Add to home screen"),
     SCREENSHOT("screenshot", "Long screenshot"),
     SETTINGS("settings", "Settings");
 
@@ -282,7 +287,7 @@ enum class MenuAction(val id: String, val label: String) {
     }
 }
 
-const val DEFAULT_TOOLBAR_ITEMS = "download,tabs"
+const val DEFAULT_TOOLBAR_ITEMS = "newtab,tabs,download"
 
 /**
  * Sites Aurex leaves completely alone: no injected scripts (document-start or later), no ad /
@@ -309,6 +314,15 @@ private val HANDS_OFF_DOMAINS = arrayOf(
     "meta.com", "threads.net", "threads.com", "messenger.com"
 )
 private val META_CDN_DOMAINS = arrayOf("instagram.com", "instagr.am", "cdninstagram.com", "fbcdn.net")
+private val TRUSTED_DOWNLOAD_DOMAINS = arrayOf(
+    "github.com", "githubusercontent.com", "githubassets.com",
+    "gitlab.com", "codeberg.org", "bitbucket.org",
+    "f-droid.org", "izzysoft.de", "apkmirror.com", "apkpure.com", "apkpure.net",
+    "uptodown.com", "sourceforge.net", "orionstore.in", "openapk.net",
+    "drive.google.com", "googleusercontent.com", "dropbox.com", "dropboxusercontent.com",
+    "mediafire.com", "mega.nz", "telegram.org", "t.me", "whatsapp.com"
+)
+private fun isTrustedDownloadHost(hostOrUrl: String?): Boolean = hostMatches(hostOrUrl, TRUSTED_DOWNLOAD_DOMAINS)
 
 private fun hostMatches(urlOrHost: String?, domains: Array<String>): Boolean {
     if (urlOrHost.isNullOrBlank()) return false
@@ -500,15 +514,15 @@ var XHR=XMLHttpRequest.prototype;
 var open0=XHR.open,send0=XHR.send;
 XHR.open=function(method,url){this.__lqUrl=url;return open0.apply(this,arguments);};
 XHR.send=function(){
-var self=this,url=self.__lqUrl||'';
+var self=this,url=String(self.__lqUrl||'');
 var isYt=/youtube\.com\/(get_video_info|youtubei\/v1\/player)/i.test(url);
 var isIg=/instagram\.com\/(api\/v1\/media|graphql\/query)/i.test(url);
-if(isYt||isIg){
-var orig=self.onreadystatechange;
-self.onreadystatechange=function(){
-if(self.readyState===4){
+if((isYt||isIg)&&self.addEventListener){
+self.addEventListener('load',function(){
 try{
+if(self.responseType&&self.responseType!=='text')return;
 var body=self.responseText;
+if(!body)return;
 if(isYt){
 try{var j=JSON.parse(body);var sd=j&&j.streamingData;
 if(sd){(sd.formats||[]).concat(sd.adaptiveFormats||[]).forEach(function(f){if(f&&f.url)send(f.url);});
@@ -522,9 +536,7 @@ if(isIg){
 try{body.replace(/"video_url":"([^"]+)"/g,function(m,u){send(decodeURIComponent(u));});}catch(e){}
 }
 }catch(ex){}
-if(orig)orig.call(self);
-} else {if(orig)orig.call(self);}
-};
+});
 }
 return send0.apply(this,arguments);
 };
@@ -540,14 +552,18 @@ var isIg=/instagram\.com\/(api\/v1\/media|graphql\/query)/i.test(url);
 var p=origFetch.apply(this,arguments);
 if(isYt||isIg){
 p.then(function(resp){
-var clone=resp.clone();
-clone.text().then(function(body){
+try{
+if(!resp||!resp.ok)return;
+var ct=(resp.headers&&resp.headers.get('content-type'))||'';
+if(ct.indexOf('json')<0)return;
+resp.clone().text().then(function(body){
 if(isYt){try{var j=JSON.parse(body);var sd=j&&j.streamingData;
 if(sd){(sd.formats||[]).concat(sd.adaptiveFormats||[]).forEach(function(f){if(f&&f.url)send(f.url);});
 if(sd.hlsManifestUrl)send(sd.hlsManifestUrl);}
 }catch(e){}}
 if(isIg){try{body.replace(/"video_url":"([^"]+)"/g,function(m,u){send(decodeURIComponent(u));});}catch(e){}}
 }).catch(function(){});
+}catch(e){}
 }).catch(function(){});
 }
 return p;
@@ -3335,6 +3351,12 @@ class BrowserState(private val act: Activity) {
     val savedSessions = mutableStateListOf<SavedSession>()
     /** 0 = Grid, 1 = Vertical List */
     var tabViewMode by mutableIntStateOf(prefs.getInt("tabViewMode", 0).coerceIn(0, 1))
+    /** Place Tabs switcher header & newest tabs at the bottom for easy one-hand reach. */
+    var tabsBottom by mutableStateOf(prefs.getBoolean("tabsBottom", false))
+    /** Quick Tab Tray layout: false = Soul-style compact vertical list, true = horizontal cards. */
+    var quickTabCards by mutableStateOf(prefs.getBoolean("quickTabCards", false))
+    /** Prefer cached page when pressing Back so already-loaded pages don't reload unnecessarily. */
+    var keepBackPageLoaded by mutableStateOf(prefs.getBoolean("keepBackPage", true))
     /** Auto-close inactive normal tabs after N days (0 = Off, 1, 7, 30). */
     var autoCloseTabsDays by mutableIntStateOf(prefs.getInt("autoCloseTabsDays", 0))
     /** In-app split-screen secondary tab id (-1 = off). */
@@ -3382,7 +3404,6 @@ class BrowserState(private val act: Activity) {
     val focusedTab: Tab?
         get() = if (splitFocusSecondary) splitSecondaryTab ?: tabs.getOrNull(current) else tabs.getOrNull(current)
 
-    internal val readingList = ReadingListStore(act.applicationContext)
     internal val tts = PageTts(act.applicationContext)
     val downloads: DownloadManager =
         (act.application as? AurexApp)?.downloads ?: DownloadManager(act)
@@ -3439,6 +3460,7 @@ class BrowserState(private val act: Activity) {
         screenshot = null
         linkMenu = null
         siteSecurityTab = null
+        homeShortcutPrompt = null
         pendingPasswordSave = null
         autofillBanner = null
         quickVaultTabId = null
@@ -3655,6 +3677,10 @@ class BrowserState(private val act: Activity) {
     var holdTabsNewTab by mutableStateOf(prefs.getBoolean("holdTabsNew", true))
     /** Press and hold the three-dot menu button on the toolbar: Settings opens. */
     var holdMenuSettings by mutableStateOf(prefs.getBoolean("holdMenuSettings", true))
+    /** Press and hold the Bookmark button on the toolbar to open the Bookmarks list. */
+    var holdBookmarkList by mutableStateOf(prefs.getBoolean("holdBookmarkList", true))
+    /** Press and hold the + (New tab) button to open a Private tab with the keyboard ready. */
+    var holdNewTabPrivate by mutableStateOf(prefs.getBoolean("holdNewTabPrivate", true))
     /** Tab that should start in address-bar edit mode (keyboard up) the moment it is shown; -1 = none. */
     var editTabId by mutableIntStateOf(-1)
 
@@ -3696,7 +3722,9 @@ class BrowserState(private val act: Activity) {
             true
         } else prefs.getBoolean("autoplay", true)
     })
+    var showHomeBrand by mutableStateOf(prefs.getBoolean("homeBrand", true))
     var showHomeSites by mutableStateOf(prefs.getBoolean("homeSites", true))
+    var showHomeFrequent by mutableStateOf(prefs.getBoolean("homeFrequent", true))
     var showRecent by mutableStateOf(prefs.getBoolean("homeRecent", true))
     /** Optional Compact Interface: slimmer toolbar & tighter Start Page density. */
     var compactUi by mutableStateOf(prefs.getBoolean("compactUi", false))
@@ -3715,20 +3743,18 @@ class BrowserState(private val act: Activity) {
     var jsDialog by mutableStateOf<JsDialogState?>(null)
     var linkMenu by mutableStateOf<LinkContextMenuState?>(null)
     var siteSecurityTab by mutableStateOf<Tab?>(null)
+    var homeShortcutPrompt by mutableStateOf<HomeShortcutPrompt?>(null)
     var pendingPasswordSave by mutableStateOf<PendingPasswordPrompt?>(null)
     var autofillBanner by mutableStateOf<AutofillBannerState?>(null)
     /** Non-null when the user taps "Vault" on the floating Autofill Bar to pick any saved login manually. */
     var quickVaultTabId by mutableStateOf<Int?>(null)
-    /** Opens Bookmarks panel directly on Offline tab (1) when tapped from Menu -> Offline pages or Start Page. */
-    var bookmarksInitialTab by mutableIntStateOf(0)
-    /** Maps local `.mht` archive paths to clean human titles for the address pill. */
-    internal val offlineTitleMap = HashMap<String, String>()
     private var lastPassUnlockAt = 0L
     var securityWarning by mutableStateOf<SecurityWarningState?>(null)
     var sitePermissionPrompt by mutableStateOf<SitePermissionPrompt?>(null)
     var isDefaultBrowser by mutableStateOf(false)
 
     val bookmarks = mutableStateListOf<Bookmark>()
+    val privateBookmarks = mutableStateListOf<Bookmark>()
     val history = mutableStateListOf<HistoryEntry>()
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -3791,6 +3817,7 @@ class BrowserState(private val act: Activity) {
             "m.vk.com", "m.ok.ru", "m.soundcloud.com", "m.vimeo.com", "m.reddit.com"
         )
         private val EMPTY_BYTES = ByteArray(0)
+    private val EMPTY_JSON_BYTES = "{}".toByteArray()
         /** 1x1 transparent poster prevents Chromium's giant stretched grey play-triangle placeholder in fullscreen/PiP. */
 private val DEFAULT_VIDEO_POSTER: Bitmap by lazy { Bitmap.createBitmap(16, 16, Bitmap.Config.RGB_565).apply { eraseColor(android.graphics.Color.BLACK) } }
 private val EMPTY_GIF = byteArrayOf(
@@ -3821,7 +3848,15 @@ private val EMPTY_GIF = byteArrayOf(
     private fun loadToolbarItems(): List<String> {
         val valid = TOOLBAR_ACTIONS.map { it.first }.filter { it != "menu" }.toSet()
         val stored = prefs.getString("toolbarItems", null)
-            ?: return DEFAULT_TOOLBAR_ITEMS.split(',')
+        // One-time upgrade for users still on the previous untouched default ("download,tabs")
+        if (!prefs.getBoolean("tbDefaultV3", false)) {
+            prefs.edit().putBoolean("tbDefaultV3", true).apply()
+            if (stored == null || (stored == "download,tabs" && prefs.getInt("toolbarLeft", 0) == 0)) {
+                prefs.edit().putString("toolbarItems", DEFAULT_TOOLBAR_ITEMS).apply()
+                return DEFAULT_TOOLBAR_ITEMS.split(',')
+            }
+        }
+        if (stored == null) return DEFAULT_TOOLBAR_ITEMS.split(',')
         // An explicitly empty value stays empty — the user removed every control.
         return stored.split(',').map { it.trim() }
             .filter { it.isNotBlank() && it != "menu" && it in valid }
@@ -3883,6 +3918,15 @@ private val EMPTY_GIF = byteArrayOf(
         save()
     }
 
+    fun resetToolbar() {
+        toolbarItems = DEFAULT_TOOLBAR_ITEMS.split(',')
+        toolbarLeft = 0
+        toolbarTop = -1
+        barVisible = true
+        save()
+        notify("Toolbar reset")
+    }
+
     private fun loadMenu() {
         val raw = prefs.getString("menuPinned", null)
         val ids = raw?.split(',')?.map { it.trim() }?.filter { MenuAction.byId(it) != null }
@@ -3915,25 +3959,52 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     // ── Persistence ──────────────────────────────────────────────────────────
+    private fun parseBookmarksRaw(raw: String): ArrayList<Bookmark> {
+        val out = ArrayList<Bookmark>()
+        raw.lines().forEach { line ->
+            if (line.contains('\t')) {
+                val p = line.split('\t', limit = 3)
+                if (p[0].isNotBlank()) {
+                    val title = Uri.decode(p.getOrElse(1) { p[0] })
+                    out.add(Bookmark(p[0], title, 0L))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun encodeBookmarks(list: List<Bookmark>): String =
+        list.joinToString("\n") { it.url + "\t" + Uri.encode(it.title) }
+
+    private fun seedInitialBookmarksIfNeeded(rawBm: String) {
+        if (prefs.getBoolean("bmSeeded_v1", false)) return
+        prefs.edit().putBoolean("bmSeeded_v1", true).apply()
+        if (rawBm.isNotBlank() || bookmarks.isNotEmpty()) return
+        val now = System.currentTimeMillis()
+        listOf(
+            Bookmark("https://www.google.com", "Google", now),
+            Bookmark("https://youtube.com", "YouTube", now),
+            Bookmark("https://www.wikipedia.org", "Wikipedia", now),
+            Bookmark("https://github.com", "GitHub", now),
+            Bookmark("https://www.reddit.com", "Reddit", now),
+            Bookmark("https://chatgpt.com", "ChatGPT", now)
+        ).forEach { bookmarks.add(it) }
+        bookmarksDirty = true
+    }
+
     private fun loadLibrary() {
         val rawBm = prefs.getString("bookmarks", "").orEmpty()
+        val rawPrivBm = prefs.getString("privateBookmarks", "").orEmpty()
         val rawHist = prefs.getString("history", "").orEmpty()
-        if (rawBm.isEmpty() && rawHist.isEmpty()) {
+        seedInitialBookmarksIfNeeded(rawBm)
+        if (rawBm.isEmpty() && rawPrivBm.isEmpty() && rawHist.isEmpty()) {
             libraryLoaded = true
+            if (bookmarksDirty) save()
             return
         }
         Thread({
-            val parsedBm = ArrayList<Bookmark>()
-            rawBm.lines().forEach { line ->
-                if (line.contains('\t')) {
-                    val p = line.split('\t', limit = 3)
-                    if (p[0].isNotBlank()) {
-                        val title = Uri.decode(p.getOrElse(1) { p[0] })
-                        val folder = if (p.size >= 3) Uri.decode(p[2]) else ""
-                        parsedBm.add(Bookmark(p[0], title, 0L, folder))
-                    }
-                }
-            }
+            val parsedBm = parseBookmarksRaw(rawBm)
+            val parsedPrivBm = parseBookmarksRaw(rawPrivBm)
             val parsedHist = ArrayList<HistoryEntry>()
             rawHist.lines().forEach { line ->
                 val p = line.split('\t', limit = 3)
@@ -3947,12 +4018,16 @@ private val EMPTY_GIF = byteArrayOf(
                     val existing = bookmarks.map { it.url }.toHashSet()
                     parsedBm.forEach { if (it.url !in existing) bookmarks.add(it) }
                 }
+                if (parsedPrivBm.isNotEmpty()) {
+                    val existing = privateBookmarks.map { it.url }.toHashSet()
+                    parsedPrivBm.forEach { if (it.url !in existing) privateBookmarks.add(it) }
+                }
                 if (parsedHist.isNotEmpty() && !historyClearedEarly) {
                     val existing = history.map { it.url }.toHashSet()
                     parsedHist.forEach { if (it.url !in existing && history.size < 400) history.add(it) }
                 }
                 libraryLoaded = true
-                if (bookmarksDirty || historyDirty) save()
+                if (bookmarksDirty || privateBookmarksDirty || historyDirty) save()
             }
         }, "aurex-library-load").apply { isDaemon = true; start() }
     }
@@ -3960,6 +4035,7 @@ private val EMPTY_GIF = byteArrayOf(
     private var libraryLoaded = false
     private var historyClearedEarly = false
     private var bookmarksDirty = false
+    private var privateBookmarksDirty = false
     private var historyDirty = false
 
     fun save() {
@@ -4001,7 +4077,7 @@ private val EMPTY_GIF = byteArrayOf(
             .putBoolean("desktop", desktop).putBoolean("js", jsEnabled)
             .putBoolean("noimg", blockImages).putInt("engine", engine)
             .putBoolean("autoplay", autoplay)
-            .putBoolean("homeSites", showHomeSites).putBoolean("homeRecent", showRecent).remove("homeGreeting").remove("homePrivacy").remove("homeActions").remove("homeWallpaper").putBoolean("compactUi", compactUi).putInt("newTabBehavior", newTabBehavior).putString("newTabCustomUrl", newTabCustomUrl)
+            .putBoolean("homeBrand", showHomeBrand).putBoolean("homeSites", showHomeSites).putBoolean("homeFrequent", showHomeFrequent).putBoolean("homeRecent", showRecent).remove("homeOffline").remove("homeGreeting").remove("homePrivacy").remove("homeActions").remove("homeWallpaper").putBoolean("compactUi", compactUi).putInt("newTabBehavior", newTabBehavior).putString("newTabCustomUrl", newTabCustomUrl)
             .putBoolean("media", mediaPlayerEnabled)
             .putBoolean("swipeTabClose", swipeTabClose)
             .putBoolean("swipeDownloadDelete", swipeDownloadDelete).putBoolean("dlAlwaysBest", alwaysBestQuality).putBoolean("dlDeleteLocalFile", deleteLocalFiles)
@@ -4011,14 +4087,21 @@ private val EMPTY_GIF = byteArrayOf(
             .putBoolean("swipeLibraryActions", swipeLibraryActions)
             .putBoolean("swipeEdgeBack", swipeEdgeBack)
             .putBoolean("pullToRefresh", pullToRefresh)
-            .putBoolean("holdTabsNew", holdTabsNewTab).putBoolean("holdMenuSettings", holdMenuSettings)
+            .putBoolean("holdTabsNew", holdTabsNewTab).putBoolean("holdMenuSettings", holdMenuSettings).putBoolean("holdBookmarkList", holdBookmarkList).putBoolean("holdNewTabPrivate", holdNewTabPrivate)
             .putInt("tabViewMode", tabViewMode)
+            .putBoolean("tabsBottom", tabsBottom)
+            .putBoolean("quickTabCards", quickTabCards)
+            .putBoolean("keepBackPage", keepBackPageLoaded)
             .putInt("autoCloseTabsDays", autoCloseTabsDays)
             .putFloat("splitRatio", splitRatio.coerceIn(0.25f, 0.75f))
             .putFloat("miniPipWidthFrac", miniPipWidthFrac.coerceIn(0f, 1f))
         if (bookmarksDirty && libraryLoaded) {
             bookmarksDirty = false
-            ed.putString("bookmarks", bookmarks.joinToString("\n") { it.url + "\t" + Uri.encode(it.title) + if (it.folder.isNotEmpty()) "\t" + Uri.encode(it.folder) else "" })
+            ed.putString("bookmarks", encodeBookmarks(bookmarks))
+        }
+        if (privateBookmarksDirty && libraryLoaded) {
+            privateBookmarksDirty = false
+            ed.putString("privateBookmarks", encodeBookmarks(privateBookmarks))
         }
         if (historyDirty && (libraryLoaded || historyClearedEarly)) {
             historyDirty = false
@@ -4045,12 +4128,35 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
+    /** Count of tabs in the given mode (Normal and Private are treated as strictly separate spaces). */
+    fun modeTabCount(incognito: Boolean): Int = tabs.count { it.incognito == incognito }
+
+    /**
+     * Returns the index of the next (`delta > 0`) or previous (`delta < 0`) tab strictly within
+     * the SAME mode as the active tab (Normal <-> Normal, Private <-> Private), or `-1` if <= 1 tab in that mode.
+     */
+    fun adjacentModeTabIndex(delta: Int): Int {
+        val cur = tabs.getOrNull(current) ?: return -1
+        val sameMode = tabs.indices.filter { tabs[it].incognito == cur.incognito }
+        if (sameMode.size <= 1) return -1
+        val pos = sameMode.indexOf(current)
+        if (pos < 0) return -1
+        val step = if (delta >= 0) 1 else -1
+        return sameMode[(pos + step + sameMode.size) % sameMode.size]
+    }
+
+    /** Returns the adjacent tab strictly within the active tab's mode (Normal or Private), or null if none. */
+    fun adjacentModeTab(delta: Int): Tab? {
+        val idx = adjacentModeTabIndex(delta)
+        return if (idx in tabs.indices) tabs[idx] else null
+    }
+
     // Silent on purpose: the address pill's dots and the card animation already
     // show where you landed, and a snackbar popping up after every swipe read as a blink.
     fun switchToNextTab() {
-        if (tabs.size > 1) {
+        val nextIdx = adjacentModeTabIndex(+1)
+        if (nextIdx >= 0 && nextIdx != current) {
             val from = tabs.getOrNull(current)
-            val nextIdx = (current + 1) % tabs.size
             autoMiniPipOnLeave(from, tabs.getOrNull(nextIdx))
             current = nextIdx
             onActiveTabChanged()
@@ -4058,9 +4164,9 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     fun switchToPrevTab() {
-        if (tabs.size > 1) {
+        val prevIdx = adjacentModeTabIndex(-1)
+        if (prevIdx >= 0 && prevIdx != current) {
             val from = tabs.getOrNull(current)
-            val prevIdx = (current - 1 + tabs.size) % tabs.size
             autoMiniPipOnLeave(from, tabs.getOrNull(prevIdx))
             current = prevIdx
             onActiveTabChanged()
@@ -4888,10 +4994,32 @@ private val EMPTY_GIF = byteArrayOf(
             current = if (secIdx >= 0) secIdx else 0
             splitTabId = -1
             splitFocusSecondary = false
+        } else if (wasCurrent) {
+            // Keep Normal and Private tabs strictly separated on close:
+            // - Closing a Normal tab stays in Normal tabs (if it was the last Normal tab, opens a fresh Normal tab).
+            // - Closing a Private tab stays in Private tabs (returns to Normal only when no Private tabs remain).
+            val opener = if (t.openerId >= 0) tabs.indexOfFirst { it.id == t.openerId && it.incognito == t.incognito } else -1
+            val sameModeIndices = tabs.indices.filter { tabs[it].incognito == t.incognito }
+            if (opener >= 0) {
+                current = opener
+            } else if (sameModeIndices.isNotEmpty()) {
+                current = sameModeIndices.lastOrNull { it < index } ?: sameModeIndices.first()
+            } else if (!t.incognito) {
+                // Closed the last Normal tab while Private tabs exist -> create a fresh Normal Start Page!
+                current = 0
+                newTab("", incognito = false, defer = false, select = true)
+            } else {
+                // Closed the last Private tab -> return cleanly to Normal tabs & re-lock Private session
+                privateUnlocked = false
+                val normalIdx = tabs.indexOfLast { !it.incognito }
+                if (normalIdx >= 0) current = normalIdx else newTab("", incognito = false, defer = false, select = true)
+            }
+            if (tabs.getOrNull(current)?.id == splitTabId) {
+                splitTabId = -1
+                splitFocusSecondary = false
+            }
         } else {
-            val opener = if (wasCurrent && t.openerId >= 0) tabs.indexOfFirst { it.id == t.openerId } else -1
             current = when {
-                opener >= 0 -> opener
                 current > index -> current - 1
                 current >= tabs.size -> tabs.lastIndex
                 else -> current
@@ -5144,6 +5272,12 @@ private val EMPTY_GIF = byteArrayOf(
         }
         saveSession()
         notify("Tab restored")
+    }
+
+    fun removeClosedTab(entry: ClosedTab) {
+        if (recentlyClosed.remove(entry)) {
+            saveTabMeta()
+        }
     }
 
     fun clearRecentlyClosed() {
@@ -6115,11 +6249,36 @@ private val EMPTY_GIF = byteArrayOf(
      *  2. a tab a page opened (new window, redirect) is closed and the page that opened it comes back,
      *  3. the first page of an ordinary tab returns to the start screen (history wiped, so Back does not bounce back into it).
      */
+    /** Cancels active webpage loading cleanly (called when pressing Back while a page is still loading). */
+    fun stopLoading(tab: Tab) {
+        runCatching { tab.web?.stopLoading() }
+        tab.progress = 1f
+        barVisible = true
+    }
+
     fun navigateBack(tab: Tab) {
         tab.error = null
         val w = tab.web
         val steps = realBackSteps(tab)
         if (w != null && steps > 0) {
+            if (keepBackPageLoaded && !tab.incognito) {
+                tab.restoreCacheOnFinish = true
+                runCatching { w.settings.cacheMode = WebSettings.LOAD_CACHE_ELSE_NETWORK }
+                // SPA back-navigation (e.g. YouTube Shorts popstate) never fires onPageFinished:
+                // restore default cache mode automatically so API fetches never stick on stale cache!
+                w.postDelayed({
+                    if (tab.restoreCacheOnFinish) {
+                        tab.restoreCacheOnFinish = false
+                        runCatching {
+                            w.settings.cacheMode = when {
+                                tab.incognito -> WebSettings.LOAD_NO_CACHE
+                                networkAware && !NetworkAdvisor.isOnline(act) -> WebSettings.LOAD_CACHE_ELSE_NETWORK
+                                else -> WebSettings.LOAD_DEFAULT
+                            }
+                        }
+                    }
+                }, 1_800L)
+            }
             if (steps == 1) w.goBack() else w.goBackOrForward(-steps)
             barVisible = true
             return
@@ -6373,37 +6532,6 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
-    fun saveForOffline(tab: Tab) {
-        val w = tab.web
-        if (w == null || tab.isHome || !tab.url.startsWith("http", true)) {
-            notify("Open a webpage first to save offline")
-            return
-        }
-        readingList.saveWebView(w, tab.url, tab.title) { ok ->
-            act.runOnUiThread {
-                notify(if (ok) "Saved offline · Open in Menu → Offline pages" else "Could not save page offline")
-            }
-        }
-    }
-
-    fun openReadingItem(tab: Tab?, item: ReadingItem) {
-        val t = tab ?: newTab("", incognito = false, defer = false, select = true)
-        if (item.exists()) {
-            val fileUrl = "file://" + item.archivePath
-            offlineTitleMap[fileUrl] = item.title
-            t.title = item.title
-            load(t, fileUrl)
-            notify("Opened offline copy")
-        } else {
-            load(t, item.url)
-        }
-    }
-
-    fun offlineTitleFor(url: String): String? {
-        if (!url.startsWith("file://", true) || !url.endsWith(".mht", true)) return null
-        return offlineTitleMap[url] ?: readingList.items.firstOrNull { "file://" + it.archivePath == url }?.title
-    }
-
     fun printOrExportPdf(tab: Tab) {
         val w = tab.web
         if (w == null || tab.isHome) {
@@ -6633,59 +6761,307 @@ private val EMPTY_GIF = byteArrayOf(
         notify("Updating filter lists…")
     }
 
-    // ── Library actions ──────────────────────────────────────────────────────
+    // ── Library actions (Separate Normal & Private Bookmark Vaults) ──────────
+    private fun bookmarkListFor(privateMode: Boolean) = if (privateMode) privateBookmarks else bookmarks
+
+    private fun markBookmarksDirty(privateMode: Boolean) {
+        if (privateMode) privateBookmarksDirty = true else bookmarksDirty = true
+    }
+
     fun toggleBookmark(tab: Tab) {
         if (tab.url.isBlank()) return
-        val existing = bookmarks.firstOrNull { it.url == tab.url }
+        val isPriv = tab.incognito
+        val list = bookmarkListFor(isPriv)
+        val existing = list.firstOrNull { it.url == tab.url }
         if (existing != null) {
-            bookmarks.remove(existing); bookmarksDirty = true
-            notify("Bookmark removed")
+            list.remove(existing)
+            markBookmarksDirty(isPriv)
+            notify(if (isPriv) "Private bookmark removed" else "Bookmark removed")
         } else {
-            bookmarks.add(0, Bookmark(tab.url, tab.title, System.currentTimeMillis())); bookmarksDirty = true
-            notify("Bookmark saved")
+            list.add(0, Bookmark(tab.url, tab.title, System.currentTimeMillis()))
+            markBookmarksDirty(isPriv)
+            notify(if (isPriv) "Saved to Private bookmarks" else "Bookmark saved")
         }
         save()
     }
 
-    fun isBookmarked(url: String): Boolean = bookmarks.any { it.url == url }
+    fun isBookmarked(url: String, privateMode: Boolean = false): Boolean =
+        bookmarkListFor(privateMode).any { it.url == url }
 
-    fun removeBookmark(bm: Bookmark) {
-        if (bookmarks.remove(bm)) {
-            bookmarksDirty = true
+    fun removeBookmark(bm: Bookmark, privateMode: Boolean = false) {
+        val list = bookmarkListFor(privateMode)
+        if (list.remove(bm)) {
+            markBookmarksDirty(privateMode)
             save()
         }
     }
 
-    fun setBookmarkFolder(bm: Bookmark, folder: String) {
-        val idx = bookmarks.indexOf(bm)
-        if (idx < 0) return
-        val clean = folder.trim().take(28)
-        bookmarks[idx] = bm.copy(folder = clean)
-        bookmarksDirty = true
-        save()
-        notify(if (clean.isEmpty()) "Moved to General" else "Moved to $clean")
+    fun normalizeBookmarkUrl(raw: String): String {
+        val t = raw.trim()
+        if (t.isEmpty()) return ""
+        return if (t.startsWith("http://", true) || t.startsWith("https://", true)) t else "https://$t"
     }
 
-    fun importBookmarksHtml(html: String): Int {
+    fun addCustomBookmark(rawUrl: String, rawTitle: String, privateMode: Boolean = false): Boolean {
+        val url = normalizeBookmarkUrl(rawUrl)
+        if (url.isBlank() || hostOf(url).isBlank()) {
+            notify("Enter a valid website link")
+            return false
+        }
+        val title = rawTitle.trim().ifBlank { hostOf(url).removePrefix("www.") }.take(64)
+        val list = bookmarkListFor(privateMode)
+        val existingIdx = list.indexOfFirst { it.url.equals(url, ignoreCase = true) }
+        if (existingIdx >= 0) {
+            list[existingIdx] = list[existingIdx].copy(url = url, title = title)
+            notify("Bookmark updated")
+        } else {
+            list.add(0, Bookmark(url, title, System.currentTimeMillis()))
+            notify(if (privateMode) "Added to Private bookmarks" else "Bookmark added")
+        }
+        markBookmarksDirty(privateMode)
+        save()
+        return true
+    }
+
+    fun updateBookmark(old: Bookmark, rawTitle: String, rawUrl: String, privateMode: Boolean = false): Boolean {
+        val list = bookmarkListFor(privateMode)
+        val idx = list.indexOf(old)
+        if (idx < 0) return false
+        val url = normalizeBookmarkUrl(rawUrl)
+        if (url.isBlank() || hostOf(url).isBlank()) {
+            notify("Enter a valid website link")
+            return false
+        }
+        val title = rawTitle.trim().ifBlank { hostOf(url).removePrefix("www.") }.take(64)
+        list[idx] = old.copy(url = url, title = title)
+        markBookmarksDirty(privateMode)
+        save()
+        notify("Bookmark updated")
+        return true
+    }
+
+    /** Reorders a bookmark from [fromIndex] to [toIndex] (used by Home Screen jiggle drag-and-drop). */
+    fun reorderBookmark(fromIndex: Int, toIndex: Int, privateMode: Boolean = false) {
+        val list = bookmarkListFor(privateMode)
+        if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return
+        val moved = list.removeAt(fromIndex)
+        list.add(toIndex, moved)
+        markBookmarksDirty(privateMode)
+        save()
+    }
+
+    fun importBookmarksHtml(html: String, privateMode: Boolean = false): Int {
         val parsed = BookmarkCodec.importHtml(html)
         if (parsed.isEmpty()) return 0
-        val existing = bookmarks.map { it.url }.toHashSet()
+        val list = bookmarkListFor(privateMode)
+        val existing = list.map { it.url }.toHashSet()
         var added = 0
         for (b in parsed) {
             if (existing.add(b.url)) {
-                bookmarks.add(0, b)
+                list.add(0, b)
+                added++
+            }
+        }
+        if (added > 0) {
+            markBookmarksDirty(privateMode)
+            save()
+        }
+        return added
+    }
+
+    /** Opens the interactive Home Screen Shortcut editor (customize name & icon image before pinning). */
+    fun addToHomeScreen(tab: Tab) {
+        val url = tab.url.trim()
+        if (tab.isHome || (!url.startsWith("https://", true) && !url.startsWith("http://", true))) {
+            notify("Open a webpage first")
+            return
+        }
+        if (!androidx.core.content.pm.ShortcutManagerCompat.isRequestPinShortcutSupported(act)) {
+            notify("Launcher does not support pinned shortcuts")
+            return
+        }
+        val defaultName = VideoPage.clean(tab.title).ifBlank { hostOf(url).removePrefix("www.").ifBlank { "Web App" } }.take(32)
+        homeShortcutPrompt = HomeShortcutPrompt(url = url, defaultLabel = defaultName, favicon = tab.favicon)
+    }
+
+    /** Pins a customized webpage shortcut (user-edited name + optional custom image icon) to the Android Home screen. */
+    fun pinHomeShortcut(url: String, customLabel: String, iconSource: Bitmap?, isCustomImage: Boolean) {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("https://", true) && !cleanUrl.startsWith("http://", true)) return
+        val label = customLabel.trim().ifBlank { hostOf(cleanUrl).removePrefix("www.").ifBlank { "Web App" } }.take(32)
+        val iconBmp = buildShortcutIcon(iconSource, label, isCustomImage)
+        val launchIntent = Intent(act, MainActivity::class.java).apply {
+            action = Intent.ACTION_VIEW
+            data = Uri.parse(cleanUrl)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val uniqueId = "aurex_web_${cleanUrl.hashCode()}_${(System.currentTimeMillis() and 0xFFFFF).toString(36)}"
+        val shortcut = androidx.core.content.pm.ShortcutInfoCompat.Builder(act, uniqueId)
+            .setShortLabel(label)
+            .setLongLabel(label)
+            .setIcon(androidx.core.graphics.drawable.IconCompat.createWithBitmap(iconBmp))
+            .setIntent(launchIntent)
+            .build()
+        val ok = runCatching {
+            androidx.core.content.pm.ShortcutManagerCompat.requestPinShortcut(act, shortcut, null)
+        }.getOrDefault(false)
+        notify(if (ok) "Added '$label' to Home screen" else "Could not pin shortcut")
+    }
+
+    private fun buildShortcutIcon(iconSource: Bitmap?, label: String, isCustomImage: Boolean): Bitmap {
+        val size = 192
+        val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        val filterPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+        if (isCustomImage && iconSource != null && iconSource.width > 0 && iconSource.height > 0) {
+            // Full-bleed center-cropped square so every Android launcher shapes it like a native app icon!
+            val side = minOf(iconSource.width, iconSource.height)
+            val sx = (iconSource.width - side) / 2
+            val sy = (iconSource.height - side) / 2
+            val srcRect = android.graphics.Rect(sx, sy, sx + side, sy + side)
+            val dstRect = android.graphics.Rect(0, 0, size, size)
+            canvas.drawBitmap(iconSource, srcRect, dstRect, filterPaint)
+            return out
+        }
+        val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0xFF1C2333.toInt()
+        }
+        val rect = android.graphics.RectF(0f, 0f, size.toFloat(), size.toFloat())
+        canvas.drawRoundRect(rect, 44f, 44f, bgPaint)
+        if (iconSource != null && iconSource.width >= 16 && iconSource.height >= 16) {
+            val pad = 32
+            val dst = android.graphics.Rect(pad, pad, size - pad, size - pad)
+            canvas.drawBitmap(iconSource, null, dst, filterPaint)
+        } else {
+            val ch = label.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "A"
+            val tp = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFF0A84FF.toInt()
+                textSize = 96f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                textAlign = android.graphics.Paint.Align.CENTER
+            }
+            val fm = tp.fontMetrics
+            val y = size * 0.5f - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText(ch, size * 0.5f, y, tp)
+        }
+        return out
+    }
+
+    fun deleteHistory(entry: HistoryEntry) {
+        history.remove(entry); historyDirty = true; save()
+    }
+
+    /** Removes all history visits for [host] (used when removing a site from Frequently visited). */
+    fun deleteHistoryForHost(host: String) {
+        val clean = host.trim().lowercase().removePrefix("www.")
+        if (clean.isEmpty()) return
+        val before = history.size
+        history.removeAll { hostOf(it.url).lowercase().removePrefix("www.") == clean }
+        if (history.size != before) {
+            historyDirty = true
+            save()
+            notify("Removed $clean from history")
+        }
+    }
+
+    fun deleteHistoryMany(entries: Collection<HistoryEntry>) {
+        if (entries.isEmpty()) return
+        val ids = entries.map { it.id }.toHashSet()
+        val before = history.size
+        history.removeAll { it.id in ids }
+        val removed = (before - history.size).coerceAtLeast(0)
+        if (removed > 0) {
+            historyDirty = true
+            save()
+            notify(if (removed == 1) "Deleted 1 history item" else "Deleted $removed history items")
+        }
+    }
+
+    /** Number of history entries visited within the last [windowMs] milliseconds (<= 0 means all). */
+    fun historyCountWithin(windowMs: Long): Int {
+        if (windowMs <= 0L) return history.size
+        val cutoff = System.currentTimeMillis() - windowMs
+        return history.count { it.time >= cutoff }
+    }
+
+    /** Clears history entries within the last [windowMs] milliseconds (e.g. 1 hour, 1 day, 7 days, 30 days). */
+    fun clearHistoryWithin(windowMs: Long, label: String) {
+        if (windowMs <= 0L) {
+            clearHistory()
+            return
+        }
+        val cutoff = System.currentTimeMillis() - windowMs
+        val before = history.size
+        history.removeAll { it.time >= cutoff }
+        val removed = (before - history.size).coerceAtLeast(0)
+        if (removed > 0) {
+            historyDirty = true
+            save()
+            notify("Cleared $removed from $label")
+        } else {
+            notify("No history in $label")
+        }
+    }
+
+    /** Reopens selected history entries in browser tabs (first active, remaining deferred to save RAM). */
+    fun reopenHistoryMany(entries: List<HistoryEntry>) {
+        val urls = entries.map { it.url.trim() }
+            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            .distinct()
+        if (urls.isEmpty()) return
+        if (urls.size == 1) {
+            val active = tabs.getOrNull(current)
+            if (active != null && active.isHome && !active.incognito) {
+                load(active, urls[0])
+            } else {
+                newTab(urls[0], incognito = false, defer = false, select = true)
+            }
+            notify("Reopened page")
+            return
+        }
+        var opened = 0
+        for (u in urls) {
+            if (tabs.size >= 60) break
+            newTab(u, incognito = false, defer = opened > 0, select = opened == 0)
+            opened++
+        }
+        if (opened > 0) notify("Reopened $opened tabs")
+    }
+
+    /** Saves selected history entries into Normal bookmarks (skipping duplicates). */
+    fun bookmarkHistoryMany(entries: List<HistoryEntry>) {
+        if (entries.isEmpty()) return
+        val existing = bookmarks.map { it.url }.toHashSet()
+        var added = 0
+        val now = System.currentTimeMillis()
+        for (h in entries) {
+            if (h.url.isNotBlank() && existing.add(h.url)) {
+                bookmarks.add(0, Bookmark(h.url, h.title.ifBlank { hostOf(h.url) }, now))
                 added++
             }
         }
         if (added > 0) {
             bookmarksDirty = true
             save()
+            notify(if (added == 1) "Bookmarked 1 page" else "Bookmarked $added pages")
+        } else {
+            notify("Already bookmarked")
         }
-        return added
     }
 
-    fun deleteHistory(entry: HistoryEntry) {
-        history.remove(entry); historyDirty = true; save()
+    /** Shares one or multiple selected history URLs via Android Share sheet. */
+    fun shareHistoryMany(entries: List<HistoryEntry>) {
+        val valid = entries.filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+        if (valid.isEmpty()) return
+        if (valid.size == 1) {
+            share(valid[0].url)
+            return
+        }
+        val text = valid.joinToString("\n\n") { h ->
+            val t = h.title.trim().takeIf { it.isNotEmpty() && !it.equals(h.url, true) }
+            if (t != null) "$t\n${h.url}" else h.url
+        }
+        share(text)
     }
 
     fun clearHistory() {
@@ -6938,13 +7314,13 @@ private val EMPTY_GIF = byteArrayOf(
         SiteQualityPrefs.clearAllHosts(act); siteQualityVersion++; downloadFab = true
         setVideoDownload(true, quiet = true)
         val wasDesktop = desktop; desktop = false; jsEnabled = true; blockImages = false; engine = 0; SiteZoomPrefs.clearAll(act); CustomSearchEngines.clearAll(act)
-        autoplay = true; showHomeSites = true; showRecent = true; compactUi = false; newTabBehavior = NewTabModes.START_PAGE; newTabCustomUrl = ""; SiteDesktopPrefs.clearAll(act)
+        autoplay = true; showHomeBrand = true; showHomeSites = true; showHomeFrequent = true; showRecent = true; compactUi = false; newTabBehavior = NewTabModes.START_PAGE; newTabCustomUrl = ""; SiteDesktopPrefs.clearAll(act)
         toolbarRows = 0; toolbarItems = DEFAULT_TOOLBAR_ITEMS.split(','); toolbarLeft = 0; toolbarTop = -1
         tabViewMode = 0; autoCloseTabsDays = 0; splitRatio = 0.5f; miniPipWidthFrac = 0f; closeSplitScreen(); exitMiniPip(returnToTab = false, pauseVideo = true)
         mediaPlayerEnabled = true
         alwaysBestQuality = false; swipeTabClose = true; swipeDownloadDelete = true; swipeLinkTabSwitch = true; deleteLocalFiles = true; DlPrefs.reset(act); downloads.onSettingsChanged()
         swipeDlRightDelete = true; swipeDlLeftShare = true; swipeTabCardClose = true; swipeLibraryActions = true; swipeEdgeBack = true; pullToRefresh = true
-        holdTabsNewTab = true; holdMenuSettings = true
+        holdTabsNewTab = true; holdMenuSettings = true; holdBookmarkList = true; holdNewTabPrivate = true; tabsBottom = false; quickTabCards = false; keepBackPageLoaded = true; StartWallpaper.clear(act)
         resetMenu()
         lastDarkTheme = null; lastDarkWeb = null
         save(); applySettings()
@@ -7133,10 +7509,12 @@ private val EMPTY_GIF = byteArrayOf(
         if (!DownloadTools.isHashableFile(item.file.name)) return
         val w = tab.web ?: return
         if (isHandsOffHost(tab.url)) return
+        val pageHost = hostOf(tab.url).lowercase()
+        if (pageHost == "github.com" || pageHost.endsWith(".github.com")) return
         val urlName = runCatching {
             java.net.URLDecoder.decode(item.url.substringBefore('#').substringBefore('?').substringAfterLast('/'), "UTF-8")
         }.getOrDefault("")
-        val script = DownloadTools.pageSha256Script(item.file.name, urlName)
+        val script = DownloadTools.pageSha256Script(item.originalFileName ?: item.file.name, urlName)
         runCatching {
             w.evaluateJavascript(script) { raw ->
                 val hash = runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull()
@@ -8032,8 +8410,12 @@ private val EMPTY_GIF = byteArrayOf(
             val isDangerousApk = lowMime == "application/vnd.android.package-archive" ||
                 lowPath.endsWith(".apk") || lowPath.endsWith(".xapk") || lowPath.endsWith(".apks") ||
                 lowCd.contains(".apk") || lowPath.endsWith(".dex") || lowPath.endsWith(".sh")
-            val recentTap = (android.os.SystemClock.uptimeMillis() - tab.lastUserTouchAt) <= 6_500L
+            val recentTap = (android.os.SystemClock.uptimeMillis() - tab.lastUserTouchAt) <= 12_000L
             val fromAdHost = adblock && dlHost.isNotEmpty() && blocker.blocks(dlHost)
+            val isTrustedApkHost = isTrustedDownloadHost(dlHost) || isTrustedDownloadHost(pageHost)
+            val isSuspiciousStreamingCrossSite = !isTrustedApkHost && dlHost.isNotEmpty() &&
+                !sameSite(url, tab.url) &&
+                (tab.videoPlaying || tab.videoActive || guard.knownPopNetwork(pageHost) || guard.knownPopNetwork(dlHost))
             val startSafeDownload = {
                 val dlItem = downloads.start(url, ua, cd, mime, tab.url, title = VideoPage.clean(tab.title).ifBlank { null })
                 sniffPageSha256For(tab, dlItem)
@@ -8044,7 +8426,7 @@ private val EMPTY_GIF = byteArrayOf(
                 quietNotify("Blocked drive-by ad download")
                 return@setDownloadListener
             }
-            if (isDangerousApk && (!recentTap || fromAdHost || (dlHost.isNotEmpty() && !sameSite(url, tab.url)))) {
+            if (isDangerousApk && !isTrustedApkHost && (!recentTap || fromAdHost || isSuspiciousStreamingCrossSite)) {
                 val shownHost = dlHost.ifBlank { pageHost.ifBlank { "this site" } }
                 securityWarning = SecurityWarningState(
                     tabId = tab.id,
@@ -8088,7 +8470,7 @@ private val EMPTY_GIF = byteArrayOf(
                     }
                     return null
                 }
-                if (isTrustedYoutubeAsset(reqHost, request.url.path.orEmpty())) return null
+                if (isSub && blocker.isYoutubeEssential(url, reqHost, pageHost)) return null
                 if (!isSub && !isHandsOffHost(reqHost) && vetPopup(tab, url)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
                 }
@@ -8104,10 +8486,13 @@ private val EMPTY_GIF = byteArrayOf(
                     if (blocker.shouldBlockRequest(url, reqHost, pageHost, reqType)) {
                         val cat = blocker.classifyBlock(url, reqHost)
                         recordBlocked(reqHost, pageHost, cat, tab)
-                        return when (reqType) {
-                            FilterEngine.T_IMAGE -> WebResourceResponse("image/gif", null, ByteArrayInputStream(EMPTY_GIF))
-                            FilterEngine.T_SCRIPT -> WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
-                            FilterEngine.T_CSS -> WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
+                        val acceptHdr = request.requestHeaders?.get("Accept").orEmpty()
+                        val wantsJson = url.contains("/youtubei/", true) || acceptHdr.contains("application/json", true)
+                        return when {
+                            reqType == FilterEngine.T_IMAGE -> WebResourceResponse("image/gif", null, ByteArrayInputStream(EMPTY_GIF))
+                            reqType == FilterEngine.T_SCRIPT -> WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
+                            reqType == FilterEngine.T_CSS -> WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
+                            wantsJson -> WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(EMPTY_JSON_BYTES))
                             else -> WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
                         }
                     }
@@ -8344,6 +8729,16 @@ private val EMPTY_GIF = byteArrayOf(
              * built-in player were given that address instead of the video's.
              */
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                if (tab.restoreCacheOnFinish) {
+                    tab.restoreCacheOnFinish = false
+                    runCatching {
+                        view.settings.cacheMode = when {
+                            tab.incognito -> WebSettings.LOAD_NO_CACHE
+                            networkAware && !NetworkAdvisor.isOnline(act) -> WebSettings.LOAD_CACHE_ELSE_NETWORK
+                            else -> WebSettings.LOAD_DEFAULT
+                        }
+                    }
+                }
                 if (blockAdult && url.startsWith("http", true)) {
                     if (AdultFilter.matches(url)) {
                         adultBlockedPage(tab, url)
@@ -8424,7 +8819,7 @@ private val EMPTY_GIF = byteArrayOf(
                     return
                 }
                 tab.url = url
-                tab.title = offlineTitleFor(url) ?: view.title?.takeIf { it.isNotBlank() && !it.startsWith("file:", true) } ?: hostOf(url)
+                tab.title = view.title?.takeIf { it.isNotBlank() && !it.startsWith("file:", true) } ?: hostOf(url)
                 if (!tab.incognito && url.startsWith("http")) recordHistory(url, tab.title)
                 prefetchPage(tab, url)
                 injectProtection(view, url)
@@ -8448,15 +8843,17 @@ private val EMPTY_GIF = byteArrayOf(
                         view.evaluateJavascript(PasswordVault.PASSWORD_JS, null)
                     }
                 }
-                if (tab.freshReloadOnce) {
+                if (tab.freshReloadOnce || tab.restoreCacheOnFinish) {
+                    val wasFresh = tab.freshReloadOnce
                     tab.freshReloadOnce = false
+                    tab.restoreCacheOnFinish = false
                     runCatching {
                         view.settings.cacheMode = when {
                             tab.incognito -> WebSettings.LOAD_NO_CACHE
                             networkAware && !NetworkAdvisor.isOnline(act) -> WebSettings.LOAD_CACHE_ELSE_NETWORK
                             else -> WebSettings.LOAD_DEFAULT
                         }
-                        if (!desktopOnFor(url)) view.setInitialScale(0)
+                        if (wasFresh && !desktopOnFor(url)) view.setInitialScale(0)
                     }
                 }
                 val darkEnabled = darkOnFor(url)
@@ -8469,6 +8866,12 @@ private val EMPTY_GIF = byteArrayOf(
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
                 if (request.isForMainFrame) {
+                    if (tab.restoreCacheOnFinish) {
+                        tab.restoreCacheOnFinish = false
+                        runCatching {
+                            view.settings.cacheMode = if (tab.incognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+                        }
+                    }
                     tab.progress = 1f
                     tab.error = error.description?.toString() ?: "Page could not be loaded"
                 }
@@ -9120,15 +9523,6 @@ private val EMPTY_GIF = byteArrayOf(
         return dialogBurst <= 3
     }
 
-    private fun isTrustedYoutubeAsset(host: String, path: String): Boolean {
-        if (host.endsWith("ytimg.com") || host.endsWith("ggpht.com") || host.endsWith("gstatic.com")) return true
-        if (host.endsWith("youtube.com")) {
-            return path.startsWith("/s/") ||
-                path.startsWith("/youtubei/v1/player") || path.startsWith("/youtubei/v1/next") ||
-                path.startsWith("/youtubei/v1/browse") || path.startsWith("/youtubei/v1/search")
-        }
-        return false
-    }
 
     private fun addMedia(
         tab: Tab,
@@ -9210,7 +9604,7 @@ private val EMPTY_GIF = byteArrayOf(
                 val host = uri.host?.lowercase().orEmpty()
                 val pageHost = pageHostOf(tab)
                 if (host.isEmpty() || host.endsWith("googlevideo.com") || !isSiteAdblockOn(pageHost)) return false
-                if (isTrustedYoutubeAsset(host, uri.path.orEmpty())) return false
+                if (blocker.isYoutubeEssential(url, host, pageHost)) return false
                 if (pageHost == "spotify.com" || pageHost.endsWith(".spotify.com")) {
                     if (host == "spotify.com" || host.endsWith(".spotify.com") ||
                         host == "scdn.co" || host.endsWith(".scdn.co") ||

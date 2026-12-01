@@ -12,12 +12,10 @@ import android.webkit.WebView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
 
@@ -369,132 +367,9 @@ internal class PageTts(ctx: Context) {
     }
 }
 
-// ── 3. Offline Reading List (Native WebView MHT Archives) ───────────────────
-
-data class ReadingItem(
-    val id: String,
-    val url: String,
-    val title: String,
-    val archivePath: String,
-    val savedAt: Long,
-    val readMinutes: Int = 1
-) {
-    fun file(): File = File(archivePath)
-    fun exists(): Boolean = archivePath.isNotBlank() && File(archivePath).let { it.isFile && it.length() > 128L }
-}
-
-internal class ReadingListStore(ctx: Context) {
-    private val appCtx = ctx.applicationContext
-    private val sp = appCtx.getSharedPreferences("liquid", Context.MODE_PRIVATE)
-    private val dir = File(appCtx.filesDir, "reading_list").apply { mkdirs() }
-    val items = mutableStateListOf<ReadingItem>()
-
-    init {
-        load()
-    }
-
-    private fun load() {
-        val raw = sp.getString("readingListJson", null) ?: return
-        runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val url = o.optString("url")
-                val path = o.optString("path")
-                if (url.isBlank() || path.isBlank()) continue
-                if (!File(path).exists()) continue
-                items.add(
-                    ReadingItem(
-                        id = o.optString("id").ifBlank { url.hashCode().toString() },
-                        url = url,
-                        title = o.optString("title").ifBlank { hostOf(url) },
-                        archivePath = path,
-                        savedAt = o.optLong("at", 0L),
-                        readMinutes = o.optInt("min", 1).coerceAtLeast(1)
-                    )
-                )
-            }
-        }
-    }
-
-    private fun persist() {
-        val arr = JSONArray()
-        items.take(80).forEach { it ->
-            arr.put(
-                JSONObject()
-                    .put("id", it.id)
-                    .put("url", it.url)
-                    .put("title", it.title)
-                    .put("path", it.archivePath)
-                    .put("at", it.savedAt)
-                    .put("min", it.readMinutes)
-            )
-        }
-        sp.edit().putString("readingListJson", arr.toString()).apply()
-    }
-
-    fun isSaved(url: String): Boolean = items.any { it.url == url && it.exists() }
-
-    fun saveWebView(web: WebView, url: String, title: String, onDone: (Boolean) -> Unit) {
-        if (url.isBlank() || !url.startsWith("http", true)) {
-            onDone(false)
-            return
-        }
-        val safeId = "rl_" + System.currentTimeMillis().toString(36) + "_" + (url.hashCode() and 0xFFFF).toString(16)
-        val outFile = File(dir, "$safeId.mht")
-        // Estimate reading time quickly while saving the MHT archive
-        web.evaluateJavascript(
-            "(function(){try{var t=(document.body&&document.body.innerText||'').trim();return t?Math.max(1,Math.round(t.split(/\\s+/).length/210)):1;}catch(e){return 1;}})()"
-        ) { rawMin ->
-            val mins = rawMin?.trim()?.toIntOrNull()?.coerceIn(1, 120) ?: 1
-            runCatching {
-                web.saveWebArchive(outFile.absolutePath, false) { savedPath ->
-                    val ok = !savedPath.isNullOrBlank() && File(savedPath).let { it.isFile && it.length() > 128L }
-                    if (ok && savedPath != null) {
-                        // Replace older copy for the same URL
-                        items.filter { it.url == url }.forEach { old -> runCatching { old.file().delete() } }
-                        items.removeAll { it.url == url }
-                        items.add(
-                            0,
-                            ReadingItem(
-                                id = safeId,
-                                url = url,
-                                title = title.ifBlank { hostOf(url) },
-                                archivePath = savedPath,
-                                savedAt = System.currentTimeMillis(),
-                                readMinutes = mins
-                            )
-                        )
-                        persist()
-                    } else {
-                        runCatching { outFile.delete() }
-                    }
-                    onDone(ok)
-                }
-            }.onFailure {
-                runCatching { outFile.delete() }
-                onDone(false)
-            }
-        }
-    }
-
-    fun remove(item: ReadingItem) {
-        items.remove(item)
-        runCatching { item.file().delete() }
-        persist()
-    }
-
-    fun clearAll() {
-        items.forEach { runCatching { it.file().delete() } }
-        items.clear()
-        persist()
-    }
-}
-
 // ── 4. Bookmark Netscape HTML Import / Export (Chrome / Firefox / Safari) ───
 
 internal object BookmarkCodec {
-    private val H3_RX = Regex("""<H3[^>]*>(.*?)</H3>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val A_RX = Regex("""<A\s+[^>]*HREF\s*=\s*["']([^"']+)["'][^>]*>(.*?)</A>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val TAG_RX = Regex("""<[^>]+>""")
 
@@ -518,21 +393,10 @@ internal object BookmarkCodec {
         sb.append("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n")
         sb.append("<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n")
         sb.append("<TITLE>Aurex Bookmarks</TITLE>\n<H1>Aurex Bookmarks</H1>\n<DL><p>\n")
-        val grouped = bookmarks.groupBy { it.folder.trim() }
-        val ungrouped = grouped[""].orEmpty()
-        ungrouped.forEach { b ->
+        bookmarks.forEach { b ->
             val sec = (if (b.time > 0L) b.time else System.currentTimeMillis()) / 1000L
             sb.append("    <DT><A HREF=\"").append(esc(b.url)).append("\" ADD_DATE=\"").append(sec).append("\">")
                 .append(esc(b.title.ifBlank { hostOf(b.url) })).append("</A>\n")
-        }
-        grouped.filterKeys { it.isNotEmpty() }.toSortedMap(String.CASE_INSENSITIVE_ORDER).forEach { (folder, list) ->
-            sb.append("    <DT><H3>").append(esc(folder)).append("</H3>\n    <DL><p>\n")
-            list.forEach { b ->
-                val sec = (if (b.time > 0L) b.time else System.currentTimeMillis()) / 1000L
-                sb.append("        <DT><A HREF=\"").append(esc(b.url)).append("\" ADD_DATE=\"").append(sec).append("\">")
-                    .append(esc(b.title.ifBlank { hostOf(b.url) })).append("</A>\n")
-            }
-            sb.append("    </DL><p>\n")
         }
         sb.append("</DL><p>\n")
         return sb.toString()
@@ -541,24 +405,14 @@ internal object BookmarkCodec {
     fun importHtml(raw: String): List<Bookmark> {
         val out = ArrayList<Bookmark>()
         val seen = HashSet<String>()
-        var curFolder = ""
         val now = System.currentTimeMillis()
         for (line in raw.lines()) {
-            val h3 = H3_RX.find(line)
-            if (h3 != null) {
-                val fn = unesc(h3.groupValues[1]).take(28)
-                curFolder = if (fn.equals("Bookmarks bar", true) || fn.equals("Aurex Bookmarks", true) || fn.equals("Bookmarks", true)) "" else fn
-                continue
-            }
-            if (line.contains("</DL>", ignoreCase = true)) {
-                curFolder = ""
-            }
             for (m in A_RX.findAll(line)) {
                 val u = m.groupValues[1].trim()
                 if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) continue
                 if (!seen.add(u)) continue
                 val title = unesc(m.groupValues[2]).ifBlank { hostOf(u) }
-                out.add(Bookmark(u, title, now, curFolder))
+                out.add(Bookmark(u, title, now))
                 if (out.size >= 1500) return out
             }
         }

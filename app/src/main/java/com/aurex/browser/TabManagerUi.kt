@@ -3,7 +3,10 @@ package com.aurex.browser
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -11,6 +14,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -39,6 +44,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -48,6 +54,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -71,6 +78,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -80,6 +88,9 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
@@ -87,7 +98,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -95,10 +108,12 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 internal fun tabGroupIcon(key: String): ImageVector = when (key) {
     "work" -> AppleIcons.Tabs
@@ -113,6 +128,7 @@ internal fun tabGroupIcon(key: String): ImageVector = when (key) {
 
 /** Distinct Amber-Gold highlight for the active/current tab so multi-selected Blue tabs stand out clearly. */
 private val CurrentTabColor = Color(0xFFFF9F0A)
+private val SplitTabColor = Color(0xFF30D158)
 
 private enum class TabsOverlay { NONE, TOOLS, CLOSED, SESSIONS }
 
@@ -218,7 +234,7 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
         // Layer 1: Full-bleed scrolling tabs captured into GPU RenderNode for live Liquid Glass refraction
         GlassBackdropHost(tabsBackdrop, Modifier.fillMaxSize()) {
             if (filteredTabs.isEmpty()) {
-                Box(Modifier.fillMaxSize().padding(top = headerDp)) {
+                Box(Modifier.fillMaxSize().padding(top = if (s.tabsBottom) 24.dp else headerDp, bottom = if (s.tabsBottom) headerDp + 84.dp else 0.dp)) {
                     EmptyState(
                         if (q.isNotEmpty()) AppleIcons.Search else if (!showPrivate) AppleIcons.Add else AppleIcons.Incognito,
                         when {
@@ -249,9 +265,11 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(gridCols),
                         state = gridState,
+                        reverseLayout = s.tabsBottom,
                         contentPadding = PaddingValues(
                             start = 16.dp, end = 16.dp,
-                            top = headerDp + 8.dp, bottom = 118.dp
+                            top = if (s.tabsBottom) 24.dp else headerDp + 8.dp,
+                            bottom = if (s.tabsBottom) headerDp + 96.dp else 118.dp
                         ),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -264,7 +282,8 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
                                 gridState = gridState,
                                 ids = { regularTabs.map { it.id } },
                                 selection = { selectedIds },
-                                onSelection = { selectedIds = it }
+                                onSelection = { selectedIds = it },
+                                reverseLayout = s.tabsBottom
                             )
                     ) {
                         if (pinnedTabs.isNotEmpty()) {
@@ -295,7 +314,7 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
                                     .liquidScrollCard(liquidScroll)
                             ) {
                                 SwipeTabCard(
-                                    enabled = !selecting,
+                                    enabled = !selecting && !dragSel.active,
                                     onClose = {
                                         val idx = s.tabs.indexOf(tab)
                                         if (idx >= 0) s.closeTab(idx)
@@ -326,9 +345,11 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
                     LaunchedEffect(canBack) { scrolledTop = canBack }
                     LazyColumn(
                         state = listState,
+                        reverseLayout = s.tabsBottom,
                         contentPadding = PaddingValues(
                             start = 16.dp, end = 16.dp,
-                            top = headerDp + 8.dp, bottom = 118.dp
+                            top = if (s.tabsBottom) 24.dp else headerDp + 8.dp,
+                            bottom = if (s.tabsBottom) headerDp + 96.dp else 118.dp
                         ),
                         verticalArrangement = Arrangement.spacedBy(9.dp),
                         modifier = Modifier
@@ -340,7 +361,8 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
                                 listState = listState,
                                 ids = { regularTabs.map { it.id } },
                                 selection = { selectedIds },
-                                onSelection = { selectedIds = it }
+                                onSelection = { selectedIds = it },
+                                reverseLayout = s.tabsBottom
                             )
                     ) {
                         if (pinnedTabs.isNotEmpty()) {
@@ -371,7 +393,7 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
                                     .liquidScrollCard(liquidScroll)
                             ) {
                                 SwipeTabCard(
-                                    enabled = !selecting,
+                                    enabled = !selecting && !dragSel.active,
                                     onClose = {
                                         val idx = s.tabs.indexOf(tab)
                                         if (idx >= 0) s.closeTab(idx)
@@ -401,16 +423,17 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
         // Layer 2: Floating Apple Liquid Glass header + bottom bar + overlays
         CompositionLocalProvider(LocalGlassBackdrop provides tabsBackdrop) {
             ScrollEdgeBlur(
-                isTop = true,
-                active = scrolledTop,
-                height = headerDp + 16.dp,
+                isTop = !s.tabsBottom,
+                active = if (s.tabsBottom) filteredTabs.isNotEmpty() else scrolledTop,
+                height = headerDp + if (s.tabsBottom) 92.dp else 16.dp,
                 strength = 0.94f,
-                modifier = Modifier.align(Alignment.TopCenter)
+                modifier = Modifier.align(if (s.tabsBottom) Alignment.BottomCenter else Alignment.TopCenter)
             )
             Column(
                 Modifier
-                    .align(Alignment.TopCenter)
+                    .align(if (s.tabsBottom) Alignment.BottomCenter else Alignment.TopCenter)
                     .fillMaxWidth()
+                    .then(if (s.tabsBottom) Modifier.navigationBarsPadding().padding(bottom = 78.dp) else Modifier)
                     .onSizeChanged { headerPx = it.height }
             ) {
                 val memSub = "${memStats.activeWebViews} active · ${memStats.sleepingTabs} sleeping · ${memStats.appRamMb} MB"
@@ -587,8 +610,8 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
             LiquidFloatingWindow(
                 visible = overlay == TabsOverlay.TOOLS,
                 onDismiss = { overlay = TabsOverlay.NONE },
-                fromTop = true,
-                anchorOffset = 64.dp
+                fromTop = !s.tabsBottom,
+                anchorOffset = if (s.tabsBottom) 152.dp else 64.dp
             ) {
                 Column(
                     Modifier
@@ -616,14 +639,15 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
                 }
             }
 
-            // Recently Closed Sheet
-            if (overlay == TabsOverlay.CLOSED) {
-                RecentlyClosedDialog(
-                    s = s,
-                    onRestore = { entry -> s.restoreClosedTab(entry); overlay = TabsOverlay.NONE; onClose() },
-                    onDismiss = { overlay = TabsOverlay.NONE }
-                )
-            }
+            // Recently Closed Universal Floating Window
+            RecentlyClosedDialog(
+                visible = overlay == TabsOverlay.CLOSED,
+                s = s,
+                fromTop = !s.tabsBottom,
+                anchorOffset = if (s.tabsBottom) 152.dp else 64.dp,
+                onRestore = { entry -> s.restoreClosedTab(entry); overlay = TabsOverlay.NONE; onClose() },
+                onDismiss = { overlay = TabsOverlay.NONE }
+            )
 
             // Saved Sessions Sheet
             if (overlay == TabsOverlay.SESSIONS) {
@@ -1066,7 +1090,7 @@ private fun TabGridCard(
                     selected -> Modifier.border(2.4.dp, accent, CardShape)
                     isCurrent && !selecting -> Modifier.border(2.dp, CurrentTabColor, CardShape)
                     isCurrent -> Modifier.border(1.dp, CurrentTabColor.copy(alpha = 0.35f), CardShape)
-                    isSplitSec && !selecting -> Modifier.border(1.5.dp, Color(0xFF30D158), CardShape)
+                    isSplitSec && !selecting -> Modifier.border(1.5.dp, SplitTabColor, CardShape)
                     else -> Modifier
                 }
             )
@@ -1084,7 +1108,7 @@ private fun TabGridCard(
         ) {
             if (!selecting && (isCurrent || isSplitSec || group != null)) {
                 val dotColor = when {
-                    isSplitSec -> Color(0xFF30D158)
+                    isSplitSec -> SplitTabColor
                     isCurrent -> CurrentTabColor
                     else -> ink
                 }
@@ -1194,7 +1218,7 @@ private fun TabListRow(
                     selected -> Modifier.border(2.2.dp, accent, shape)
                     isCurrent && !selecting -> Modifier.border(2.dp, CurrentTabColor, shape)
                     isCurrent -> Modifier.border(1.dp, CurrentTabColor.copy(alpha = 0.35f), shape)
-                    isSplitSec && !selecting -> Modifier.border(1.4.dp, Color(0xFF30D158), shape)
+                    isSplitSec && !selecting -> Modifier.border(1.4.dp, SplitTabColor, shape)
                     else -> Modifier
                 }
             )
@@ -1486,58 +1510,208 @@ private fun TabGroupEditorDialog(
 
 @Composable
 private fun RecentlyClosedDialog(
+    visible: Boolean,
     s: BrowserState,
+    fromTop: Boolean = false,
+    anchorOffset: Dp = 64.dp,
     onRestore: (ClosedTab) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val list = s.recentlyClosed.toList()
-    val scrimColor = scrim(0.48f)
-    Box(
-        Modifier
-            .fillMaxSize()
-            .drawBehind { drawRect(scrimColor) }
-            .clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            Modifier
-                .padding(20.dp)
-                .widthIn(max = 368.dp)
-                .heightIn(max = 460.dp)
-                .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
-                .clickable(remember { MutableInteractionSource() }, null) {}
-                .padding(14.dp)
-        ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Recently closed", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                if (list.isNotEmpty()) {
-                    GlassPillButton("Clear", onClick = { s.clearRecentlyClosed() })
-                    Spacer(Modifier.width(6.dp))
-                }
-                GlassIconButton(AppleIcons.Close, "Close", onClick = onDismiss, size = 32.dp, iconSize = 15.dp, filled = false)
-            }
-            Spacer(Modifier.height(10.dp))
-            if (list.isEmpty()) {
-                Text("No recently closed tabs.", color = TextTertiary, fontSize = 13.5.sp, modifier = Modifier.padding(vertical = 20.dp))
+    val style = LocalGlassStyle.current
+    val dark = LocalPalette.current.dark
+    val view = LocalView.current
+    val scroll = rememberScrollState()
+
+    // Fluid staggered wave entrance matching BrowserMenu!
+    val wave = remember { Animatable(0f) }
+    LaunchedEffect(visible) {
+        if (visible) {
+            scroll.scrollTo(0)
+            if (PerfTier.low) {
+                wave.snapTo(1f)
             } else {
-                Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    list.forEach { entry ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(TextPrimary.copy(alpha = 0.05f), RoundedCornerShape(14.dp))
-                                .clickableHaptic { onRestore(entry) }
-                                .padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            SiteBadge(hostOf(entry.url), 28.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(entry.title, color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text("${hostOf(entry.url)} · ${timeAgo(entry.closedAt)}", color = TextTertiary, fontSize = 11.5.sp, maxLines = 1)
+                wave.snapTo(0f)
+                wave.animateTo(1f, tween(210, easing = FastOutSlowInEasing))
+            }
+        }
+    }
+
+    LiquidFloatingWindow(
+        visible = visible,
+        onDismiss = onDismiss,
+        fromTop = fromTop,
+        anchorOffset = anchorOffset,
+        sheenKey = visible
+    ) {
+        val list = s.recentlyClosed.toList()
+        // ── Compact Glossy Orb Header (identical language to Download Quality Window!) ──
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 2.dp, end = 2.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier
+                    .size(25.dp)
+                    .tintedGlass(CircleShape, style.accent, swell = 0.06f),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(AppleIcons.History, null, tint = Color.White, modifier = Modifier.size(13.5.dp))
+            }
+            Spacer(Modifier.width(7.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Recently closed",
+                    color = TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.2).sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    if (list.isEmpty()) "No closed tabs"
+                    else "${list.size} ${if (list.size == 1) "tab" else "tabs"}",
+                    color = TextSecondary,
+                    fontSize = 10.sp,
+                    maxLines = 1
+                )
+            }
+            if (list.isNotEmpty()) {
+                Spacer(Modifier.width(4.dp))
+                GlowPress(
+                    onClick = {
+                        if (visible) {
+                            Haptics.fire(view, Hx.WARN)
+                            s.clearRecentlyClosed()
+                        }
+                    },
+                    shape = Capsule,
+                    haptic = false,
+                    modifier = Modifier
+                        .clip(Capsule)
+                        .background(Bad.copy(alpha = if (dark) 0.20f else 0.13f), Capsule)
+                ) {
+                    Text(
+                        "Clear",
+                        color = BadText,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.width(4.dp))
+            GlassIconButton(
+                AppleIcons.Close,
+                "Close",
+                onClick = onDismiss,
+                size = 24.dp,
+                iconSize = 12.dp
+            )
+        }
+
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 1.dp)
+                .height(0.5.dp)
+                .background(Separator)
+        )
+
+        // ── Interactive Fluid List (tap = reopen, hold = remove single item) ──
+        AnimatedContent(
+            targetState = list.isEmpty(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false),
+            transitionSpec = {
+                fadeIn(tween(150, easing = AurexMotion.EaseApple)) togetherWith
+                    fadeOut(tween(100, easing = AurexMotion.EaseExit))
+            },
+            label = "recentlyClosedBody"
+        ) { empty ->
+            if (empty) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("No recently closed tabs.", color = TextTertiary, fontSize = 11.5.sp)
+                }
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .animateContentSize(spring(dampingRatio = 0.84f, stiffness = 500f))
+                        .verticalScroll(scroll)
+                        .padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    list.forEachIndexed { idx, entry ->
+                        key(entry.url + entry.closedAt) {
+                            GlowPress(
+                                onClick = { if (visible) onRestore(entry) },
+                                onLongClick = {
+                                    if (visible) {
+                                        Haptics.fire(view, Hx.WARN)
+                                        s.removeClosedTab(entry)
+                                    }
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .graphicsLayer {
+                                        val p = wave.value
+                                        if (p < 0.999f) {
+                                            val slot = ((p * 1.45f) - (idx.coerceAtMost(8) * 0.045f)).coerceIn(0f, 1f)
+                                            val ease = 1f - (1f - slot) * (1f - slot)
+                                            alpha = ease
+                                            translationX = (1f - ease) * 10.dp.toPx()
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SiteBadge(hostOf(entry.url), 24.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(
+                                            entry.title.ifBlank { hostOf(entry.url) },
+                                            color = TextPrimary,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            letterSpacing = (-0.15).sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "${hostOf(entry.url).removePrefix("www.")} · ${timeAgo(entry.closedAt)}",
+                                            color = TextSecondary,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(Modifier.width(5.dp))
+                                    Box(
+                                        Modifier
+                                            .size(22.dp)
+                                            .clip(CircleShape)
+                                            .background(style.accent.copy(alpha = if (dark) 0.18f else 0.12f), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(AppleIcons.Add, "Reopen", tint = style.accent, modifier = Modifier.size(13.dp))
+                                    }
+                                }
                             }
-                            Icon(AppleIcons.Add, null, tint = LocalGlassStyle.current.accent, modifier = Modifier.size(16.dp))
                         }
                     }
                 }
@@ -2049,6 +2223,1337 @@ private fun SplitActionPill(
                 letterSpacing = (-0.2).sp,
                 maxLines = 1
             )
+        }
+    }
+}
+
+// ── Soul-Style Instant Quick Tab Manager (Consistent with Full-Screen Tabs) ──
+
+/**
+ * Refined frosted cool-slate Liquid Glass quick-tab drawer anchored right next to the toolbar:
+ *  - Consistent visual language with Full-Screen [TabsPanel]: calm frosted glass (zero harsh neon glare),
+ *    Orange ([CurrentTabColor]) active tab ring, Apple Blue multi-select ring + [SelectDot], Green split ring.
+ *  - Square Cards ([LazyRow]): swipe UP or DOWN to close; hold & drag LEFT/RIGHT to multi-select.
+ *  - Vertical Rows ([LazyColumn]): swipe LEFT or RIGHT to close; hold & drag UP/DOWN to multi-select.
+ *  - Full multi-select action bar ([TabSelectionActionBar]: Group, Pin, Sleep, Share, Delete) + Group dialogs.
+ *  - Minimal high-frequency controls only; Close all tabs & quick actions live cleanly inside the 3-dot menu.
+ */
+@Composable
+internal fun QuickTabTray(
+    visible: Boolean,
+    s: BrowserState,
+    onDismiss: () -> Unit,
+    onOpenFullTabs: () -> Unit
+) {
+    // Zero-overhead gate: when closed, QuickTabTray allocates 0 lists and observes 0 tab mutations!
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(145, easing = AurexMotion.EaseApple)),
+        exit = fadeOut(tween(115, easing = AurexMotion.EaseExit))
+    ) {
+        QuickTabTrayBody(
+            visible = visible,
+            s = s,
+            onDismiss = onDismiss,
+            onOpenFullTabs = onOpenFullTabs
+        )
+    }
+}
+
+@Composable
+private fun QuickTabTrayBody(
+    visible: Boolean,
+    s: BrowserState,
+    onDismiss: () -> Unit,
+    onOpenFullTabs: () -> Unit
+) {
+    val style = LocalGlassStyle.current
+    val dark = LocalPalette.current.dark
+    val view = LocalView.current
+    var trayPrivate by remember { mutableStateOf(s.tabs.getOrNull(s.current)?.incognito == true) }
+    var selectedIds by remember { mutableStateOf(emptySet<Int>()) }
+    val dragSel = remember { DragSelect() }
+    var showToolsMenu by remember { mutableStateOf(false) }
+    var showBulkGroup by remember { mutableStateOf(false) }
+    var creatingGroup by remember { mutableStateOf(false) }
+    var assignAfterCreateTabs by remember { mutableStateOf<List<Tab>>(emptyList()) }
+    var showClosedSheet by remember { mutableStateOf(false) }
+    var confirmCloseAll by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        Haptics.fire(view, Hx.WINDOW_OPEN)
+    }
+
+    LaunchedEffect(trayPrivate) {
+        selectedIds = emptySet()
+        showToolsMenu = false
+    }
+
+    val allTabs = s.tabs.toList()
+    val normalCount = allTabs.count { !it.incognito }
+    val privateCount = allTabs.count { it.incognito }
+    val modeTabs = remember(allTabs, trayPrivate) {
+        allTabs.filter { it.incognito == trayPrivate }
+    }
+    val orderedRows = remember(modeTabs, s.barTop) {
+        val pinned = modeTabs.filter { it.pinned }
+        val regular = modeTabs.filter { !it.pinned }
+        if (!s.barTop) (regular.reversed() + pinned.reversed()) else (pinned + regular)
+    }
+    val orderedCards = remember(modeTabs) {
+        val pinned = modeTabs.filter { it.pinned }
+        val regular = modeTabs.filter { !it.pinned }
+        pinned + regular
+    }
+    val groups = s.tabGroups.toList()
+    val groupMap = remember(groups) { groups.associateBy { it.id } }
+    val selTabs = remember(modeTabs, selectedIds) {
+        if (selectedIds.isEmpty()) emptyList() else modeTabs.filter { it.id in selectedIds }
+    }
+    val selecting = selTabs.isNotEmpty()
+    LaunchedEffect(selecting) { if (selecting) showToolsMenu = false }
+
+    fun toggleSel(id: Int) {
+        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+    }
+
+    BackHandler(enabled = visible && (selecting || showToolsMenu || showBulkGroup || creatingGroup || showClosedSheet || confirmCloseAll)) {
+        when {
+            confirmCloseAll -> confirmCloseAll = false
+            creatingGroup -> { creatingGroup = false; assignAfterCreateTabs = emptyList() }
+            showBulkGroup -> showBulkGroup = false
+            showClosedSheet -> showClosedSheet = false
+            showToolsMenu -> showToolsMenu = false
+            selecting -> selectedIds = emptySet()
+        }
+    }
+
+    val barClearance = toolbarFootprint(s.toolbarRows, s.compactUi) + 10.dp
+    val modeAccent = if (trayPrivate) Color(0xFFBF5AF2) else style.accent
+
+    val modalBlockingTray = showClosedSheet || showBulkGroup || creatingGroup || confirmCloseAll
+    val trayScrimAlpha by animateFloatAsState(
+        targetValue = if (modalBlockingTray) 0f else 1f,
+        animationSpec = tween(120, easing = AurexMotion.EaseApple),
+        label = "quickTrayScrimA"
+    )
+    val trayScrimCol = scrim(if (dark) 0.34f else 0.22f)
+    run {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val a = trayScrimAlpha.coerceIn(0f, 1f)
+                    if (a > 0.005f) drawRect(trayScrimCol.copy(alpha = trayScrimCol.alpha * a))
+                }
+                .then(
+                    if (modalBlockingTray) Modifier
+                    else Modifier.clickable(remember { MutableInteractionSource() }, null) {
+                        if (showToolsMenu) {
+                            showToolsMenu = false
+                        } else if (selecting) {
+                            selectedIds = emptySet()
+                        } else {
+                            Haptics.fire(view, Hx.WINDOW_CLOSE)
+                            onDismiss()
+                        }
+                    }
+                ),
+            contentAlignment = if (s.barTop) Alignment.TopCenter else Alignment.BottomCenter
+        ) {
+            AnimatedVisibility(
+                visible = visible && !modalBlockingTray,
+                enter = slideInVertically(
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 560f),
+                    initialOffsetY = { if (s.barTop) -it / 2 else it / 2 }
+                ) + scaleIn(
+                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 540f),
+                    initialScale = 0.95f
+                ),
+                exit = slideOutVertically(
+                    animationSpec = tween(120, easing = AurexMotion.EaseExit),
+                    targetOffsetY = { if (s.barTop) -it / 3 else it / 3 }
+                ) + scaleOut(
+                    animationSpec = tween(110, easing = AurexMotion.EaseExit),
+                    targetScale = 0.96f
+                )
+            ) {
+                val trayDragState = rememberGlassWindowDragState()
+                val trayHandleMod = Modifier.liquidWindowHandle(
+                    state = trayDragState,
+                    enabled = !selecting && !dragSel.active,
+                    maxPullDp = 44.dp,
+                    dismissDir = if (s.barTop) LiquidDismissDir.UP else LiquidDismissDir.DOWN,
+                    dismissThresholdDp = 50.dp,
+                    onDismiss = {
+                        if (!selecting && !dragSel.active) {
+                            Haptics.fire(view, Hx.WINDOW_CLOSE)
+                            onDismiss()
+                        }
+                    }
+                )
+                Column(
+                    Modifier
+                        .then(if (s.barTop) Modifier.statusBarsPadding() else Modifier.navigationBarsPadding())
+                        .padding(
+                            start = 10.dp,
+                            end = 10.dp,
+                            top = if (s.barTop) barClearance else 0.dp,
+                            bottom = if (s.barTop) 0.dp else barClearance
+                        )
+                        .widthIn(max = 780.dp)
+                        .fillMaxWidth()
+                        .liquidWindowTransform(trayDragState, maxPullDp = 44.dp)
+                        .liquidGlass(CardShape, 1.20f, 0.04f, reactive = true)
+                        .clickable(remember { MutableInteractionSource() }, null) {
+                            if (showToolsMenu) showToolsMenu = false
+                        }
+                        .padding(horizontal = 11.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    // Calm neutral frosted drag pill handle (dragging here dismisses the tray cleanly without fighting card swipes!)
+                    if (!s.barTop) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .then(trayHandleMod)
+                                .padding(vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(38.dp)
+                                    .height(3.5.dp)
+                                    .clip(Capsule)
+                                    .background(TextTertiary.copy(alpha = 0.55f))
+                            )
+                        }
+                    }
+
+                    // Top Bar: smoothly morphs between Normal/Private + Layout Toggle AND Multi-Select Header!
+                    AnimatedContent(
+                        targetState = selecting,
+                        transitionSpec = {
+                            fadeIn(tween(150, easing = AurexMotion.EaseApple)) togetherWith
+                                fadeOut(tween(100, easing = AurexMotion.EaseExit))
+                        },
+                        label = "quickTrayHeader"
+                    ) { isSel ->
+                        if (isSel) {
+                            val allSel = modeTabs.isNotEmpty() && modeTabs.all { it.id in selectedIds }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                GlassIconButton(
+                                    AppleIcons.Close,
+                                    "Cancel selection",
+                                    onClick = {
+                                        Haptics.fire(view, Hx.TICK)
+                                        selectedIds = emptySet()
+                                    },
+                                    size = 34.dp,
+                                    iconSize = 16.dp,
+                                    filled = true
+                                )
+                                Text(
+                                    "${selTabs.size} selected",
+                                    color = TextPrimary,
+                                    fontSize = 15.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Row(
+                                    Modifier
+                                        .clip(Capsule)
+                                        .background(style.accent.copy(alpha = 0.16f), Capsule)
+                                        .clickableHaptic {
+                                            selectedIds = if (allSel) emptySet() else modeTabs.map { it.id }.toSet()
+                                        }
+                                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        if (allSel) "Deselect all" else "Select all (${modeTabs.size})",
+                                        color = style.accent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                GlassSegmented(
+                                    options = listOf("Normal  $normalCount", "Private  $privateCount"),
+                                    selected = if (trayPrivate) 1 else 0,
+                                    onSelect = { sel ->
+                                        if (sel == 1 && !trayPrivate) {
+                                            s.requirePrivate { trayPrivate = true }
+                                        } else if (sel == 0) {
+                                            trayPrivate = false
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                GlassIconButton(
+                                    if (s.quickTabCards) AppleIcons.Article else AppleIcons.Tabs,
+                                    if (s.quickTabCards) "Switch to vertical list" else "Switch to square cards",
+                                    onClick = {
+                                        Haptics.fire(view, Hx.TICK)
+                                        s.quickTabCards = !s.quickTabCards
+                                        s.save()
+                                    },
+                                    size = 34.dp,
+                                    iconSize = 16.dp,
+                                    filled = true
+                                )
+                                GlassIconButton(
+                                    AppleIcons.MoreVert,
+                                    "Tab tools",
+                                    onClick = {
+                                        Haptics.fire(view, Hx.TICK)
+                                        showToolsMenu = !showToolsMenu
+                                    },
+                                    size = 34.dp,
+                                    iconSize = 16.dp,
+                                    tint = if (showToolsMenu) style.accent else TextPrimary,
+                                    filled = true
+                                )
+                            }
+                        }
+                    }
+
+                    // Tabs Body: Empty state | Vertical List (Swipe Left/Right to close, Hold+Drag Up/Down to select)
+                    //            | Square Cards (Swipe Up/Down to close, Hold+Drag Left/Right to select)
+                    if (modeTabs.isEmpty()) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(86.dp)
+                                .glassTile(RoundedCornerShape(18.dp), if (dark) 0.10f else 0.06f),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    if (trayPrivate) AppleIcons.Incognito else AppleIcons.Tabs,
+                                    null,
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    if (trayPrivate) "No private tabs open" else "No tabs open",
+                                    color = TextSecondary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    } else if (!s.quickTabCards) {
+                        val vListState = rememberLazyListState()
+                        LaunchedEffect(visible, trayPrivate, orderedRows.size) {
+                            val curId = s.tabs.getOrNull(s.current)?.id
+                            val idx = orderedRows.indexOfFirst { it.id == curId }
+                            if (idx >= 0) runCatching { vListState.scrollToItem(idx) }
+                        }
+                        LazyColumn(
+                            state = vListState,
+                            reverseLayout = !s.barTop,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 286.dp)
+                                .dragSelect(
+                                    ds = dragSel,
+                                    listState = vListState,
+                                    ids = { orderedRows.map { it.id } },
+                                    selection = { selectedIds },
+                                    onSelection = { selectedIds = it },
+                                    reverseLayout = !s.barTop
+                                ),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(orderedRows, key = { it.id }, contentType = { "quickRow" }) { t ->
+                                val isCurrent = s.tabs.getOrNull(s.current)?.id == t.id
+                                val isSplitSec = s.splitTabId == t.id
+                                val grp = t.groupId?.let { groupMap[it] }
+                                val isSelected = t.id in selectedIds
+                                Box(
+                                    Modifier
+                                        .animateItem(placementSpec = spring(dampingRatio = 0.82f, stiffness = 440f))
+                                        .trackRow(t.id, dragSel)
+                                ) {
+                                    QuickTabListRow(
+                                        tab = t,
+                                        isCurrent = isCurrent,
+                                        isSplitSec = isSplitSec,
+                                        group = grp,
+                                        accent = style.accent,
+                                        selecting = selecting,
+                                        dragActive = dragSel.active,
+                                        selected = isSelected,
+                                        onToggle = { toggleSel(t.id) },
+                                        onSelect = {
+                                            s.selectTab(t)
+                                            onDismiss()
+                                        },
+                                        onClose = {
+                                            val idx = s.tabs.indexOfFirst { it.id == t.id }
+                                            if (idx >= 0) s.closeTab(idx)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        val hListState = rememberLazyListState()
+                        LaunchedEffect(visible, trayPrivate, orderedCards.size) {
+                            val curId = s.tabs.getOrNull(s.current)?.id
+                            val idx = orderedCards.indexOfFirst { it.id == curId }
+                            if (idx >= 0) runCatching { hListState.scrollToItem(idx) }
+                        }
+                        LazyRow(
+                            state = hListState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .dragSelectRow(
+                                    ds = dragSel,
+                                    listState = hListState,
+                                    ids = { orderedCards.map { it.id } },
+                                    selection = { selectedIds },
+                                    onSelection = { selectedIds = it }
+                                ),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 6.dp)
+                        ) {
+                            items(orderedCards, key = { it.id }, contentType = { "quickCard" }) { t ->
+                                val isCurrent = s.tabs.getOrNull(s.current)?.id == t.id
+                                val isSplitSec = s.splitTabId == t.id
+                                val grp = t.groupId?.let { groupMap[it] }
+                                val isSelected = t.id in selectedIds
+                                Box(
+                                    Modifier
+                                        .animateItem(placementSpec = spring(dampingRatio = 0.82f, stiffness = 440f))
+                                        .trackRow(t.id, dragSel)
+                                ) {
+                                    QuickTabSquareCard(
+                                        tab = t,
+                                        isCurrent = isCurrent,
+                                        isSplitSec = isSplitSec,
+                                        group = grp,
+                                        accent = style.accent,
+                                        selecting = selecting,
+                                        dragActive = dragSel.active,
+                                        selected = isSelected,
+                                        onToggle = { toggleSel(t.id) },
+                                        onSelect = {
+                                            s.selectTab(t)
+                                            onDismiss()
+                                        },
+                                        onClose = {
+                                            val idx = s.tabs.indexOfFirst { it.id == t.id }
+                                            if (idx >= 0) s.closeTab(idx)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom Action Bar: morphs cleanly into Full-Tabs TabSelectionActionBar while selecting!
+                    AnimatedContent(
+                        targetState = selecting,
+                        transitionSpec = {
+                            fadeIn(tween(150, easing = AurexMotion.EaseApple)) togetherWith
+                                fadeOut(tween(100, easing = AurexMotion.EaseExit))
+                        },
+                        label = "quickTrayBottom"
+                    ) { isSel ->
+                        if (isSel) {
+                            val allPinned = selTabs.all { it.pinned }
+                            val canShare = selTabs.any { it.url.startsWith("http", true) }
+                            TabSelectionActionBar(
+                                showGroup = !trayPrivate,
+                                allPinned = allPinned,
+                                canShare = canShare,
+                                onGroup = { showBulkGroup = true },
+                                onPinToggle = {
+                                    s.pinTabs(selTabs, !allPinned)
+                                    selectedIds = emptySet()
+                                },
+                                onSleep = {
+                                    s.sleepTabs(selTabs)
+                                    selectedIds = emptySet()
+                                },
+                                onShare = {
+                                    s.shareTabs(selTabs)
+                                    selectedIds = emptySet()
+                                },
+                                onDelete = {
+                                    s.closeTabs(selTabs)
+                                    selectedIds = emptySet()
+                                }
+                            )
+                        } else {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 1.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                // Clean solid Apple-style "+ New tab" pill (Hold -> keyboard ready)
+                                GlowPress(
+                                    onClick = {
+                                        if (trayPrivate) {
+                                            s.requirePrivate {
+                                                s.openUserNewTab(true)
+                                                onDismiss()
+                                            }
+                                        } else {
+                                            s.openUserNewTab(false)
+                                            onDismiss()
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (trayPrivate) {
+                                            s.requirePrivate {
+                                                val before = s.tabs.getOrNull(s.current)
+                                                val fresh = s.newTab("", incognito = true, defer = false, select = true)
+                                                if (fresh !== before) s.editTabId = fresh.id
+                                                onDismiss()
+                                            }
+                                        } else {
+                                            val before = s.tabs.getOrNull(s.current)
+                                            val fresh = s.newTab("", incognito = false, defer = false, select = true)
+                                            if (fresh !== before) s.editTabId = fresh.id
+                                            onDismiss()
+                                        }
+                                    },
+                                    shape = Capsule,
+                                    glassBody = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                        .tintedGlass(Capsule, modeAccent, swell = 0.04f)
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxSize().padding(horizontal = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(AppleIcons.Add, null, tint = onAccent(modeAccent), modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(
+                                            if (trayPrivate) "New private" else "New tab",
+                                            color = onAccent(modeAccent),
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+
+                                // Reopen closed tabs (shown when closed tabs exist)
+                                if (!trayPrivate && s.recentlyClosed.isNotEmpty()) {
+                                    GlassIconButton(
+                                        AppleIcons.History,
+                                        "Recently closed tabs",
+                                        onClick = {
+                                            Haptics.fire(view, Hx.TICK)
+                                            showToolsMenu = false
+                                            showClosedSheet = true
+                                        },
+                                        size = 38.dp,
+                                        iconSize = 17.dp,
+                                        tint = TextPrimary,
+                                        filled = true
+                                    )
+                                }
+
+                                // Expand into Full-Screen Tab Manager
+                                GlassIconButton(
+                                    AppleIcons.Fullscreen,
+                                    "Full tab manager",
+                                    onClick = {
+                                        Haptics.fire(view, Hx.WINDOW_OPEN)
+                                        onDismiss()
+                                        onOpenFullTabs()
+                                    },
+                                    size = 38.dp,
+                                    iconSize = 17.dp,
+                                    tint = TextPrimary,
+                                    filled = true
+                                )
+                            }
+                        }
+                    }
+
+                    if (s.barTop) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .then(trayHandleMod)
+                                .padding(vertical = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(38.dp)
+                                    .height(3.5.dp)
+                                    .clip(Capsule)
+                                    .background(TextTertiary.copy(alpha = 0.55f))
+                            )
+                        }
+                    }
+                }
+            }
+
+            // ── Essential 3-Dot Menu (Only high-frequency actions + Close all tabs) ──
+            LiquidFloatingWindow(
+                visible = showToolsMenu,
+                onDismiss = { showToolsMenu = false },
+                fromTop = s.barTop,
+                anchorOffset = barClearance + 66.dp
+            ) {
+                val curId = s.tabs.getOrNull(s.current)?.id
+                val otherModeTabs = modeTabs.filter { it.id != curId && !it.pinned }
+                val dupCount = remember(modeTabs, trayPrivate) { s.duplicateTabCount(trayPrivate) }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    TabToolRow(AppleIcons.FitScreen, if (s.splitActive) "Exit split screen" else "Split screen") {
+                        showToolsMenu = false
+                        if (s.splitActive) s.closeSplitScreen() else s.openSplitScreen()
+                        onDismiss()
+                    }
+                    if (dupCount > 0) {
+                        TabToolRow(AppleIcons.ContentCopy, "Merge duplicates", dupCount.toString()) {
+                            showToolsMenu = false
+                            s.mergeDuplicateTabs(trayPrivate)
+                        }
+                    }
+                    if (otherModeTabs.isNotEmpty() || modeTabs.isNotEmpty()) {
+                        Box(Modifier.fillMaxWidth().padding(vertical = 2.dp).height(0.5.dp).background(Separator))
+                    }
+                    if (otherModeTabs.isNotEmpty()) {
+                        TabToolRow(
+                            AppleIcons.Close,
+                            if (trayPrivate) "Close other private tabs" else "Close other tabs",
+                            otherModeTabs.size.toString(),
+                            destructive = true
+                        ) {
+                            showToolsMenu = false
+                            Haptics.fire(view, Hx.WARN)
+                            s.closeTabs(otherModeTabs)
+                        }
+                    }
+                    if (modeTabs.isNotEmpty()) {
+                        TabToolRow(
+                            AppleIcons.DeleteSweep,
+                            if (trayPrivate) "Close all private tabs" else "Close all tabs",
+                            destructive = true
+                        ) {
+                            showToolsMenu = false
+                            if (trayPrivate) {
+                                Haptics.fire(view, Hx.WARN)
+                                s.closeTabs(modeTabs)
+                                trayPrivate = false
+                            } else {
+                                confirmCloseAll = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Recently Closed Universal Floating Window (matches Menu & Download Window!) ──
+            RecentlyClosedDialog(
+                visible = showClosedSheet,
+                s = s,
+                fromTop = s.barTop,
+                anchorOffset = barClearance,
+                onRestore = { entry ->
+                    s.restoreClosedTab(entry)
+                    showClosedSheet = false
+                    onDismiss()
+                },
+                onDismiss = { showClosedSheet = false }
+            )
+
+            if (showBulkGroup && selTabs.isNotEmpty()) {
+                BulkGroupDialog(
+                    groups = groups,
+                    count = selTabs.size,
+                    anyGrouped = selTabs.any { it.groupId != null },
+                    onPickGroup = { gid ->
+                        s.groupTabs(selTabs, gid)
+                        showBulkGroup = false
+                        selectedIds = emptySet()
+                    },
+                    onNewGroup = {
+                        assignAfterCreateTabs = selTabs
+                        showBulkGroup = false
+                        creatingGroup = true
+                    },
+                    onDismiss = { showBulkGroup = false }
+                )
+            }
+
+            if (creatingGroup) {
+                TabGroupEditorDialog(
+                    initial = null,
+                    onSave = { name, color, icon ->
+                        val created = s.createTabGroup(name, color, icon)
+                        if (assignAfterCreateTabs.isNotEmpty()) {
+                            s.groupTabs(assignAfterCreateTabs, created.id)
+                            selectedIds = emptySet()
+                        }
+                        creatingGroup = false
+                        assignAfterCreateTabs = emptyList()
+                    },
+                    onDelete = null,
+                    onDismiss = {
+                        creatingGroup = false
+                        assignAfterCreateTabs = emptyList()
+                    }
+                )
+            }
+
+            if (confirmCloseAll) {
+                val hasPinned = s.tabs.any { it.pinned }
+                GlassConfirmDialog(
+                    "Close all tabs?",
+                    if (hasPinned) "Unpinned tabs will close (pinned tabs stay safe and closed tabs can be reopened)."
+                    else "Every open tab will close and can be reopened from Recently closed.",
+                    "Close all",
+                    destructive = true,
+                    onConfirm = {
+                        confirmCloseAll = false
+                        s.closeAllTabs(includePinned = false)
+                        onDismiss()
+                    },
+                    onDismiss = { confirmCloseAll = false }
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Compact vertical tab row in QuickTabTray:
+ *  - Swipe LEFT or RIGHT smoothly to close (axis-locked + VelocityTracker flick support + rich haptics).
+ *  - Orange ([CurrentTabColor]) ring for current tab, Apple Blue + [SelectDot] when multi-selecting.
+ *  - Hold & drag UP/DOWN (handled by parent `dragSelect`) to multi-select!
+ */
+@Composable
+private fun QuickTabListRow(
+    tab: Tab,
+    isCurrent: Boolean,
+    isSplitSec: Boolean,
+    group: TabGroup?,
+    accent: Color,
+    selecting: Boolean,
+    dragActive: Boolean,
+    selected: Boolean,
+    onToggle: () -> Unit,
+    onSelect: () -> Unit,
+    onClose: () -> Unit
+) {
+    val dark = LocalPalette.current.dark
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val rowShape = RoundedCornerShape(18.dp)
+    val playingMedia = tab.videoPlaying || tab.audioPlaying
+    val badTint = Bad
+    val onCloseNow by rememberUpdatedState(onClose)
+
+    val offsetX = remember(tab.id) { Animatable(0f) }
+    var liveX by remember(tab.id) { mutableFloatStateOf(0f) }
+    var dragging by remember(tab.id) { mutableStateOf(false) }
+    var armed by remember(tab.id) { mutableStateOf(false) }
+    var closing by remember(tab.id) { mutableStateOf(false) }
+    var rowW by remember(tab.id) { mutableFloatStateOf(300f) }
+
+    LaunchedEffect(selecting, dragActive) {
+        if ((selecting || dragActive) && (dragging || offsetX.value != 0f) && !closing) {
+            dragging = false; liveX = 0f; armed = false
+            offsetX.animateTo(0f, spring(dampingRatio = 0.78f, stiffness = 540f))
+        }
+    }
+
+    val selA by animateFloatAsState(if (selected) 1f else 0f, tween(150), label = "qRowSel")
+    val armedPop by animateFloatAsState(
+        if (armed) 1.24f else 1f,
+        spring(dampingRatio = 0.46f, stiffness = 540f),
+        label = "qRowArmedPop"
+    )
+    val pop = remember(tab.id) { Animatable(1f) }
+    var firstSel by remember(tab.id) { mutableStateOf(true) }
+    LaunchedEffect(selected) {
+        if (firstSel) { firstSel = false; return@LaunchedEffect }
+        pop.snapTo(if (selected) 0.965f else 1.015f)
+        pop.animateTo(1f, spring(dampingRatio = 0.56f, stiffness = 560f))
+    }
+
+    val curX = if (dragging) liveX else offsetX.value
+    val threshPx = with(LocalDensity.current) { 82.dp.toPx() }
+    val flickMinPx = with(LocalDensity.current) { 30.dp.toPx() }
+    val swipeFrac = (abs(curX) / threshPx).coerceIn(0f, 1f)
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .onSizeChanged { rowW = it.width.toFloat().coerceAtLeast(1f) }
+            .clip(rowShape)
+            .drawBehind {
+                if (swipeFrac > 0.03f) {
+                    drawRoundRect(
+                        color = badTint.copy(alpha = (0.14f + 0.20f * swipeFrac)),
+                        cornerRadius = CornerRadius(18.dp.toPx(), 18.dp.toPx())
+                    )
+                }
+            }
+            .pointerInput(tab.id, selecting, dragActive) {
+                if (selecting || dragActive) return@pointerInput
+                val slop = viewConfiguration.touchSlop * 0.85f
+                val tracker = VelocityTracker()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    tracker.resetTracking()
+                    tracker.addPosition(down.uptimeMillis, down.position)
+                    var started = false
+                    var accX = 0f
+                    var accY = 0f
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                        val ch = ev.changes.firstOrNull { it.id == down.id }
+                        if (ch == null || !ch.pressed || ch.changedToUpIgnoreConsumed()) {
+                            if (started && !closing) {
+                                val finalX = liveX
+                                val vx = tracker.calculateVelocity().x
+                                val flickClose = abs(finalX) >= flickMinPx && abs(vx) >= 560f && (finalX * vx) > 0f
+                                val shouldClose = abs(finalX) >= threshPx || flickClose
+                                dragging = false
+                                armed = false
+                                if (shouldClose) {
+                                    closing = true
+                                    val dir = if (finalX >= 0f) 1f else -1f
+                                    Haptics.fire(view, Hx.WARN)
+                                    scope.launch {
+                                        offsetX.snapTo(finalX)
+                                        offsetX.animateTo(dir * (rowW + 80f), tween(155, easing = FastOutLinearInEasing))
+                                        onCloseNow()
+                                    }
+                                } else {
+                                    scope.launch {
+                                        offsetX.snapTo(finalX)
+                                        offsetX.animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 540f))
+                                        liveX = 0f
+                                    }
+                                }
+                            }
+                            break
+                        }
+                        if (ch.isConsumed && !started) break
+                        val d = ch.positionChange()
+                        tracker.addPosition(ch.uptimeMillis, ch.position)
+                        if (!started) {
+                            accX += d.x
+                            accY += d.y
+                            if (abs(accX) > slop && abs(accX) > abs(accY) * 1.2f) {
+                                started = true
+                                dragging = true
+                                liveX = accX
+                                ch.consume()
+                                Haptics.fire(view, Hx.PRESS)
+                                scope.launch { offsetX.stop() }
+                            } else if (abs(accY) > slop * 1.25f) {
+                                break
+                            }
+                        } else {
+                            ch.consume()
+                            liveX = (liveX + d.x).coerceIn(-rowW * 0.95f, rowW * 0.95f)
+                            val nowArmed = abs(liveX) >= threshPx
+                            if (nowArmed != armed) {
+                                armed = nowArmed
+                                Haptics.fire(view, if (nowArmed) Hx.THRESHOLD else Hx.TICK)
+                            }
+                        }
+                    }
+                }
+            }
+    ) {
+        if (swipeFrac > 0.06f) {
+            Box(
+                Modifier
+                    .align(if (curX >= 0f) Alignment.CenterStart else Alignment.CenterEnd)
+                    .padding(horizontal = 16.dp)
+                    .graphicsLayer {
+                        val sc = (0.76f + 0.24f * swipeFrac) * armedPop
+                        scaleX = sc; scaleY = sc; alpha = swipeFrac
+                    }
+            ) {
+                Icon(AppleIcons.Delete, "Close tab", tint = if (armed) Color.White else BadText, modifier = Modifier.size(19.dp))
+            }
+        }
+
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    translationX = curX
+                    val sc = pop.value
+                    scaleX = sc; scaleY = sc
+                    alpha = 1f - 0.35f * (abs(curX) / rowW).coerceIn(0f, 1f)
+                }
+                .groupedSurface(rowShape, reactive = false)
+                .drawWithContent {
+                    drawContent()
+                    if (selA > 0.005f) {
+                        drawRoundRect(
+                            accent.copy(alpha = 0.19f * selA),
+                            cornerRadius = CornerRadius(18.dp.toPx(), 18.dp.toPx())
+                        )
+                    }
+                    if (!tab.isHome && tab.progress < 0.999f) {
+                        val h = 1.8.dp.toPx()
+                        val w = size.width * tab.progress.coerceIn(0.04f, 1f)
+                        drawRect(
+                            color = accent,
+                            topLeft = Offset(0f, size.height - h),
+                            size = Size(w, h)
+                        )
+                    }
+                }
+                .then(
+                    when {
+                        selected -> Modifier.border(2.dp, accent, rowShape)
+                        armed -> Modifier.border(1.8.dp, badTint.copy(alpha = 0.82f), rowShape)
+                        isCurrent && !selecting -> Modifier.border(1.8.dp, CurrentTabColor, rowShape)
+                        isCurrent -> Modifier.border(1.dp, CurrentTabColor.copy(alpha = 0.35f), rowShape)
+                        isSplitSec && !selecting -> Modifier.border(1.4.dp, SplitTabColor, rowShape)
+                        else -> Modifier
+                    }
+                )
+                .tapOrHold(
+                    onTap = { if (selecting) onToggle() else onSelect() },
+                    onHold = {},
+                    holdEnabled = false,
+                    tapKind = if (selecting) (if (selected) Hx.TOGGLE_OFF else Hx.TOGGLE_ON) else Hx.TAP
+                )
+                .padding(start = 10.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            if (selecting) {
+                SelectDot(selected, accent)
+            }
+            SiteBadge(
+                if (tab.isHome) "Aurex" else hostOf(tab.url),
+                30.dp,
+                bitmap = tab.favicon
+            )
+            Column(Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    if (!selecting && (isCurrent || isSplitSec)) {
+                        Box(
+                            Modifier
+                                .size(6.5.dp)
+                                .background(if (isSplitSec) SplitTabColor else CurrentTabColor, CircleShape)
+                        )
+                    }
+                    if (tab.pinned) {
+                        Icon(AppleIcons.Star, null, tint = CurrentTabColor, modifier = Modifier.size(12.dp))
+                    }
+                    Text(
+                        if (tab.isHome) (if (tab.incognito) "Private start page" else "Start page")
+                        else tab.title.ifBlank { hostOf(tab.url) },
+                        color = TextPrimary,
+                        fontSize = 13.5.sp,
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        when {
+                            tab.isHome -> if (tab.incognito) "Private" else "Home"
+                            else -> hostOf(tab.url).removePrefix("www.")
+                        },
+                        color = if (isCurrent && !selecting) CurrentTabColor else TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = if (isCurrent && !selecting) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (group != null) {
+                        Text(
+                            "· ${group.name}",
+                            color = Color(group.color),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    } else if (tab.isSleeping) {
+                        Icon(AppleIcons.DarkMode, null, tint = TextTertiary, modifier = Modifier.size(11.dp))
+                    }
+                }
+            }
+            if (playingMedia) {
+                Box(
+                    Modifier
+                        .clip(Capsule)
+                        .background(SplitTabColor.copy(alpha = if (dark) 0.18f else 0.14f), Capsule)
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(AppleIcons.Audiotrack, "Playing media", tint = SplitTabColor, modifier = Modifier.size(12.dp))
+                }
+            } else if (!tab.isHome && tab.progress < 0.999f) {
+                Text(
+                    "${(tab.progress * 100).toInt()}%",
+                    color = accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            if (!selecting) {
+                GlassIconButton(
+                    AppleIcons.Close,
+                    "Close tab",
+                    onClick = {
+                        Haptics.fire(view, Hx.TICK)
+                        onClose()
+                    },
+                    size = 28.dp,
+                    iconSize = 13.dp,
+                    filled = false
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Square quick tab card in QuickTabTray ([LazyRow]):
+ *  - Swipe UP or DOWN smoothly to close (VelocityTracker flick + axis-lock + bouncy armed badge + haptics).
+ *  - Orange ([CurrentTabColor]) ring for current tab, Apple Blue + [SelectDot] when multi-selecting.
+ *  - Hold & drag LEFT/RIGHT (handled by parent `dragSelectRow`) to multi-select!
+ */
+@Composable
+private fun QuickTabSquareCard(
+    tab: Tab,
+    isCurrent: Boolean,
+    isSplitSec: Boolean,
+    group: TabGroup?,
+    accent: Color,
+    selecting: Boolean,
+    dragActive: Boolean,
+    selected: Boolean,
+    onToggle: () -> Unit,
+    onSelect: () -> Unit,
+    onClose: () -> Unit
+) {
+    val dark = LocalPalette.current.dark
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val cardShape = RoundedCornerShape(22.dp)
+    val innerShape = RoundedCornerShape(14.dp)
+    val playingMedia = tab.videoPlaying || tab.audioPlaying
+    val badTint = Bad
+    val onCloseNow by rememberUpdatedState(onClose)
+    val ink = when {
+        tab.incognito -> Color(0xFFBF5AF2)
+        group != null -> Color(group.color)
+        else -> accent
+    }
+
+    val offsetY = remember(tab.id) { Animatable(0f) }
+    var liveY by remember(tab.id) { mutableFloatStateOf(0f) }
+    var dragging by remember(tab.id) { mutableStateOf(false) }
+    var armed by remember(tab.id) { mutableStateOf(false) }
+    var closing by remember(tab.id) { mutableStateOf(false) }
+
+    LaunchedEffect(selecting, dragActive) {
+        if ((selecting || dragActive) && (dragging || offsetY.value != 0f) && !closing) {
+            dragging = false; liveY = 0f; armed = false
+            offsetY.animateTo(0f, spring(dampingRatio = 0.78f, stiffness = 540f))
+        }
+    }
+
+    val selA by animateFloatAsState(if (selected) 1f else 0f, tween(150), label = "qCardSel")
+    val armedPop by animateFloatAsState(
+        if (armed) 1.24f else 1f,
+        spring(dampingRatio = 0.46f, stiffness = 540f),
+        label = "qCardArmedPop"
+    )
+    val pop = remember(tab.id) { Animatable(1f) }
+    var firstSel by remember(tab.id) { mutableStateOf(true) }
+    LaunchedEffect(selected) {
+        if (firstSel) { firstSel = false; return@LaunchedEffect }
+        pop.snapTo(if (selected) 0.94f else 1.02f)
+        pop.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = 560f))
+    }
+
+    val curY = if (dragging) liveY else offsetY.value
+    val threshPx = with(LocalDensity.current) { 42.dp.toPx() }
+    val flickMinPx = with(LocalDensity.current) { 18.dp.toPx() }
+    val swipeFrac = (abs(curY) / threshPx).coerceIn(0f, 1f)
+
+    Box(
+        Modifier
+            .size(124.dp)
+            .pointerInput(tab.id, selecting, dragActive) {
+                if (selecting || dragActive) return@pointerInput
+                val slop = viewConfiguration.touchSlop * 0.75f
+                val tracker = VelocityTracker()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    tracker.resetTracking()
+                    tracker.addPosition(down.uptimeMillis, down.position)
+                    var started = false
+                    var accX = 0f
+                    var accY = 0f
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                        val ch = ev.changes.firstOrNull { it.id == down.id }
+                        if (ch == null || !ch.pressed || ch.changedToUpIgnoreConsumed()) {
+                            if (started && !closing) {
+                                val finalY = liveY
+                                val vy = tracker.calculateVelocity().y
+                                val flickClose = abs(finalY) >= flickMinPx && abs(vy) >= 500f && (finalY * vy) > 0f
+                                val shouldClose = abs(finalY) >= threshPx || flickClose
+                                dragging = false
+                                armed = false
+                                if (shouldClose) {
+                                    closing = true
+                                    val dir = if (finalY >= 0f) 1f else -1f
+                                    Haptics.fire(view, Hx.WARN)
+                                    scope.launch {
+                                        offsetY.snapTo(finalY)
+                                        offsetY.animateTo(dir * 250f, tween(145, easing = FastOutLinearInEasing))
+                                        onCloseNow()
+                                    }
+                                } else {
+                                    scope.launch {
+                                        offsetY.snapTo(finalY)
+                                        offsetY.animateTo(0f, spring(dampingRatio = 0.68f, stiffness = 520f))
+                                        liveY = 0f
+                                    }
+                                }
+                            }
+                            break
+                        }
+                        if (ch.isConsumed && !started) break
+                        val d = ch.positionChange()
+                        tracker.addPosition(ch.uptimeMillis, ch.position)
+                        if (!started) {
+                            accX += d.x
+                            accY += d.y
+                            if (abs(accY) > slop && abs(accY) > abs(accX) * 1.15f) {
+                                started = true
+                                dragging = true
+                                liveY = accY
+                                ch.consume()
+                                Haptics.fire(view, Hx.PRESS)
+                                scope.launch { offsetY.stop() }
+                            } else if (abs(accX) > slop * 1.25f) {
+                                break
+                            }
+                        } else {
+                            ch.consume()
+                            liveY = (liveY + d.y).coerceIn(-180f, 180f)
+                            val nowArmed = abs(liveY) >= threshPx
+                            if (nowArmed != armed) {
+                                armed = nowArmed
+                                Haptics.fire(view, if (nowArmed) Hx.THRESHOLD else Hx.TICK)
+                            }
+                        }
+                    }
+                }
+            }
+    ) {
+        // Bouncy red delete reveal behind the card while swiping up or down
+        if (swipeFrac > 0.08f) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .clip(cardShape)
+                    .background(badTint.copy(alpha = (0.14f + 0.18f * swipeFrac)), cardShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .graphicsLayer {
+                            val sc = (0.76f + 0.24f * swipeFrac) * armedPop
+                            scaleX = sc; scaleY = sc; alpha = swipeFrac
+                        }
+                        .clip(CircleShape)
+                        .background(if (armed) badTint else badTint.copy(alpha = 0.24f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        AppleIcons.Delete,
+                        "Close tab",
+                        tint = if (armed) Color.White else BadText,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+            }
+        }
+
+        Column(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    translationY = curY
+                    val sc = pop.value * (1f - 0.06f * swipeFrac)
+                    scaleX = sc; scaleY = sc
+                    alpha = (1f - 0.62f * (abs(curY) / 140f).coerceIn(0f, 1f)).coerceIn(0f, 1f)
+                }
+                .groupedSurface(cardShape, reactive = false)
+                .drawWithContent {
+                    drawContent()
+                    if (selA > 0.005f) {
+                        drawRoundRect(
+                            accent.copy(alpha = 0.20f * selA),
+                            cornerRadius = CornerRadius(22.dp.toPx(), 22.dp.toPx())
+                        )
+                    }
+                    if (!tab.isHome && tab.progress < 0.999f) {
+                        val h = 1.8.dp.toPx()
+                        val w = size.width * tab.progress.coerceIn(0.05f, 1f)
+                        drawRect(
+                            color = accent,
+                            topLeft = Offset(0f, size.height - h),
+                            size = Size(w, h)
+                        )
+                    }
+                }
+                .then(
+                    when {
+                        selected -> Modifier.border(2.2.dp, accent, cardShape)
+                        armed -> Modifier.border(2.dp, badTint.copy(alpha = 0.85f), cardShape)
+                        isCurrent && !selecting -> Modifier.border(2.dp, CurrentTabColor, cardShape)
+                        isCurrent -> Modifier.border(1.dp, CurrentTabColor.copy(alpha = 0.35f), cardShape)
+                        isSplitSec && !selecting -> Modifier.border(1.5.dp, SplitTabColor, cardShape)
+                        else -> Modifier
+                    }
+                )
+                .tapOrHold(
+                    onTap = { if (selecting) onToggle() else onSelect() },
+                    onHold = {},
+                    holdEnabled = false,
+                    tapKind = if (selecting) (if (selected) Hx.TOGGLE_OFF else Hx.TOGGLE_ON) else Hx.TAP
+                )
+                .padding(7.dp)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().height(24.dp).padding(start = 3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (!selecting && (isCurrent || isSplitSec || group != null)) {
+                    val dotColor = when {
+                        isSplitSec -> SplitTabColor
+                        isCurrent -> CurrentTabColor
+                        else -> ink
+                    }
+                    Box(Modifier.size(6.5.dp).background(dotColor, CircleShape))
+                    Spacer(Modifier.width(4.dp))
+                }
+                Text(
+                    if (tab.isHome) "New tab" else tab.title.ifBlank { hostOf(tab.url) },
+                    color = TextPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (selecting) {
+                    Spacer(Modifier.width(4.dp))
+                    SelectDot(selected, accent)
+                } else {
+                    GlassIconButton(
+                        AppleIcons.Close,
+                        "Close tab",
+                        onClick = {
+                            Haptics.fire(view, Hx.TICK)
+                            onClose()
+                        },
+                        size = 22.dp,
+                        iconSize = 11.dp,
+                        filled = false
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .clip(innerShape)
+                    .background(ink.copy(alpha = if (tab.incognito) 0.16f else (if (dark) 0.10f else 0.08f)), innerShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier.padding(horizontal = 6.dp)
+                ) {
+                    SiteBadge(
+                        if (tab.isHome) "Aurex" else hostOf(tab.url),
+                        34.dp,
+                        bitmap = tab.favicon
+                    )
+                    Spacer(Modifier.height(5.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        if (playingMedia) {
+                            Icon(AppleIcons.Audiotrack, null, tint = SplitTabColor, modifier = Modifier.size(11.dp))
+                        } else if (tab.pinned) {
+                            Icon(AppleIcons.Star, null, tint = CurrentTabColor, modifier = Modifier.size(10.dp))
+                        } else if (tab.incognito) {
+                            Icon(AppleIcons.Incognito, null, tint = ink, modifier = Modifier.size(11.dp))
+                        }
+                        Text(
+                            when {
+                                tab.isHome -> if (tab.incognito) "Private" else "Start"
+                                else -> hostOf(tab.url).removePrefix("www.")
+                            },
+                            color = if (isCurrent && !selecting) CurrentTabColor else TextSecondary,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (isCurrent && !selecting) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
     }
 }

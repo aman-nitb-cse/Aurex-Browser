@@ -14,6 +14,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -132,6 +133,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -150,18 +152,23 @@ enum class Panel { Tabs, Bookmarks, History, Downloads, Media, Settings }
 
 /** Toolbar actions users can show, hide and reorder. */
 val TOOLBAR_ACTIONS = listOf(
+    "newtab" to "New tab",
+    "tabs" to "Tabs",
     "back" to "Back",
     "forward" to "Forward",
     "home" to "Home",
     "download" to "Downloads",
-    "tabs" to "Tabs",
     "bookmark" to "Bookmark",
-    "share" to "Share",
-    "private" to "Private tab",
-    "reader" to "Reader",
-    "desktop" to "Desktop site",
-    "screenshot" to "Screenshot",
     "history" to "History",
+    "private" to "Private tab",
+    "close_tab" to "Close tab",
+    "share" to "Share",
+    "find" to "Find",
+    "darksite" to "Dark mode",
+    "desktop" to "Desktop",
+    "reader" to "Reader",
+    "split" to "Split screen",
+    "screenshot" to "Screenshot",
     "menu" to "Menu"
 )
 
@@ -176,27 +183,56 @@ fun MainScreen(s: BrowserState) {
     val keyboard = LocalSoftwareKeyboardController.current
 
     var panel by remember { mutableStateOf<Panel?>(null) }
+    var quickTabs by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     var findOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(s.findTriggerTick) { if (s.findTriggerTick > 0 && !activeTab.isHome) { panel = null; menu = false; editing = false; findOpen = true } }
+    LaunchedEffect(s.findTriggerTick) { if (s.findTriggerTick > 0 && !activeTab.isHome) { panel = null; quickTabs = false; menu = false; editing = false; findOpen = true } }
     var findQuery by remember { mutableStateOf("") }
     var shownPanel by remember { mutableStateOf(Panel.Tabs) }
-    val openPanel: (Panel) -> Unit = { shownPanel = it; panel = it }
+    val openPanel: (Panel) -> Unit = { targetPanel ->
+        if (targetPanel != Panel.Media && !s.bare && !s.pipEntering && !s.pipMode &&
+            s.fullscreen == null && s.shotSession == null && s.miniPipTabId < 0
+        ) {
+            val cur = s.tabs.getOrNull(s.current)
+            if (cur != null && s.isVideoPlayingTab(cur) && s.canAutoMiniPip(cur)) {
+                s.enterMiniPip(cur)
+            }
+        }
+        shownPanel = targetPanel
+        panel = targetPanel
+    }
+    LaunchedEffect(panel) {
+        val p = panel
+        val cur = s.tabs.getOrNull(s.current)
+        if (p != null && p != Panel.Media && !s.bare && !s.pipEntering && !s.pipMode &&
+            s.fullscreen == null && s.shotSession == null
+        ) {
+            if (s.miniPipTabId < 0 && cur != null && s.isVideoPlayingTab(cur) && s.canAutoMiniPip(cur)) {
+                s.enterMiniPip(cur)
+            }
+        } else if (p == null || p == Panel.Media) {
+            if (cur != null && s.miniPipTabId == cur.id) {
+                s.exitMiniPip(returnToTab = false, pauseVideo = false)
+            }
+        }
+    }
     val dragSign by remember { derivedStateOf { if (s.pageDrag > 0f) 1 else if (s.pageDrag < 0f) -1 else 0 } }
 
     LaunchedEffect(tab.id) {
-        // A tab opened by holding the Tabs button starts with the address bar focused and the keyboard up.
-        editing = s.editTabId == tab.id
-        if (editing) s.editTabId = -1
+        // A tab opened with editTabId starts with the address bar focused and the keyboard up (once unlocked).
+        val wantEdit = s.editTabId == tab.id && !(tab.incognito && s.privateLocked)
+        editing = wantEdit
+        if (wantEdit) s.editTabId = -1
+        quickTabs = false
         menu = false
         findOpen = false
         findQuery = ""
         s.barVisible = true
         s.cancelShot()
     }
-    LaunchedEffect(activeTab.id, s.editTabId, panel) {
-        if (panel == null && s.editTabId >= 0 && s.editTabId == activeTab.id) {
+    LaunchedEffect(activeTab.id, s.editTabId, panel, s.privateLocked) {
+        if (panel == null && s.editTabId >= 0 && s.editTabId == activeTab.id && !(activeTab.incognito && s.privateLocked)) {
             menu = false
             findOpen = false
             s.barVisible = true
@@ -215,12 +251,13 @@ fun MainScreen(s: BrowserState) {
     LaunchedEffect(s.closePanelsTick) {
         if (s.closePanelsTick > 0) {
             panel = null
+            quickTabs = false
             menu = false
             findOpen = false
         }
     }
-    LaunchedEffect(editing, menu, panel, findOpen, s.linkMenu, s.siteSecurityTab, s.sitePermissionPrompt, s.securityWarning) {
-        s.toolbarLocked = editing || menu || panel != null || findOpen || s.linkMenu != null || s.siteSecurityTab != null || s.sitePermissionPrompt != null || s.securityWarning != null
+    LaunchedEffect(editing, quickTabs, menu, panel, findOpen, s.linkMenu, s.siteSecurityTab, s.homeShortcutPrompt, s.sitePermissionPrompt, s.securityWarning) {
+        s.toolbarLocked = editing || quickTabs || menu || panel != null || findOpen || s.linkMenu != null || s.siteSecurityTab != null || s.homeShortcutPrompt != null || s.sitePermissionPrompt != null || s.securityWarning != null
     }
     // PiP starting (Home / gesture / back / PiP button) while something covers the page (Downloads, Settings,
     // Tabs, the menu, the address bar, the find bar, a sheet): close it all, so the PiP window shows the VIDEO
@@ -229,12 +266,14 @@ fun MainScreen(s: BrowserState) {
     LaunchedEffect(s.pipEntering, s.pipMode) {
         if (s.pipEntering || s.pipMode) {
             panel = null
+            quickTabs = false
             menu = false
             editing = false
             if (findOpen) { findOpen = false; findQuery = ""; s.clearFind(tab) }
             s.qualityPrompt = null
             s.linkMenu = null
             s.siteSecurityTab = null
+            s.homeShortcutPrompt = null
             s.screenshot = null
             keyboard?.hide()
         }
@@ -253,6 +292,7 @@ fun MainScreen(s: BrowserState) {
             s.screenshot != null -> s.screenshot = null
             s.securityWarning != null -> s.securityWarning?.onBack?.invoke()
             s.sitePermissionPrompt != null -> s.sitePermissionPrompt?.onDecision?.invoke(false, false)
+            s.homeShortcutPrompt != null -> s.homeShortcutPrompt = null
             s.siteSecurityTab != null -> s.siteSecurityTab = null
             s.linkMenu != null -> s.linkMenu = null
             s.jsDialog != null -> {
@@ -260,6 +300,7 @@ fun MainScreen(s: BrowserState) {
                 s.jsDialog = null
             }
             panel != null -> panel = null
+            quickTabs -> quickTabs = false
             menu -> menu = false
             s.fullscreen != null -> s.exitFullscreen()
             findOpen -> {
@@ -268,10 +309,11 @@ fun MainScreen(s: BrowserState) {
             editing -> {
                 editing = false; keyboard?.hide()
             }
+            !activeTab.isHome && activeTab.progress < 0.99f -> s.stopLoading(activeTab)
             s.canGoBack(activeTab) -> s.navigateBack(activeTab)
             !activeTab.isHome -> s.navigateBack(activeTab)
             s.splitActive -> s.closeSplitScreen()
-            s.tabs.size > 1 -> s.closeTab(s.current)
+            activeTab.incognito || s.modeTabCount(false) > 1 -> s.closeTab(s.current)
             // closing the app while a video plays: the page video goes into PiP instead of being killed
             else -> if ((act as? MainActivity)?.exitWithPip() != true) act?.finish()
         }
@@ -293,7 +335,7 @@ fun MainScreen(s: BrowserState) {
             if (editing) { editing = false; keyboard?.hide() }
         }
     }
-    val anyWebWindowOpen = menu || s.linkMenu != null || s.qualityPrompt != null || findOpen || s.jsDialog != null || s.screenshot != null || (s.update.visible && s.update.info != null)
+    val anyWebWindowOpen = quickTabs || menu || s.linkMenu != null || s.qualityPrompt != null || findOpen || s.jsDialog != null || s.screenshot != null || (s.update.visible && s.update.info != null)
     val webCopyPool = remember { arrayOfNulls<android.graphics.Bitmap>(2) }
     var webCopySlot by remember { mutableIntStateOf(0) }
 
@@ -393,8 +435,8 @@ fun MainScreen(s: BrowserState) {
                             onMenu = { menu = true }
                         )
                     } else {
-                        val neighbour = if (dragSign != 0 && s.tabs.size > 1)
-                            s.tabs[(s.current + (if (dragSign > 0) -1 else 1) + s.tabs.size) % s.tabs.size]
+                        val neighbour = if (dragSign != 0)
+                            s.adjacentModeTab(if (dragSign > 0) -1 else 1)
                         else null
                         for (page in listOfNotNull(tab, neighbour).distinct()) {
                             key(page.id) {
@@ -407,6 +449,7 @@ fun MainScreen(s: BrowserState) {
                                     page = page,
                                     isCurrent = page.id == tab.id,
                                     swiping = dragSign != 0,
+                                    panelCoversPage = panel != null && panel != Panel.Media,
                                     ignoreWebIme = editing,
                                     liveBackdrop = if (page.id == tab.id && !page.isHome && page.error == null && panel == null && !s.bare && s.fullscreen == null && s.shotSession == null) pageBackdrop else null,
                                     onSearch = { editing = true },
@@ -454,9 +497,10 @@ fun MainScreen(s: BrowserState) {
                         tab = activeTab,
                         editing = editing,
                         hideForKeyboard = hideBottomForWebIme,
-                        onEditing = { editing = it },
-                        onMenu = { menu = true },
-                        onPanel = openPanel
+                        onEditing = { if (it) quickTabs = false; editing = it },
+                        onQuickTabs = { menu = false; findOpen = false; quickTabs = !quickTabs },
+                        onMenu = { quickTabs = false; menu = true },
+                        onPanel = { p -> quickTabs = false; openPanel(p) }
                     )
                 }
                 if (s.barTop) {
@@ -553,6 +597,16 @@ fun MainScreen(s: BrowserState) {
 
         }
 
+        // Soul-style instant bottom Quick Tab Tray (Tap Tabs icon -> quick strip; Hold Tabs icon -> full screen)
+        if (overlaysOn) {
+            QuickTabTray(
+                visible = quickTabs,
+                s = s,
+                onDismiss = { quickTabs = false },
+                onOpenFullTabs = { quickTabs = false; openPanel(Panel.Tabs) }
+            )
+        }
+
         // Right-side fluid three-dot drawer
         // (not composed at all while PiP starts / is open: removed at once, no exit animation inside the PiP window)
         if (overlaysOn) {
@@ -589,7 +643,7 @@ fun MainScreen(s: BrowserState) {
                         fadeOut(tween(115, easing = AurexMotion.EaseExit))
         ) {
             androidx.compose.runtime.CompositionLocalProvider(LocalWindowInteractive provides isPanelOpen) {
-                PanelHost(s = s, panel = shownPanel, onClose = { panel = null }, onPanel = { panel = it })
+                PanelHost(s = s, panel = shownPanel, onClose = { panel = null }, onPanel = openPanel)
             }
         }
 
@@ -597,14 +651,15 @@ fun MainScreen(s: BrowserState) {
         // Audio Pill hides smoothly whenever ANY UI window, panel, menu, sheet, dialog, or keyboard is open
         // (while the hidden 1dp WebView host stays alive so audio NEVER pauses!).
         val miniTab = s.miniPipTab
-        val anyOverlayForAudioPill = isPanelOpen || menu || editing || findOpen || mainImeOpen ||
+        val anyOverlayForAudioPill = isPanelOpen || quickTabs || menu || editing || findOpen || mainImeOpen ||
             s.inlinePlayer || s.qualityPrompt != null || s.linkMenu != null ||
-            s.siteSecurityTab != null || s.sitePermissionPrompt != null ||
+            s.siteSecurityTab != null || s.homeShortcutPrompt != null || s.sitePermissionPrompt != null ||
             s.securityWarning != null || s.jsDialog != null || s.screenshot != null ||
             (s.update.visible && s.update.info != null)
         val toolbarCurrentlyHidden = s.autoHide && s.overlayToolbar && !s.barVisible && !s.toolbarLocked && !tab.isHome && !editing
+        val panelCoversForPip = isPanelOpen && panel != Panel.Media
         val miniPipVisible = overlaysOn && s.fullscreen == null && s.shotSession == null &&
-            miniTab != null && miniTab.id != tab.id && miniTab.id != s.splitTabId
+            miniTab != null && (miniTab.id != tab.id || panelCoversForPip) && miniTab.id != s.splitTabId
         val audioPillShowing = miniPipVisible && s.miniPipAudioOnly && !anyOverlayForAudioPill && !toolbarCurrentlyHidden
         if (miniPipVisible) {
             MiniPipOverlay(
@@ -791,6 +846,18 @@ fun MainScreen(s: BrowserState) {
             SiteSecuritySheet(s = s, tab = secTab, onDismiss = { s.siteSecurityTab = null })
         }
 
+        // Custom Home Screen Shortcut editor (edit name & icon image before pinning)
+        if (overlaysOn) s.homeShortcutPrompt?.let { hsp ->
+            HomeShortcutEditorDialog(
+                prompt = hsp,
+                onDismiss = { s.homeShortcutPrompt = null },
+                onPin = { label, iconBmp, isCustom ->
+                    s.homeShortcutPrompt = null
+                    s.pinHomeShortcut(hsp.url, label, iconBmp, isCustom)
+                }
+            )
+        }
+
         // Per-site permission prompt (Camera / Mic / Location / Notifications)
         s.sitePermissionPrompt?.let { pr -> SitePermissionPromptDialog(pr) }
 
@@ -928,6 +995,7 @@ internal fun PageCard(
     swiping: Boolean = false,
     liveBackdrop: GlassBackdrop? = null,
     inSplitPane: Boolean = false,
+    panelCoversPage: Boolean = false,
     ignoreWebIme: Boolean = false,
     onSearch: () -> Unit,
     onPanel: (Panel) -> Unit,
@@ -1039,7 +1107,7 @@ internal fun PageCard(
                     }
                 }
         }
-        val ownedByMiniPip = page.id == s.miniPipTabId && !isCurrent
+        val ownedByMiniPip = page.id == s.miniPipTabId && (!isCurrent || panelCoversPage)
         if (!ownedByMiniPip) {
             WebHost(
                 tab = page,
@@ -1454,6 +1522,7 @@ private fun BrowserChrome(
     editing: Boolean,
     hideForKeyboard: Boolean = false,
     onEditing: (Boolean) -> Unit,
+    onQuickTabs: () -> Unit = {},
     onMenu: () -> Unit,
     onPanel: (Panel) -> Unit
 ) {
@@ -1614,6 +1683,7 @@ private fun BrowserChrome(
                         tab = tab,
                         rows = s.toolbarRows,
                         onLinkTap = { onEditing(true) },
+                        onQuickTabs = onQuickTabs,
                         onPanel = onPanel,
                         onMenu = onMenu
                     )
@@ -1634,6 +1704,7 @@ internal fun ToolbarBar(
     tab: Tab,
     rows: Int,
     onLinkTap: () -> Unit,
+    onQuickTabs: () -> Unit = {},
     onPanel: (Panel) -> Unit,
     onMenu: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1752,7 +1823,7 @@ internal fun ToolbarBar(
                             ToolbarIconSlot(
                                 s, tab, id, all.indexOf(id), all, all,
                                 editable, preview, drag, edit, slotSize,
-                                onPanel, onMenu, onMove, onRemove
+                                onPanel, onMenu, onQuickTabs, onMove, onRemove
                             )
                         }
                     }
@@ -1780,7 +1851,7 @@ internal fun ToolbarBar(
                             ToolbarIconSlot(
                                 s, tab, id, all.indexOf(id), all, all,
                                 editable, preview, drag, edit, slotSize,
-                                onPanel, onMenu, onMove, onRemove
+                                onPanel, onMenu, onQuickTabs, onMove, onRemove
                             )
                         }
                     }
@@ -1834,7 +1905,7 @@ internal fun ToolbarBar(
                                 ToolbarIconSlot(
                                     s, tab, id, all.indexOf(id), all, all,
                                     editable, preview, drag, edit, slotSize,
-                                    onPanel, onMenu, onMove, onRemove
+                                    onPanel, onMenu, onQuickTabs, onMove, onRemove
                                 )
                             }
                         }
@@ -1903,6 +1974,7 @@ private fun ToolbarIconSlot(
     slotSize: Dp,
     onPanel: (Panel) -> Unit,
     onMenu: () -> Unit,
+    onQuickTabs: () -> Unit = {},
     onMove: (Int, Int) -> Unit,
     onRemove: (String) -> Unit
 ) {
@@ -2024,6 +2096,7 @@ private fun ToolbarIconSlot(
     ) {
         ToolbarActionButton(
             s, tab, id, onPanel, onMenu,
+            onQuickTabs = onQuickTabs,
             size = slotSize, preview = preview
         )
     }
@@ -2048,9 +2121,14 @@ internal fun ToolbarControlGlyph(
         "bookmark" -> SafariGlyph(SafariGlyph.Bookmark, size = size, tint = tint, strokeWidth = strokeWidth)
         "share" -> SafariGlyph(SafariGlyph.Share, size = size, tint = tint, strokeWidth = strokeWidth)
         "menu" -> SafariGlyph(SafariGlyph.More, size = size, tint = tint, strokeWidth = strokeWidth)
+        "newtab" -> Icon(AppleIcons.Add, null, tint = tint, modifier = Modifier.size(size))
         "tabs" -> Icon(AppleIcons.Tabs, null, tint = tint, modifier = Modifier.size(size))
         "private" -> Icon(AppleIcons.Incognito, null, tint = tint, modifier = Modifier.size(size))
+        "close_tab" -> Icon(AppleIcons.Close, null, tint = tint, modifier = Modifier.size(size))
+        "find" -> Icon(AppleIcons.Search, null, tint = tint, modifier = Modifier.size(size))
+        "darksite" -> Icon(AppleIcons.DarkMode, null, tint = tint, modifier = Modifier.size(size))
         "reader" -> Icon(AppleIcons.Article, null, tint = tint, modifier = Modifier.size(size))
+        "split" -> Icon(AppleIcons.FitScreen, null, tint = tint, modifier = Modifier.size(size))
         "desktop" -> Icon(AppleIcons.DesktopWindows, null, tint = tint, modifier = Modifier.size(size))
         "screenshot" -> Icon(AppleIcons.Screenshot, null, tint = tint, modifier = Modifier.size(size))
         "history" -> Icon(AppleIcons.History, null, tint = tint, modifier = Modifier.size(size))
@@ -2065,6 +2143,7 @@ internal fun ToolbarActionButton(
     id: String,
     onPanel: (Panel) -> Unit,
     onMenu: () -> Unit,
+    onQuickTabs: () -> Unit = {},
     enabled: Boolean = true,
     size: Dp = 36.dp,
     preview: Boolean = false,
@@ -2142,20 +2221,28 @@ internal fun ToolbarActionButton(
             }
         ) {
             TabCounterButton(
-                count = s.tabs.size,
-                onClick = tap { onPanel(Panel.Tabs) },
+                count = s.modeTabCount(tab.incognito).coerceAtLeast(1),
+                onClick = tap { onQuickTabs() },
                 size = size,
-                // hold: a fresh tab, address bar focused and keyboard up (same kind of tab as the current one)
-                onLongClick = if (!preview && s.holdTabsNewTab) ({
-                    val before = s.tabs.getOrNull(s.current)
-                    val fresh = s.openUserNewTab(tab.incognito)
-                    if (fresh !== before) s.editTabId = fresh.id
+                // Hold Tabs button -> opens Full-Screen Tab Manager (while Tap opens instant bottom Quick Tab Tray!)
+                onLongClick = if (!preview) ({
+                    if (s.holdTabsNewTab) {
+                        onPanel(Panel.Tabs)
+                    } else {
+                        val before = s.tabs.getOrNull(s.current)
+                        val fresh = s.openUserNewTab(tab.incognito)
+                        if (fresh !== before) s.editTabId = fresh.id
+                    }
                 }) else null
             )
         }
         "bookmark" -> SafariButton(
-            SafariGlyph.Bookmark, if (s.isBookmarked(tab.url)) "Remove bookmark" else "Bookmark",
+            SafariGlyph.Bookmark, if (s.isBookmarked(tab.url, tab.incognito)) "Remove bookmark" else "Bookmark",
             onClick = tap { if (!tab.isHome) s.toggleBookmark(tab) },
+            onLongClick = if (!preview && s.holdBookmarkList) ({
+                onPanel(Panel.Bookmarks)
+            }) else null,
+            tint = if (!tab.isHome && s.isBookmarked(tab.url, tab.incognito)) LocalGlassStyle.current.accent else null,
             size = size, glyphSize = glyph
         )
         "share" -> SafariButton(
@@ -2163,21 +2250,65 @@ internal fun ToolbarActionButton(
             onClick = tap { if (!tab.isHome) s.share(tab.url) },
             size = size, glyphSize = glyph
         )
-        "private" -> GlassIconButton(
-            AppleIcons.Incognito, "Private tab",
-            onClick = tap { s.openUserNewTab(true) },
+        "newtab" -> GlassIconButton(
+            AppleIcons.Add, "New tab",
+            // Tap + -> always opens a Normal tab; Hold + -> opens an Incognito tab with keyboard ready!
+            onClick = tap { s.openUserNewTab(false) },
+            onLongClick = if (!preview && s.holdNewTabPrivate) ({
+                s.requirePrivate {
+                    val before = s.tabs.getOrNull(s.current)
+                    val fresh = s.newTab("", incognito = true, defer = false, select = true)
+                    if (fresh !== before) s.editTabId = fresh.id
+                }
+            }) else null,
             size = size, iconSize = icon, filled = true, enabled = enabled
         )
+        "private" -> GlassIconButton(
+            AppleIcons.Incognito, "Private tab",
+            onClick = tap {
+                s.requirePrivate { s.openUserNewTab(true) }
+            },
+            size = size, iconSize = icon, filled = true, enabled = enabled
+        )
+        "close_tab" -> GlassIconButton(
+            AppleIcons.Close, "Close tab",
+            onClick = tap { s.closeCurrentTab() },
+            size = size, iconSize = icon, filled = true, enabled = enabled
+        )
+        "find" -> GlassIconButton(
+            AppleIcons.Search, "Find in page",
+            onClick = tap { if (!tab.isHome) s.findTriggerTick++ },
+            size = size, iconSize = icon, filled = true, enabled = (forceEnabled || !tab.isHome) && enabled
+        )
+        "darksite" -> {
+            val darkOn = !tab.isHome && s.darkOnFor(tab.url)
+            GlassIconButton(
+                AppleIcons.DarkMode, "Dark mode",
+                onClick = tap { if (!tab.isHome) s.toggleDarkForSite(tab) },
+                tint = if (darkOn) LocalGlassStyle.current.accent else TextPrimary,
+                size = size, iconSize = icon, filled = true, enabled = (forceEnabled || !tab.isHome) && enabled
+            )
+        }
         "reader" -> GlassIconButton(
             AppleIcons.Article, "Reader",
             onClick = tap { s.readerMode(tab) },
+            size = size, iconSize = icon, filled = true, enabled = (forceEnabled || !tab.isHome) && enabled
+        )
+        "split" -> GlassIconButton(
+            AppleIcons.FitScreen, "Split screen",
+            onClick = tap { if (s.splitActive) s.closeSplitScreen() else s.openSplitScreen() },
+            tint = if (s.splitActive) LocalGlassStyle.current.accent else TextPrimary,
             size = size, iconSize = icon, filled = true, enabled = enabled
         )
-        "desktop" -> GlassIconButton(
-            AppleIcons.DesktopWindows, "Desktop site",
-            onClick = tap { s.toggleDesktop() },
-            size = size, iconSize = icon, filled = true, enabled = enabled
-        )
+        "desktop" -> {
+            val deskOn = s.desktopOnFor(tab.url)
+            GlassIconButton(
+                AppleIcons.DesktopWindows, "Desktop site",
+                onClick = tap { s.toggleDesktopForSite(tab) },
+                tint = if (deskOn) LocalGlassStyle.current.accent else TextPrimary,
+                size = size, iconSize = icon, filled = true, enabled = enabled
+            )
+        }
         "history" -> GlassIconButton(
             AppleIcons.History, "History",
             onClick = tap { onPanel(Panel.History) },
@@ -2186,7 +2317,7 @@ internal fun ToolbarActionButton(
         "screenshot" -> GlassIconButton(
             AppleIcons.Screenshot, "Long screenshot",
             onClick = tap { s.captureScreenshot(tab) },
-            size = size, iconSize = icon, filled = true, enabled = enabled
+            size = size, iconSize = icon, filled = true, enabled = (forceEnabled || !tab.isHome) && enabled
         )
         "menu" -> MenuDotsButton(
             onClick = tap(onMenu),
@@ -2312,7 +2443,8 @@ internal fun AddressPill(
     var dragPx by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var crossed by remember { mutableStateOf(false) }
-    val canSwipe = s.swipeLinkTabSwitch && s.tabs.size > 1
+    val modeTabCount = s.modeTabCount(tab.incognito)
+    val canSwipe = s.swipeLinkTabSwitch && modeTabCount > 1
     val cardGapPx = 10f * density          // gap between link cards in the pill
     val pageGapPx = PageCardGap.value * density   // gap between page cards (matches PageCard)
 
@@ -2339,7 +2471,8 @@ internal fun AddressPill(
         // Circular carousel: carrying a card all the way over lands that tab and the finger keeps
         // going into the next one, and after the last tab comes the first again.
         var hops = 0
-        while (abs(v) >= travel && s.tabs.size > 1 && hops < s.tabs.size) {
+        val modeCount = s.modeTabCount(tab.incognito)
+        while (abs(v) >= travel && modeCount > 1 && hops < modeCount) {
             val sign = if (v > 0f) 1f else -1f
             if (sign > 0f) s.switchToPrevTab() else s.switchToNextTab()
             v -= sign * travel
@@ -2379,8 +2512,8 @@ internal fun AddressPill(
 
     // Only the sign matters for composition; the offset itself is read in draw lambdas.
     val dragSign by remember { derivedStateOf { if (dragPx > 0f) 1 else if (dragPx < 0f) -1 else 0 } }
-    val neighbor = if (dragSign != 0 && s.tabs.size > 1)
-        s.tabs[(s.current + (if (dragSign > 0) -1 else 1) + s.tabs.size) % s.tabs.size]
+    val neighbor = if (dragSign != 0)
+        s.adjacentModeTab(if (dragSign > 0) -1 else 1)
     else null
 
     Box(
@@ -2392,7 +2525,7 @@ internal fun AddressPill(
             Modifier
                 .fillMaxSize()
                 .clip(Capsule)
-                .pointerInput(canSwipe, s.tabs.size > 1) {
+                .pointerInput(canSwipe, modeTabCount, tab.incognito) {
                     if (!canSwipe) return@pointerInput
                     // Own gesture loop with a small slop (6dp instead of the default 8dp+)
                     // so the card starts following the finger almost immediately.
@@ -2468,11 +2601,15 @@ internal fun AddressPill(
                                 alpha = if (isCurrent) 1f - 0.45f * f else 0.55f + 0.45f * f
                             }
                             .glassTile(Capsule, 0.085f)
-                    ) { PillContent(t, onSecurityTap = { if (!t.isHome) s.siteSecurityTab = t }) }
+                    ) {
+                        if (isCurrent) {
+                            AddressDownloadFill(s = s)
+                        }
+                        PillContent(t, onSecurityTap = { if (!t.isHome) s.siteSecurityTab = t })
+                    }
                 }
             }
-            AddressProgressBar(
-                s = s,
+            AddressPageProgressLine(
                 tab = tab,
                 modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 14.dp, vertical = 2.dp)
             )
@@ -2480,17 +2617,57 @@ internal fun AddressPill(
     }
 }
 
-/** Isolated progress-bar slot so download / page progress ticks NEVER recompose AddressPill or PillContent. */
+/** Translucent filled capsule sweep inside AddressPill while a file download is actively running. */
 @Composable
-private fun AddressProgressBar(s: BrowserState, tab: Tab, modifier: Modifier = Modifier) {
-    val raw by remember(s, tab) {
+private fun AddressDownloadFill(s: BrowserState) {
+    val dlProgress by remember(s) {
         derivedStateOf {
-            s.downloads.items.firstOrNull { it.status == DlStatus.RUNNING }?.progress
-                ?: tab.progress.coerceIn(0f, 1f)
+            val active = s.downloads.items.filter { it.status == DlStatus.RUNNING }
+            if (active.isEmpty()) -1f
+            else (active.sumOf { it.progress.coerceIn(0f, 1f).toDouble() } / active.size).toFloat().coerceIn(0.02f, 1f)
         }
     }
-    if (raw < 0.999f) {
-        GlassProgressBar(raw, modifier, height = 1.5.dp)
+    if (dlProgress < 0f) return
+    val animP by animateFloatAsState(
+        targetValue = dlProgress,
+        animationSpec = tween(durationMillis = 220),
+        label = "addrDlFill"
+    )
+    val accent = LocalGlassStyle.current.accent
+    val dark = LocalPalette.current.dark
+    Box(
+        Modifier
+            .fillMaxSize()
+            .clip(Capsule)
+            .drawBehind {
+                val fw = (size.width * animP.coerceIn(0f, 1f)).coerceAtLeast(0f)
+                if (fw > 1f) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0f to accent.copy(alpha = if (dark) 0.24f else 0.16f),
+                            0.85f to accent.copy(alpha = if (dark) 0.36f else 0.26f),
+                            1f to accent.copy(alpha = if (dark) 0.50f else 0.36f),
+                            endX = fw
+                        ),
+                        size = Size(fw, size.height)
+                    )
+                    val edgeW = 2.dp.toPx()
+                    drawRect(
+                        color = accent.copy(alpha = if (dark) 0.72f else 0.58f),
+                        topLeft = Offset((fw - edgeW).coerceAtLeast(0f), 0f),
+                        size = Size(edgeW, size.height)
+                    )
+                }
+            }
+    )
+}
+
+/** Crisp thin bottom line strictly for webpage loading progress (distinct from filled download progress). */
+@Composable
+private fun AddressPageProgressLine(tab: Tab, modifier: Modifier = Modifier) {
+    val p = tab.progress.coerceIn(0f, 1f)
+    if (!tab.isHome && p < 0.999f) {
+        GlassProgressBar(p, modifier, height = 1.5.dp)
     }
 }
 
@@ -2500,21 +2677,30 @@ private fun PillContent(tab: Tab, onSecurityTap: () -> Unit = {}) {
     val loading = tab.progress < 0.999f
     val isHttps = tab.url.startsWith("https://", true)
     Row(
-        Modifier.fillMaxSize().padding(start = 12.dp, end = 4.dp),
+        Modifier.fillMaxSize().padding(start = if (tab.isHome) 12.dp else 6.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (tab.isHome) {
             SafariGlyph(SafariGlyph.Search, size = 15.dp, tint = TextSecondary)
+            Spacer(Modifier.width(7.dp))
         } else {
-            SiteBadge(hostOf(tab.url), 19.dp, bitmap = tab.favicon)
+            // Tapping the website's left logo/favicon opens the Site Security & Permissions menu
+            Box(
+                Modifier
+                    .size(30.dp)
+                    .pointerInput(tab.id, tab.url) {
+                        detectTapGestures(onTap = {
+                            performTap(view)
+                            onSecurityTap()
+                        })
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                SiteBadge(hostOf(tab.url), 19.dp, bitmap = tab.favicon)
+            }
+            Spacer(Modifier.width(4.dp))
         }
-        Spacer(Modifier.width(7.dp))
-        val isOfflineArchive = tab.url.startsWith("file://", true) && tab.url.endsWith(".mht", true)
-        val pillDisplay = when {
-            tab.isHome -> "Search or enter website"
-            isOfflineArchive -> "Offline · " + (tab.title.takeIf { it.isNotBlank() && !it.startsWith("file:") } ?: "Saved page")
-            else -> prettyUrl(tab.url)
-        }
+        val pillDisplay = if (tab.isHome) "Search or enter website" else prettyUrl(tab.url)
         Text(
             pillDisplay,
             color = if (tab.isHome) TextSecondary else TextPrimary,
@@ -2525,15 +2711,9 @@ private fun PillContent(tab: Tab, onSecurityTap: () -> Unit = {}) {
             modifier = Modifier.weight(1f)
         )
         if (!tab.isHome) {
+            // Passive status badge: tapping on the lock falls through to the AddressPill and opens the link editor
             Box(
-                Modifier
-                    .size(28.dp)
-                    .pointerInput(tab.id, tab.url) {
-                        detectTapGestures(onTap = {
-                            performTap(view)
-                            onSecurityTap()
-                        })
-                    },
+                Modifier.size(24.dp),
                 contentAlignment = Alignment.Center
             ) {
                 if (isHttps) {
@@ -2586,11 +2766,10 @@ fun menuActionIcon(action: MenuAction): ImageVector = when (action) {
     MenuAction.DARKSITE -> AppleIcons.DarkMode
     MenuAction.READER -> AppleIcons.Article
     MenuAction.TTS -> AppleIcons.Audiotrack
-    MenuAction.SAVE_OFFLINE -> AppleIcons.Download
-    MenuAction.OFFLINE_PAGES -> AppleIcons.Book
     MenuAction.PASSWORDS -> AppleIcons.Lock
     MenuAction.PRINT -> AppleIcons.Doc
     MenuAction.SPLIT -> AppleIcons.FitScreen
+    MenuAction.ADD_HOME -> AppleIcons.AddHome
     MenuAction.SCREENSHOT -> AppleIcons.Screenshot
     MenuAction.SETTINGS -> AppleIcons.Settings
 }
@@ -2754,18 +2933,16 @@ private fun MenuRow(
 
 @Composable
 private fun actionLabel(s: BrowserState, tab: Tab, action: MenuAction): String = when (action) {
-    MenuAction.BOOKMARK -> if (s.isBookmarked(tab.url)) "Remove bookmark" else "Add bookmark"
+    MenuAction.BOOKMARK -> if (s.isBookmarked(tab.url, tab.incognito)) "Remove bookmark" else "Add bookmark"
     MenuAction.DARKSITE -> if (s.darkOnFor(tab.url)) "Dark mode · on" else "Dark mode · off"
     MenuAction.TTS -> if (s.tts.active) "Stop reading" else "Read aloud"
-    MenuAction.SAVE_OFFLINE -> if (s.readingList.isSaved(tab.url)) "Saved offline" else "Save offline"
     else -> action.label
 }
 
 private fun actionValue(s: BrowserState, action: MenuAction): String? = when (action) {
     MenuAction.DOWNLOADS -> s.downloads.items.count { it.status == DlStatus.RUNNING }
         .takeIf { it > 0 }?.toString()
-    MenuAction.TABS -> s.tabs.size.toString()
-    MenuAction.OFFLINE_PAGES -> s.readingList.items.size.takeIf { it > 0 }?.toString()
+    MenuAction.TABS -> s.modeTabCount(s.tabs.getOrNull(s.current)?.incognito == true).coerceAtLeast(1).toString()
     MenuAction.DESKTOP -> if (s.desktopOnFor(s.tabs.getOrNull(s.current)?.url)) "On" else "Off"
     MenuAction.SPLIT -> if (s.splitActive) "On" else null
     else -> null
@@ -2774,9 +2951,8 @@ private fun actionValue(s: BrowserState, action: MenuAction): String? = when (ac
 private fun actionActive(s: BrowserState, tab: Tab, action: MenuAction): Boolean = when (action) {
     MenuAction.DESKTOP -> s.desktopOnFor(tab.url)
     MenuAction.DARKSITE -> s.darkOnFor(tab.url)
-    MenuAction.BOOKMARK -> s.isBookmarked(tab.url)
+    MenuAction.BOOKMARK -> s.isBookmarked(tab.url, tab.incognito)
     MenuAction.TTS -> s.tts.active
-    MenuAction.SAVE_OFFLINE -> s.readingList.isSaved(tab.url)
     MenuAction.SPLIT -> s.splitActive
     else -> false
 }
@@ -2793,7 +2969,7 @@ private fun performMenuAction(
         MenuAction.DOWNLOADS -> onPanel(Panel.Downloads)
         MenuAction.TABS -> onPanel(Panel.Tabs)
         MenuAction.NEW_TAB -> { dismiss(); s.openUserNewTab(false) }
-        MenuAction.PRIVATE -> { dismiss(); s.openUserNewTab(true) }
+        MenuAction.PRIVATE -> { dismiss(); s.requirePrivate { s.openUserNewTab(true) } }
         MenuAction.BOOKMARK -> { if (!tab.isHome) s.toggleBookmark(tab) }
         MenuAction.HISTORY -> onPanel(Panel.History)
         MenuAction.SHARE -> { if (!tab.isHome) s.share(tab.url); dismiss() }
@@ -2806,11 +2982,10 @@ private fun performMenuAction(
         MenuAction.DARKSITE -> { dismiss(); if (!tab.isHome) s.toggleDarkForSite(tab) }
         MenuAction.READER -> { dismiss(); s.readerMode(tab) }
         MenuAction.TTS -> { dismiss(); s.readAloud(tab) }
-        MenuAction.SAVE_OFFLINE -> { dismiss(); s.saveForOffline(tab) }
-        MenuAction.OFFLINE_PAGES -> { s.bookmarksInitialTab = 1; onPanel(Panel.Bookmarks) }
         MenuAction.PASSWORDS -> { s.settingsTab = 19; onPanel(Panel.Settings) }
         MenuAction.PRINT -> { dismiss(); s.printOrExportPdf(tab) }
         MenuAction.SPLIT -> { dismiss(); if (s.splitActive) s.closeSplitScreen() else s.openSplitScreen() }
+        MenuAction.ADD_HOME -> { dismiss(); s.addToHomeScreen(tab) }
         MenuAction.SCREENSHOT -> {
             dismiss()
             s.captureScreenshot(tab)
@@ -2914,24 +3089,9 @@ private fun FindBar(
     }
 }
 
-// ── Home page ────────────────────────────────────────────────────────────────
+// ── Home page (Unified Bookmarks, Frequently Visited & Recent History) ───────
 
-data class HomeSite(val name: String, val url: String)
-
-private val DEFAULT_SITES = listOf(
-    HomeSite("Google", "https://www.google.com"),
-    HomeSite("YouTube", "https://youtube.com"),
-    HomeSite("Wikipedia", "https://www.wikipedia.org"),
-    HomeSite("GitHub", "https://github.com"),
-    HomeSite("Reddit", "https://www.reddit.com"),
-    HomeSite("X", "https://x.com"),
-    HomeSite("Instagram", "https://www.instagram.com"),
-    HomeSite("ChatGPT", "https://chatgpt.com"),
-    HomeSite("Maps", "https://maps.google.com"),
-    HomeSite("News", "https://news.google.com"),
-    HomeSite("Amazon", "https://www.amazon.com"),
-    HomeSite("Stack Overflow", "https://stackoverflow.com")
-)
+private data class FrequentSite(val host: String, val title: String, val url: String, val visits: Int)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -2951,27 +3111,135 @@ private fun HomePage(
             enterAnim.animateTo(1f, spring(dampingRatio = 0.84f, stiffness = 440f))
         }
     }
+    @Suppress("UNUSED_EXPRESSION")
+    onSearch
+    @Suppress("UNUSED_EXPRESSION")
+    onMenu
     val homeCtx = LocalContext.current
-    val favorites = remember(s.bookmarks.size, s.history.size) {
-        val frequent = s.history
-            .filter { it.url.startsWith("http", true) }
-            .groupBy { hostOf(it.url) }
-            .entries
-            .filter { it.key.isNotBlank() && it.value.size >= 2 }
-            .sortedByDescending { it.value.size }
-            .take(4)
-            .map { HomeSite(it.key, it.value.first().url) }
-        (s.bookmarks.take(6).map { HomeSite(hostOf(it.url), it.url) } + frequent + DEFAULT_SITES)
-            .distinctBy { hostOf(it.url) }
-            .take(12)
-    }
-    val allEngines = remember(CustomSearchEngines.version) { CustomSearchEngines.all(homeCtx) }
-    val engineName = allEngines[s.engine.coerceIn(0, allEngines.lastIndex)].name
-
+    val isPriv = tab.incognito
+    val activeBookmarks = if (isPriv) s.privateBookmarks else s.bookmarks
     val isWideScreen = LocalConfiguration.current.screenWidthDp >= 600
-    val favCols = if (isWideScreen) 6 else 4
+    val bmCols = if (isWideScreen) 6 else 4
     val compact = s.compactUi
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+    val hasWallpaper = remember(StartWallpaper.version) { StartWallpaper.hasWallpaper(homeCtx) }
+    val primaryInk = if (hasWallpaper) Color.White else TextPrimary
+    val secondaryInk = if (hasWallpaper) Color.White.copy(alpha = 0.78f) else TextSecondary
+
+    val frequentSites by remember(isPriv, isWideScreen) {
+        derivedStateOf {
+            if (isPriv || !s.showHomeFrequent || s.history.isEmpty()) emptyList()
+            else s.history
+                .filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+                .groupBy { hostOf(it.url).lowercase().removePrefix("www.") }
+                .entries
+                .filter { it.key.isNotBlank() }
+                .sortedWith(
+                    compareByDescending<Map.Entry<String, List<HistoryEntry>>> { it.value.size }
+                        .thenByDescending { it.value.maxOfOrNull { e -> e.time } ?: 0L }
+                )
+                .take(if (isWideScreen) 12 else 8)
+                .map { (h, visits) ->
+                    val latest = visits.maxByOrNull { it.time } ?: visits.first()
+                    FrequentSite(
+                        host = h,
+                        title = latest.title.ifBlank { h },
+                        url = latest.url,
+                        visits = visits.size
+                    )
+                }
+        }
+    }
+
+    val homeView = LocalView.current
+    var jiggleMode by remember(tab.id, isPriv) { mutableStateOf(false) }
+    var draggingUrl by remember(tab.id, isPriv) { mutableStateOf<String?>(null) }
+    var dragGhostCenterRoot by remember { mutableStateOf(Offset.Zero) }
+    var homeRootOrigin by remember { mutableStateOf(Offset.Zero) }
+    var bmGridOrigin by remember { mutableStateOf(Offset.Zero) }
+    val bmSlotRects = remember(tab.id, isPriv) { HashMap<String, Rect>() }
+    val nonEmptyRects = remember(tab.id, isPriv) { HashMap<String, Rect>() }
+
+    LaunchedEffect(activeBookmarks.toList(), s.showHomeSites) {
+        val liveUrls = activeBookmarks.map { it.url }.toHashSet()
+        bmSlotRects.keys.retainAll(liveUrls)
+        if (!s.showHomeSites) bmSlotRects.clear()
+        if (jiggleMode && (!s.showHomeSites || activeBookmarks.isEmpty())) {
+            jiggleMode = false
+            draggingUrl = null
+        }
+    }
+    LaunchedEffect(s.showHomeSites, s.showHomeFrequent, s.showRecent, frequentSites, s.history.size, isPriv, jiggleMode) {
+        val validNonEmpty = HashSet<String>()
+        if (s.showHomeSites && !jiggleMode) validNonEmpty.add("add_tile")
+        if (!isPriv && s.showHomeFrequent) {
+            frequentSites.forEach { validNonEmpty.add("freq_${it.host}") }
+        }
+        if (!isPriv && s.showRecent && s.history.isNotEmpty()) validNonEmpty.add("recent_strip")
+        nonEmptyRects.keys.retainAll(validNonEmpty)
+    }
+
+    var editBookmarkTarget by remember(tab.id) { mutableStateOf<Bookmark?>(null) }
+    var addingBookmark by remember(tab.id) { mutableStateOf(false) }
+    var holdFrequent by remember(tab.id) { mutableStateOf<FrequentSite?>(null) }
+    var holdHistory by remember(tab.id) { mutableStateOf<HistoryEntry?>(null) }
+
+    // Shared iOS-style jiggle wave — allocated ONLY while rearranging so normal browsing has 0 animation cost!
+    val jiggleWave = if (jiggleMode && !PerfTier.low) {
+        rememberInfiniteTransition(label = "homeBmJiggle").animateFloat(
+            initialValue = -1f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 125, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "homeBmWave"
+        )
+    } else null
+
+    BackHandler(enabled = jiggleMode || editBookmarkTarget != null || addingBookmark || holdFrequent != null || holdHistory != null) {
+        when {
+            editBookmarkTarget != null -> editBookmarkTarget = null
+            addingBookmark -> addingBookmark = false
+            holdFrequent != null -> holdFrequent = null
+            holdHistory != null -> holdHistory = null
+            jiggleMode -> { jiggleMode = false; draggingUrl = null }
+        }
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { homeRootOrigin = it.positionInRoot() }
+            .pointerInput(tab.id, isPriv, s.showHomeSites, jiggleMode) {
+                // Tap & hold on any empty space on Home Screen -> starts iOS-style icon shake & drag-reposition!
+                detectTapGestures(
+                    onTap = {
+                        if (jiggleMode) {
+                            performTap(homeView)
+                            jiggleMode = false
+                            draggingUrl = null
+                        }
+                    },
+                    onLongPress = { localOffset ->
+                        if (jiggleMode || !s.showHomeSites || activeBookmarks.isEmpty()) return@detectTapGestures
+                        if (editBookmarkTarget != null || addingBookmark || holdFrequent != null || holdHistory != null) return@detectTapGestures
+                        val pressRoot = homeRootOrigin + localOffset
+                        val onBookmarkTile = bmSlotRects.values.any { r ->
+                            pressRoot.x in r.left..r.right && pressRoot.y in r.top..r.bottom
+                        }
+                        val onOtherTile = nonEmptyRects.values.any { r ->
+                            pressRoot.x in r.left..r.right && pressRoot.y in r.top..r.bottom
+                        }
+                        if (!onBookmarkTile && !onOtherTile) {
+                            performHold(homeView)
+                            jiggleMode = true
+                        }
+                    }
+                )
+            },
+        contentAlignment = Alignment.TopCenter
+    ) {
+        StartWallpaperBackground()
         Column(
             Modifier
                 .widthIn(max = 680.dp)
@@ -2984,7 +3252,7 @@ private fun HomePage(
                     }
                 }
                 .liquidOverscrollJelly()
-                .verticalScroll(scroll)
+                .verticalScroll(scroll, enabled = draggingUrl == null)
                 .windowInsetsPadding(
                     WindowInsets.statusBars
                         .union(WindowInsets.navigationBars)
@@ -3000,203 +3268,393 @@ private fun HomePage(
                     }
                 )
         ) {
-            // ── iOS 27 Top Brand Bar + Floating Glass Control Cluster ──
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AurexMark(44.dp)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "Aurex", color = TextPrimary, fontSize = 24.sp,
-                        fontWeight = FontWeight.Bold, letterSpacing = (-0.6).sp
-                    )
-                    Text(
-                        if (tab.incognito) "Private Browsing" else "Liquid Glass · Private",
-                        color = if (tab.incognito) Color(0xFFBF5AF2) else TextSecondary,
-                        fontSize = 12.sp, fontWeight = FontWeight.Medium
-                    )
-                }
-                Row(
-                    Modifier
-                        .liquidGlass(Capsule, 1.04f, 0f, reactive = false)
-                        .padding(horizontal = 3.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    GlassIconButton(
-                        AppleIcons.Settings, "Settings",
-                        onClick = { onPanel(Panel.Settings) },
-                        size = 38.dp, iconSize = 19.dp, filled = false
-                    )
-                    GlassIconButton(
-                        AppleIcons.MoreVert, "Menu",
-                        onClick = onMenu,
-                        size = 38.dp, iconSize = 19.dp, accent = true
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(if (compact) 10.dp else 18.dp))
-
-            // ── Hero Greeting ──
-            Text(
-                if (tab.incognito) "Private Start Page" else "Where to next?",
-                color = TextPrimary, fontSize = if (compact) 21.sp else 26.sp,
-                fontWeight = FontWeight.Bold, letterSpacing = (-0.7).sp
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                if (tab.incognito) "History and cookies stay off this device." else "Private by design. Fast by default.",
-                color = TextSecondary, fontSize = if (compact) 12.5.sp else 13.5.sp
-            )
-            Spacer(Modifier.height(if (compact) 10.dp else 14.dp))
-
-            // ── Hero Floating Safari iOS 27 Liquid Glass Search Capsule ──
-            GlowPress(
-                onClick = onSearch,
-                shape = Capsule,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .liquidGlass(Capsule, 1.02f, 0.02f, reactive = false, optical = false)
-            ) {
-                Row(
-                    Modifier.fillMaxSize().padding(start = 10.dp, end = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        Modifier
-                            .size(36.dp)
-                            .glassTile(CircleShape, 0.16f, style.accent),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(AppleIcons.Search, null, tint = style.accent, modifier = Modifier.size(19.dp))
-                    }
+            // ── Minimal Top Brand Header (optional via Settings → Appearance → Start page) ──
+            if (s.showHomeBrand) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    AurexMark(if (compact) 38.dp else 42.dp)
                     Spacer(Modifier.width(11.dp))
-                    Text(
-                        "Search or enter website",
-                        color = TextSecondary, fontSize = 15.sp, fontWeight = FontWeight.Medium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Box(
-                        Modifier
-                            .clip(Capsule)
-                            .background(TextPrimary.copy(alpha = 0.08f), Capsule)
-                            .padding(horizontal = 9.dp, vertical = 4.dp)
-                    ) {
-                        Text(engineName, color = TextSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Aurex",
+                            color = primaryInk,
+                            fontSize = if (compact) 21.sp else 23.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.5).sp
+                        )
+                        if (isPriv) {
+                            Text(
+                                "Private Browsing",
+                                color = Color(0xFFBF5AF2),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    // Only show a clean top-right Settings icon when the search bar is at the TOP
+                    if (s.barTop) {
+                        Box(Modifier.liquidGlass(CircleShape, 1.04f, 0f, reactive = false)) {
+                            GlassIconButton(
+                                AppleIcons.Settings, "Settings",
+                                onClick = { onPanel(Panel.Settings) },
+                                size = 38.dp, iconSize = 19.dp, filled = false
+                            )
+                        }
                     }
                 }
             }
 
-            Spacer(Modifier.height(if (compact) 10.dp else 14.dp))
-
-            // ── Apple Safari Privacy Report Glass Card ──
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .groupedSurface(CardShape, reactive = false)
-                    .clickableHaptic { onPanel(Panel.Settings) }
-                    .padding(horizontal = 13.dp, vertical = if (compact) 8.dp else 11.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    Modifier.size(if (compact) 36.dp else 42.dp).glassTile(CircleShape, 0.18f, Good),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(AppleIcons.Shield, null, tint = Good, modifier = Modifier.size(if (compact) 19.dp else 22.dp))
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "${s.blocked} threats blocked",
-                        color = TextPrimary, fontSize = if (compact) 14.sp else 15.sp, fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.2).sp
-                    )
-                    Spacer(Modifier.height(1.dp))
-                    Text(
-                        "${s.blocker.hostCount} hosts · ${s.tabs.size} tab${if (s.tabs.size > 1) "s" else ""}",
-                        color = TextSecondary, fontSize = 12.sp
-                    )
-                }
-                Box(
-                    Modifier
-                        .clip(Capsule)
-                        .background(Good.copy(alpha = 0.16f), Capsule)
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                ) {
-                    Text("Shield on", color = GoodText, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-
-            // ── Favorites (Apple iOS 27 Concentric Glass Squircles) ──
+            // ── Unified Customizable Bookmarks Grid (Tap&Hold Empty Space -> Shake & Drag-Reposition!) ──
             if (s.showHomeSites) {
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(if (s.showHomeBrand) 18.dp else 6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "Favorites", color = TextPrimary, fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp,
+                        if (isPriv) "Private bookmarks" else "Bookmarks",
+                        color = primaryInk,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.3).sp,
                         modifier = Modifier.weight(1f)
                     )
-                    val offCnt = s.readingList.items.size
+                    if (jiggleMode) {
+                        Box(
+                            Modifier
+                                .clip(Capsule)
+                                .background(style.accent, Capsule)
+                                .clickableHaptic(kind = Hx.TOGGLE_ON) {
+                                    jiggleMode = false
+                                    draggingUrl = null
+                                }
+                                .padding(horizontal = 13.dp, vertical = 5.dp)
+                        ) {
+                            Text("Done", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                    } else {
+                        Text(
+                            "Manage",
+                            color = style.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clip(Capsule).clickableHaptic {
+                                onPanel(Panel.Bookmarks)
+                            }.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                if (jiggleMode) {
                     Text(
-                        if (offCnt > 0) "Offline ($offCnt)" else "Offline",
-                        color = style.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clip(Capsule).clickableHaptic {
-                            s.bookmarksInitialTab = 1
-                            onPanel(Panel.Bookmarks)
-                        }.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                    Text(
-                        "Bookmarks", color = style.accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.clip(Capsule).clickableHaptic {
-                            s.bookmarksInitialTab = 0
-                            onPanel(Panel.Bookmarks)
-                        }.padding(horizontal = 8.dp, vertical = 4.dp)
+                        "Drag icons to reposition · tap Done or empty space to finish",
+                        color = secondaryInk,
+                        fontSize = 11.5.sp,
+                        modifier = Modifier.padding(top = 3.dp)
                     )
                 }
                 Spacer(Modifier.height(10.dp))
 
                 val squircle = RoundedCornerShape(17.dp)
-                favorites.chunked(favCols).forEach { row ->
+                val gridEntries: List<Bookmark?> = if (jiggleMode) activeBookmarks.toList() else (activeBookmarks.toList() + listOf(null))
+                val latestBookmarks by rememberUpdatedState(activeBookmarks.toList())
+                val deleteBadgeHitPx = with(LocalDensity.current) { 26.dp.toPx() }
+
+                // Grid-owned pointerInput while shaking so dragging across rows NEVER disposes or cancels the gesture!
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { bmGridOrigin = it.positionInRoot() }
+                        .then(
+                            if (jiggleMode) Modifier.pointerInput(isPriv, tab.id) {
+                                val slop = viewConfiguration.touchSlop * 0.55f
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downRoot = bmGridOrigin + down.position
+                                    var hitUrl: String? = null
+                                    var hitRect: Rect? = null
+                                    for ((u, r) in bmSlotRects) {
+                                        if (downRoot.x in r.left..r.right && downRoot.y in r.top..r.bottom) {
+                                            hitUrl = u
+                                            hitRect = r
+                                            break
+                                        }
+                                    }
+                                    val targetUrl = hitUrl ?: return@awaitEachGesture
+                                    val startRect = hitRect ?: return@awaitEachGesture
+                                    // Leave top-right remove badge untouched so 1-tap delete works cleanly
+                                    if (downRoot.x >= startRect.right - deleteBadgeHitPx && downRoot.y <= startRect.top + deleteBadgeHitPx) {
+                                        return@awaitEachGesture
+                                    }
+
+                                    var dragging = false
+                                    var lastSwapAt = 0L
+                                    val startCenter = startRect.center
+
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id }
+                                        if (ch == null || !ch.pressed) {
+                                            if (dragging) {
+                                                draggingUrl = null
+                                                performTap(homeView)
+                                            }
+                                            break
+                                        }
+                                        val curRoot = bmGridOrigin + ch.position
+                                        val dx = curRoot.x - downRoot.x
+                                        val dy = curRoot.y - downRoot.y
+                                        if (!dragging) {
+                                            if (abs(dx) > slop || abs(dy) > slop) {
+                                                dragging = true
+                                                draggingUrl = targetUrl
+                                                dragGhostCenterRoot = startCenter + Offset(dx, dy)
+                                                performDragStart(homeView)
+                                                ch.consume()
+                                            }
+                                        } else {
+                                            ch.consume()
+                                            val ghostCenter = startCenter + Offset(dx, dy)
+                                            dragGhostCenterRoot = ghostCenter
+                                            val now = android.os.SystemClock.uptimeMillis()
+                                            if (now - lastSwapAt >= 130L) {
+                                                var overUrl: String? = null
+                                                var bestDist = Float.MAX_VALUE
+                                                for ((u, r) in bmSlotRects) {
+                                                    if (ghostCenter.x in r.left..r.right && ghostCenter.y in r.top..r.bottom) {
+                                                        val ddx = ghostCenter.x - r.center.x
+                                                        val ddy = ghostCenter.y - r.center.y
+                                                        val d2 = ddx * ddx + ddy * ddy
+                                                        if (d2 < bestDist) {
+                                                            bestDist = d2
+                                                            overUrl = u
+                                                        }
+                                                    }
+                                                }
+                                                if (overUrl != null && overUrl != targetUrl) {
+                                                    val snapshot = latestBookmarks
+                                                    val fromIdx = snapshot.indexOfFirst { it.url == targetUrl }
+                                                    val toIdx = snapshot.indexOfFirst { it.url == overUrl }
+                                                    if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx) {
+                                                        s.reorderBookmark(fromIdx, toIdx, isPriv)
+                                                        Haptics.fire(homeView, Hx.TICK)
+                                                        lastSwapAt = now
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else Modifier
+                        )
+                ) {
+                    gridEntries.chunked(bmCols).forEachIndexed { rowIdx, row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            row.forEachIndexed { colIdx, bm ->
+                                if (bm != null) {
+                                    val flatIdx = rowIdx * bmCols + colIdx
+                                    val label = bm.title.ifBlank { hostOf(bm.url).removePrefix("www.") }
+                                    val isBeingDragged = draggingUrl == bm.url
+                                    val phaseDir = if (flatIdx % 2 == 0) 1f else -1f
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .onGloballyPositioned { c ->
+                                                if (c.isAttached) {
+                                                    val p = c.positionInRoot()
+                                                    bmSlotRects[bm.url] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                                                }
+                                            }
+                                            .graphicsLayer {
+                                                if (isBeingDragged) {
+                                                    alpha = 0.20f
+                                                    scaleX = 0.92f
+                                                    scaleY = 0.92f
+                                                } else if (jiggleMode) {
+                                                    val w = jiggleWave?.value ?: 0f
+                                                    rotationZ = w * phaseDir * (2.35f + (flatIdx % 3) * 0.25f)
+                                                    translationY = -abs(w) * 1.1.dp.toPx()
+                                                }
+                                            }
+                                    ) {
+                                        if (jiggleMode) {
+                                            Column(
+                                                Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
+                                                    Box(
+                                                        Modifier
+                                                            .size(50.dp)
+                                                            .glassTile(squircle, if (hasWallpaper) 0.22f else 0.12f)
+                                                            .border(0.9.dp, style.accent.copy(alpha = 0.42f), squircle),
+                                                        contentAlignment = Alignment.Center
+                                                    ) { SiteBadge(hostOf(bm.url), 34.dp, label) }
+                                                    // Crisp iOS-style corner remove badge
+                                                    if (!isBeingDragged) {
+                                                        Box(
+                                                            Modifier
+                                                                .align(Alignment.TopEnd)
+                                                                .size(21.dp)
+                                                                .clip(CircleShape)
+                                                                .background(Color(0xFFE53935), CircleShape)
+                                                                .border(1.2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
+                                                                .clickableHaptic(kind = Hx.WARN) {
+                                                                    bmSlotRects.remove(bm.url)
+                                                                    s.removeBookmark(bm, isPriv)
+                                                                    s.notify("Bookmark removed")
+                                                                },
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            Icon(AppleIcons.Close, "Delete", tint = Color.White, modifier = Modifier.size(11.dp))
+                                                        }
+                                                    }
+                                                }
+                                                Spacer(Modifier.height(4.dp))
+                                                Text(
+                                                    label, color = primaryInk, fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        } else {
+                                            GlowPress(
+                                                onClick = { s.load(tab, bm.url) },
+                                                onLongClick = { editBookmarkTarget = bm },
+                                                shape = TileShape,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Column(
+                                                    Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally
+                                                ) {
+                                                    Box(
+                                                        Modifier
+                                                            .size(50.dp)
+                                                            .glassTile(squircle, if (hasWallpaper) 0.18f else 0.09f),
+                                                        contentAlignment = Alignment.Center
+                                                    ) { SiteBadge(hostOf(bm.url), 34.dp, label) }
+                                                    Spacer(Modifier.height(6.dp))
+                                                    Text(
+                                                        label, color = primaryInk, fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    GlowPress(
+                                        onClick = { addingBookmark = true },
+                                        shape = TileShape,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .onGloballyPositioned { c ->
+                                                if (c.isAttached) {
+                                                    val p = c.positionInRoot()
+                                                    nonEmptyRects["add_tile"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                                                }
+                                            }
+                                    ) {
+                                        Column(
+                                            Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally
+                                        ) {
+                                            Box(
+                                                Modifier
+                                                    .size(50.dp)
+                                                    .glassTile(squircle, if (hasWallpaper) 0.16f else 0.08f, style.accent),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(AppleIcons.Add, "Add bookmark", tint = style.accent, modifier = Modifier.size(22.dp))
+                                            }
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                "Add", color = secondaryInk, fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            repeat(bmCols - row.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+            }
+
+            // ── Frequently Visited (Derived from browsing history, switchable in Settings) ──
+            if (!isPriv && s.showHomeFrequent && frequentSites.isNotEmpty()) {
+                Spacer(Modifier.height(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Frequently visited",
+                        color = primaryInk,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.3).sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        "History",
+                        color = style.accent,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(Capsule)
+                            .clickableHaptic { onPanel(Panel.History) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                val freqSquircle = RoundedCornerShape(17.dp)
+                frequentSites.chunked(bmCols).forEach { row ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         row.forEach { site ->
+                            val cleanLabel = site.host.substringBefore('.').replaceFirstChar { it.uppercaseChar() }.ifBlank { site.host }
                             GlowPress(
                                 onClick = { s.load(tab, site.url) },
+                                onLongClick = { holdFrequent = site },
                                 shape = TileShape,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .onGloballyPositioned { c ->
+                                        if (c.isAttached) {
+                                            val p = c.positionInRoot()
+                                            nonEmptyRects["freq_${site.host}"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                                        }
+                                    }
                             ) {
-                            Column(
-                                Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Box(
-                                    Modifier
-                                        .size(50.dp)
-                                        .glassTile(squircle, 0.09f),
-                                    contentAlignment = Alignment.Center
-                                ) { SiteBadge(hostOf(site.url), 34.dp, site.name) }
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    site.name, color = TextPrimary, fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                                Column(
+                                    Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(50.dp)
+                                            .glassTile(freqSquircle, if (hasWallpaper) 0.18f else 0.09f),
+                                        contentAlignment = Alignment.Center
+                                    ) { SiteBadge(site.host, 34.dp, cleanLabel) }
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        cleanLabel,
+                                        color = primaryInk,
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
-                        repeat(favCols - row.size) { Spacer(Modifier.weight(1f)) }
+                        repeat(bmCols - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                     Spacer(Modifier.height(8.dp))
                 }
             }
 
-            // ── Recent Sites Glass Strip ──
-            if (s.showRecent && s.history.isNotEmpty()) {
+            // ── Recent History Glass Strip (Hold any chip to delete / bookmark / open in new tab) ──
+            if (!isPriv && s.showRecent && s.history.isNotEmpty()) {
                 Spacer(Modifier.height(16.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        "Recent", color = TextPrimary, fontSize = 18.sp,
+                        "Recent", color = primaryInk, fontSize = 18.sp,
                         fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp,
                         modifier = Modifier.weight(1f)
                     )
@@ -3207,14 +3665,23 @@ private fun HomePage(
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { c ->
+                            if (c.isAttached) {
+                                val p = c.positionInRoot()
+                                nonEmptyRects["recent_strip"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                            }
+                        }
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(9.dp)
                 ) {
                     s.history.take(8).forEach { h ->
                         GlowPress(
                             onClick = { s.load(tab, h.url) },
+                            onLongClick = { holdHistory = h },
                             shape = Capsule,
-                            modifier = Modifier.glassTile(Capsule, 0.09f)
+                            modifier = Modifier.glassTile(Capsule, if (hasWallpaper) 0.18f else 0.09f)
                         ) {
                             Row(
                                 Modifier.padding(start = 6.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
@@ -3223,26 +3690,16 @@ private fun HomePage(
                                 SiteBadge(hostOf(h.url), 28.dp)
                                 Spacer(Modifier.width(8.dp))
                                 Column {
-                                    Text(hostOf(h.url), color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                                    Text(timeAgo(h.time), color = TextSecondary, fontSize = 10.5.sp)
+                                    Text(hostOf(h.url), color = primaryInk, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                    Text(timeAgo(h.time), color = secondaryInk, fontSize = 10.5.sp)
                                 }
                             }
                         }
                     }
                 }
             }
-
-            // ── Quick Actions Glass Dock ──
-            Spacer(Modifier.height(if (compact) 14.dp else 22.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                HomeAction("New tab", AppleIcons.Add, style.accent, Modifier.weight(1f)) { s.openUserNewTab(false) }
-                HomeAction("Private", AppleIcons.Incognito, Color(0xFFBF5AF2), Modifier.weight(1f)) { s.openUserNewTab(true) }
-                HomeAction("Downloads", AppleIcons.Download, Color(0xFF32ADE6), Modifier.weight(1f)) { onPanel(Panel.Downloads) }
-            }
         }
+
         ScrollEdgeBlur(
             isTop = true,
             active = homeScrolled,
@@ -3250,38 +3707,332 @@ private fun HomePage(
             strength = 0.82f,
             modifier = Modifier.align(Alignment.TopCenter)
         )
-    }
-}
 
-@Composable
-private fun HomeAction(
-    label: String,
-    icon: ImageVector,
-    tint: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    GlowPress(
-        onClick = onClick,
-        shape = Capsule,
-        modifier = modifier
-            .height(42.dp)
-            .groupedSurface(Capsule, reactive = false)
-    ) {
-        Row(
-            Modifier.padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center
-        ) {
-            Icon(icon, null, tint = tint, modifier = Modifier.size(17.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                label, color = TextPrimary, fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis
+        // ── Floating Lifted Ghost of the Bookmark Icon Currently Being Repositioned ──
+        val draggedBm = draggingUrl?.let { u -> activeBookmarks.firstOrNull { it.url == u } }
+        if (draggedBm != null) {
+            val ghostLabel = draggedBm.title.ifBlank { hostOf(draggedBm.url).removePrefix("www.") }
+            val ghostShape = RoundedCornerShape(18.dp)
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .zIndex(20f)
+                    .offset {
+                        val halfW = 42.dp.toPx()
+                        val halfH = 42.dp.toPx()
+                        IntOffset(
+                            (dragGhostCenterRoot.x - homeRootOrigin.x - halfW).roundToInt(),
+                            (dragGhostCenterRoot.y - homeRootOrigin.y - halfH).roundToInt()
+                        )
+                    }
+                    .size(84.dp)
+                    .graphicsLayer {
+                        scaleX = 1.14f
+                        scaleY = 1.14f
+                        shadowElevation = 18.dp.toPx()
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        Modifier
+                            .size(54.dp)
+                            .glassTile(ghostShape, 0.28f, style.accent)
+                            .border(1.4.dp, style.accent.copy(alpha = 0.85f), ghostShape),
+                        contentAlignment = Alignment.Center
+                    ) { SiteBadge(hostOf(draggedBm.url), 36.dp, ghostLabel) }
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        ghostLabel,
+                        color = primaryInk,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        // ── Hold Frequently Visited Tile Menu (Open in new tab | Add to bookmarks | Remove from history) ──
+        holdFrequent?.let { site ->
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(scrim(0.48f))
+                    .clickable(remember { MutableInteractionSource() }, null) { holdFrequent = null },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    Modifier
+                        .padding(horizontal = 24.dp)
+                        .widthIn(max = 336.dp)
+                        .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
+                        .clickable(remember { MutableInteractionSource() }, null) {}
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SiteBadge(site.host, 34.dp, site.title)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                site.title.ifBlank { site.host },
+                                color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "${site.host} · ${site.visits} ${if (site.visits == 1) "visit" else "visits"}",
+                                color = TextSecondary, fontSize = 11.5.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(0.5.dp).background(Separator))
+                    MenuRow(AppleIcons.Add, "Open in new tab", accent = true) {
+                        holdFrequent = null
+                        s.newTab(site.url, incognito = false, defer = false, select = true)
+                    }
+                    MenuRow(AppleIcons.Bookmark, "Add to bookmarks", accent = true) {
+                        holdFrequent = null
+                        s.addCustomBookmark(site.url, site.title, privateMode = false)
+                    }
+                    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(0.5.dp).background(Separator))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickableHaptic(kind = Hx.WARN) {
+                                s.deleteHistoryForHost(site.host)
+                                holdFrequent = null
+                            }
+                            .padding(horizontal = 7.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier.size(32.dp).background(Bad.copy(alpha = 0.18f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(AppleIcons.Delete, null, tint = BadText, modifier = Modifier.size(17.dp))
+                        }
+                        Spacer(Modifier.width(11.dp))
+                        Text("Remove from history", color = BadText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // ── Hold Recent History Chip Menu (Open in new tab | Add to bookmarks | Delete) ──
+        holdHistory?.let { entry ->
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(scrim(0.48f))
+                    .clickable(remember { MutableInteractionSource() }, null) { holdHistory = null },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    Modifier
+                        .padding(horizontal = 24.dp)
+                        .widthIn(max = 336.dp)
+                        .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
+                        .clickable(remember { MutableInteractionSource() }, null) {}
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SiteBadge(hostOf(entry.url), 34.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                entry.title.ifBlank { hostOf(entry.url) },
+                                color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                prettyUrl(entry.url),
+                                color = TextSecondary, fontSize = 11.5.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(0.5.dp).background(Separator))
+                    MenuRow(AppleIcons.Add, "Open in new tab", accent = true) {
+                        holdHistory = null
+                        s.newTab(entry.url, incognito = false, defer = false, select = true)
+                    }
+                    MenuRow(AppleIcons.Bookmark, "Add to bookmarks", accent = true) {
+                        holdHistory = null
+                        s.addCustomBookmark(entry.url, entry.title, privateMode = false)
+                    }
+                    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(0.5.dp).background(Separator))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickableHaptic(kind = Hx.WARN) {
+                                s.deleteHistory(entry)
+                                holdHistory = null
+                                s.notify("Removed from history")
+                            }
+                            .padding(horizontal = 7.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier.size(32.dp).background(Bad.copy(alpha = 0.18f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(AppleIcons.Delete, null, tint = BadText, modifier = Modifier.size(17.dp))
+                        }
+                        Spacer(Modifier.width(11.dp))
+                        Text("Delete from history", color = BadText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        // ── Edit Bookmark / Add Custom Bookmark Dialog ──
+        if (addingBookmark || editBookmarkTarget != null) {
+            val editingBm = editBookmarkTarget
+            BookmarkEditDialog(
+                existing = editingBm,
+                privateMode = isPriv,
+                onDismiss = {
+                    addingBookmark = false
+                    editBookmarkTarget = null
+                },
+                onDelete = editingBm?.let { target ->
+                    {
+                        bmSlotRects.remove(target.url)
+                        s.removeBookmark(target, isPriv)
+                        editBookmarkTarget = null
+                        s.notify("Bookmark removed")
+                    }
+                },
+                onSave = { title, url ->
+                    val ok = if (editingBm != null) {
+                        s.updateBookmark(editingBm, title, url, isPriv)
+                    } else {
+                        s.addCustomBookmark(url, title, isPriv)
+                    }
+                    if (ok) {
+                        addingBookmark = false
+                        editBookmarkTarget = null
+                    }
+                }
             )
         }
     }
 }
+
+/** Shared frosted Liquid Glass dialog for adding or editing any Bookmark (Name & Website Link). */
+@Composable
+internal fun BookmarkEditDialog(
+    existing: Bookmark?,
+    privateMode: Boolean,
+    onDismiss: () -> Unit,
+    onDelete: (() -> Unit)? = null,
+    onSave: (title: String, url: String) -> Unit
+) {
+    var typedTitle by remember(existing) { mutableStateOf(existing?.title.orEmpty()) }
+    var typedUrl by remember(existing) { mutableStateOf(existing?.url.orEmpty()) }
+    val accent = LocalGlassStyle.current.accent
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(scrim(0.48f))
+            .clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            Modifier
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 368.dp)
+                .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
+                .clickable(remember { MutableInteractionSource() }, null) {}
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                when {
+                    existing != null -> "Edit bookmark"
+                    privateMode -> "Add private bookmark"
+                    else -> "Add bookmark"
+                },
+                color = TextPrimary,
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            // Name field
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text("Name", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.fillMaxWidth().glassTile(RoundedCornerShape(12.dp), 0.13f).padding(horizontal = 12.dp, vertical = 9.dp)) {
+                    if (typedTitle.isEmpty()) Text("Site name (optional)", color = TextTertiary, fontSize = 13.5.sp)
+                    BasicTextField(
+                        value = typedTitle,
+                        onValueChange = { if (it.length <= 64) typedTitle = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                        cursorBrush = SolidColor(accent),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            // URL field
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Text("Website link", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Box(Modifier.fillMaxWidth().glassTile(RoundedCornerShape(12.dp), 0.13f).padding(horizontal = 12.dp, vertical = 9.dp)) {
+                    if (typedUrl.isEmpty()) Text("https://example.com", color = TextTertiary, fontSize = 13.5.sp)
+                    BasicTextField(
+                        value = typedUrl,
+                        onValueChange = { typedUrl = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = TextPrimary, fontSize = 13.5.sp),
+                        cursorBrush = SolidColor(accent),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (existing != null && onDelete != null) {
+                    GlassIconButton(
+                        AppleIcons.Delete,
+                        "Delete bookmark",
+                        onClick = onDelete,
+                        size = 40.dp,
+                        iconSize = 18.dp,
+                        tint = BadText,
+                        filled = true
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                GlassPillButton("Cancel", onClick = onDismiss)
+                GlassPillButton(
+                    "Save",
+                    onClick = { onSave(typedTitle, typedUrl) },
+                    accent = true
+                )
+            }
+        }
+    }
+}
+
 
 // ── Error + dialog overlays ──────────────────────────────────────────────────
 
