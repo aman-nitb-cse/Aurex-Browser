@@ -1,14 +1,17 @@
 # Aggressive, safe R8 shrinking & optimization for smaller DEX and faster cold start.
 -allowaccessmodification
 -repackageclasses 'o'
+-overloadaggressively
+-mergeinterfacesaggressively
 -renamesourcefileattribute SourceFile
 -optimizationpasses 5
+-dontnote **
 
 # Keep WebView JS bridges intact while allowing R8 to shrink & inline the rest of com.aurex.browser.
 -keepclassmembers class com.aurex.browser.** {
     @android.webkit.JavascriptInterface <methods>;
 }
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-keepattributes RuntimeVisibleAnnotations,Signature,InnerClasses,EnclosingMethod
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
@@ -19,6 +22,12 @@
     public static int d(...);
     public static int i(...);
     public static int w(...);
+    public static int println(...);
+}
+-assumenosideeffects class kotlinx.coroutines.DebugKt {
+    public static boolean getDEBUG() return false;
+    public static boolean getASSERTIONS_ENABLED() return false;
+    public static boolean getRECOVER_STACK_TRACES() return false;
 }
 -assumenosideeffects class kotlin.jvm.internal.Intrinsics {
     public static void checkParameterIsNotNull(java.lang.Object, java.lang.String);
@@ -27,6 +36,17 @@
     public static void checkNotNullExpressionValue(java.lang.Object, java.lang.String);
     public static void checkReturnedValueIsNotNull(java.lang.Object, java.lang.String);
     public static void checkFieldIsNotNull(java.lang.Object, java.lang.String);
+    public static void checkNotNull(java.lang.Object);
+    public static void checkNotNull(java.lang.Object, java.lang.String);
+}
+# Strip Compose tooling source-info & trace strings from release DEX.
+-assumenosideeffects class androidx.compose.runtime.ComposerKt {
+    public static void sourceInformation(...);
+    public static void sourceInformationMarkerStart(...);
+    public static void sourceInformationMarkerEnd(...);
+    public static void traceEventStart(...);
+    public static void traceEventEnd(...);
+    public static boolean isTraceInProgress() return false;
 }
 
 # Video engine (yt-dlp / Python / ffmpeg wrapper) is reached by reflection: keep its entry points & mappers.
@@ -64,3 +84,24 @@
 -dontwarn android.app.Notification$ProgressStyle$**
 -dontwarn com.google.mlkit.**
 -dontwarn androidx.media3.**
+
+# Final release polish: strip unused Media3/ExoPlayer debug & trace strings cleanly.
+-assumenosideeffects class androidx.media3.common.util.Log {
+    public static void d(...);
+    public static void i(...);
+    public static void w(...);
+}
+-assumenosideeffects class androidx.media3.common.util.TraceUtil {
+    public static void beginSection(...);
+    public static void endSection();
+}
+
+# Final publish DEX polish: strip Compose trace markers & OkHttp/WebKit verbose assertions.
+-assumenosideeffects class androidx.compose.ui.util.Trace {
+    public static void beginSection(...);
+    public static void endSection();
+}
+-assumenosideeffects class kotlin.PreconditionsKt {
+    public static void check(boolean);
+    public static void require(boolean);
+}

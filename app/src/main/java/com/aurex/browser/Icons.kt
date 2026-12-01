@@ -1,6 +1,7 @@
 package com.aurex.browser
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,7 +17,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -36,7 +36,7 @@ enum class SafariGlyph {
     Back, Forward, Tabs, Download, More, Home, Lock, Search, Close, Share, Bookmark
 }
 
-/** Hand-drawn Safari-style glyphs: thin, rounded, perfectly geometric. */
+/** Hand-drawn Safari-style glyphs: cached Path & Stroke per size (0 allocations per draw frame!). */
 @Composable
 fun SafariGlyph(
     glyph: SafariGlyph,
@@ -45,93 +45,89 @@ fun SafariGlyph(
     tint: Color = TextPrimary,
     strokeWidth: Dp = 2.15.dp
 ) {
-    Canvas(modifier.size(size)) {
-        val s = min(this.size.width, this.size.height)
-        val w = strokeWidth.toPx()
-        val stroke = Stroke(width = w, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        fun p(vararg points: Pair<Float, Float>): Path = Path().apply {
-            points.forEachIndexed { i, (x, y) ->
-                if (i == 0) moveTo(x * s, y * s) else lineTo(x * s, y * s)
-            }
-        }
-
-        when (glyph) {
-            SafariGlyph.Back -> {
-                drawPath(p(0.63f to 0.20f, 0.36f to 0.50f, 0.63f to 0.80f), tint, style = stroke)
-            }
-            SafariGlyph.Forward -> {
-                drawPath(p(0.37f to 0.20f, 0.64f to 0.50f, 0.37f to 0.80f), tint, style = stroke)
-            }
-            SafariGlyph.Tabs -> {
-                drawRoundRect(
-                    color = tint,
-                    topLeft = Offset(0.11f * s, 0.20f * s),
-                    size = Size(0.78f * s, 0.60f * s),
-                    cornerRadius = CornerRadius(0.15f * s),
-                    style = stroke
-                )
-            }
-            SafariGlyph.Download -> {
-                drawPath(p(0.50f to 0.15f, 0.50f to 0.61f), tint, style = stroke)
-                drawPath(p(0.34f to 0.46f, 0.50f to 0.63f, 0.66f to 0.46f), tint, style = stroke)
-                drawPath(p(0.20f to 0.72f, 0.20f to 0.82f, 0.80f to 0.82f, 0.80f to 0.72f), tint, style = stroke)
-            }
-            SafariGlyph.More -> {
-                val r = 0.065f * s
-                listOf(0.24f, 0.50f, 0.76f).forEach { x ->
-                    drawCircle(tint, radius = r, center = Offset(x * s, 0.50f * s))
+    Box(
+        modifier
+            .size(size)
+            .drawWithCache {
+                val s = min(this.size.width, this.size.height)
+                val stroke = Stroke(width = strokeWidth.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                fun p(vararg coords: Float): Path = Path().apply {
+                    var i = 0
+                    while (i + 1 < coords.size) {
+                        if (i == 0) moveTo(coords[i] * s, coords[i + 1] * s)
+                        else lineTo(coords[i] * s, coords[i + 1] * s)
+                        i += 2
+                    }
+                }
+                val paths: List<Path> = when (glyph) {
+                    SafariGlyph.Back -> listOf(p(0.63f, 0.20f, 0.36f, 0.50f, 0.63f, 0.80f))
+                    SafariGlyph.Forward -> listOf(p(0.37f, 0.20f, 0.64f, 0.50f, 0.37f, 0.80f))
+                    SafariGlyph.Download -> listOf(
+                        p(0.50f, 0.15f, 0.50f, 0.61f),
+                        p(0.34f, 0.46f, 0.50f, 0.63f, 0.66f, 0.46f),
+                        p(0.20f, 0.72f, 0.20f, 0.82f, 0.80f, 0.82f, 0.80f, 0.72f)
+                    )
+                    SafariGlyph.Home -> listOf(
+                        p(0.18f, 0.48f, 0.50f, 0.18f, 0.82f, 0.48f),
+                        p(0.27f, 0.44f, 0.27f, 0.82f, 0.73f, 0.82f, 0.73f, 0.44f)
+                    )
+                    SafariGlyph.Search -> listOf(p(0.62f, 0.62f, 0.82f, 0.82f))
+                    SafariGlyph.Close -> listOf(
+                        p(0.28f, 0.28f, 0.72f, 0.72f),
+                        p(0.72f, 0.28f, 0.28f, 0.72f)
+                    )
+                    SafariGlyph.Share -> listOf(
+                        p(0.50f, 0.72f, 0.50f, 0.20f),
+                        p(0.34f, 0.35f, 0.50f, 0.19f, 0.66f, 0.35f),
+                        p(0.24f, 0.46f, 0.24f, 0.82f, 0.76f, 0.82f, 0.76f, 0.46f)
+                    )
+                    SafariGlyph.Bookmark -> listOf(
+                        p(0.30f, 0.16f, 0.70f, 0.16f, 0.70f, 0.84f, 0.50f, 0.66f, 0.30f, 0.84f, 0.30f, 0.16f)
+                    )
+                    else -> emptyList()
+                }
+                onDrawBehind {
+                    when (glyph) {
+                        SafariGlyph.Tabs -> drawRoundRect(
+                            color = tint,
+                            topLeft = Offset(0.11f * s, 0.20f * s),
+                            size = Size(0.78f * s, 0.60f * s),
+                            cornerRadius = CornerRadius(0.15f * s),
+                            style = stroke
+                        )
+                        SafariGlyph.More -> {
+                            val r = 0.065f * s
+                            drawCircle(tint, radius = r, center = Offset(0.24f * s, 0.50f * s))
+                            drawCircle(tint, radius = r, center = Offset(0.50f * s, 0.50f * s))
+                            drawCircle(tint, radius = r, center = Offset(0.76f * s, 0.50f * s))
+                        }
+                        SafariGlyph.Lock -> {
+                            drawRoundRect(
+                                color = tint,
+                                topLeft = Offset(0.24f * s, 0.44f * s),
+                                size = Size(0.52f * s, 0.38f * s),
+                                cornerRadius = CornerRadius(0.10f * s),
+                                style = stroke
+                            )
+                            drawArc(
+                                color = tint,
+                                startAngle = 180f,
+                                sweepAngle = 180f,
+                                useCenter = false,
+                                topLeft = Offset(0.32f * s, 0.16f * s),
+                                size = Size(0.36f * s, 0.38f * s),
+                                style = stroke
+                            )
+                        }
+                        SafariGlyph.Search -> {
+                            drawCircle(tint, radius = 0.24f * s, center = Offset(0.44f * s, 0.44f * s), style = stroke)
+                            paths.forEach { drawPath(it, tint, style = stroke) }
+                        }
+                        else -> paths.forEach { drawPath(it, tint, style = stroke) }
+                    }
                 }
             }
-            SafariGlyph.Home -> {
-                drawPath(p(0.18f to 0.48f, 0.50f to 0.18f, 0.82f to 0.48f), tint, style = stroke)
-                drawPath(
-                    p(0.27f to 0.44f, 0.27f to 0.82f, 0.73f to 0.82f, 0.73f to 0.44f),
-                    tint, style = stroke
-                )
-            }
-            SafariGlyph.Lock -> {
-                drawRoundRect(
-                    color = tint,
-                    topLeft = Offset(0.24f * s, 0.44f * s),
-                    size = Size(0.52f * s, 0.38f * s),
-                    cornerRadius = CornerRadius(0.10f * s),
-                    style = stroke
-                )
-                val arcSize = Size(0.36f * s, 0.38f * s)
-                drawArc(
-                    color = tint,
-                    startAngle = 180f,
-                    sweepAngle = 180f,
-                    useCenter = false,
-                    topLeft = Offset(0.32f * s, 0.16f * s),
-                    size = arcSize,
-                    style = stroke
-                )
-            }
-            SafariGlyph.Search -> {
-                drawCircle(tint, radius = 0.24f * s, center = Offset(0.44f * s, 0.44f * s), style = stroke)
-                drawPath(p(0.62f to 0.62f, 0.82f to 0.82f), tint, style = stroke)
-            }
-            SafariGlyph.Close -> {
-                drawPath(p(0.28f to 0.28f, 0.72f to 0.72f), tint, style = stroke)
-                drawPath(p(0.72f to 0.28f, 0.28f to 0.72f), tint, style = stroke)
-            }
-            SafariGlyph.Share -> {
-                drawPath(p(0.50f to 0.72f, 0.50f to 0.20f), tint, style = stroke)
-                drawPath(p(0.34f to 0.35f, 0.50f to 0.19f, 0.66f to 0.35f), tint, style = stroke)
-                drawPath(
-                    p(0.24f to 0.46f, 0.24f to 0.82f, 0.76f to 0.82f, 0.76f to 0.46f),
-                    tint, style = stroke
-                )
-            }
-            SafariGlyph.Bookmark -> {
-                drawPath(
-                    p(0.30f to 0.16f, 0.70f to 0.16f, 0.70f to 0.84f, 0.50f to 0.66f, 0.30f to 0.84f, 0.30f to 0.16f),
-                    tint, style = stroke
-                )
-            }
-        }
-    }
+    )
 }
 
 /** Safari-style glass button used across the chrome and panels. */
@@ -160,10 +156,7 @@ fun SafariButton(
         contentAlignment = Alignment.Center
     ) {
         val bg = if (accent) {
-            Modifier.background(
-                Brush.linearGradient(listOf(style.accent, style.accent)),
-                CircleShape
-            )
+            Modifier.background(style.accent, CircleShape)
         } else {
             Modifier.glassTile(CircleShape, 0.13f)
         }
@@ -229,20 +222,24 @@ fun TabCounterButton(
             onLongClick = onLongClick
         ) {
             Box(contentAlignment = Alignment.Center) {
-                Canvas(Modifier.size(size * 0.54f)) {
-                    val s = this.size.minDimension
-                    drawRoundRect(
-                        color = tint,
-                        topLeft = Offset(0.06f * s, 0.13f * s),
-                        size = Size(0.88f * s, 0.74f * s),
-                        cornerRadius = CornerRadius(0.20f * s),
-                        style = Stroke(
-                            width = (if (size < 34.dp) 1.9f else 2.1f) * density,
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round
-                        )
-                    )
-                }
+                Box(
+                    Modifier
+                        .size(size * 0.54f)
+                        .drawWithCache {
+                            val s = this.size.minDimension
+                            val tl = Offset(0.06f * s, 0.13f * s)
+                            val sz = Size(0.88f * s, 0.74f * s)
+                            val cr = CornerRadius(0.20f * s)
+                            val st = Stroke(
+                                width = (if (size < 34.dp) 1.9f else 2.1f) * density,
+                                cap = StrokeCap.Round,
+                                join = StrokeJoin.Round
+                            )
+                            onDrawBehind {
+                                drawRoundRect(color = tint, topLeft = tl, size = sz, cornerRadius = cr, style = st)
+                            }
+                        }
+                )
                 Text(
                     if (count > 99) "99+" else "$count",
                     color = tint,

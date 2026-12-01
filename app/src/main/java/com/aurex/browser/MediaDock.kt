@@ -7,7 +7,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.geometry.CornerRadius
 import kotlin.math.PI
 import kotlin.math.sin
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
@@ -15,6 +14,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -128,12 +128,17 @@ private fun Tab.pageJs(call: String) {
 fun MediaDockPanel(s: BrowserState, onClose: () -> Unit, onPanel: (Panel) -> Unit) {
     val tab = s.tabs.getOrNull(s.current)
     val mediaCount = tab?.media?.size ?: 0
-    val found = remember(tab, mediaCount) { tab?.media.orEmpty().reversed() }
+    val found = remember(tab, mediaCount) {
+        tab?.media.orEmpty().asReversed().filter { u ->
+            isUsefulMediaUrl(u) && (tab?.hlsDuration?.get(u) ?: 0) !in 1..8
+        }
+    }
     val all = s.downloads.items
     // Only re-evaluated when a download CHANGES STATE, not on every progress tick.
     val live by remember(all) { derivedStateOf { all.filter { it.status != DlStatus.DONE } } }
     val finished by remember(all) { derivedStateOf { all.filter { it.status == DlStatus.DONE }.takeLast(2).reversed() } }
-    val playing = tab?.videoActive == true
+    val playing = tab != null && tab.videoPlaying &&
+        (tab.videoDurationSec == 0 || tab.videoDurationSec >= 3)
 
     val parentBackdrop = LocalGlassBackdrop.current
     val mediaBackdrop = remember(parentBackdrop) { GlassBackdrop(parent = parentBackdrop) }
@@ -526,7 +531,8 @@ private fun DownloadSummary(s: BrowserState, live: List<DlItem>, doneCount: Int)
     val speed = running.sumOf { it.speed }
     val eta = running.maxOfOrNull { it.eta } ?: -1L
     val raw = if (live.isEmpty()) 1f else live.map { it.progress }.average().toFloat()
-    val p by animateFloatAsState(raw.coerceIn(0f, 1f), tween(450), label = "sumP")
+    val clampedRaw = raw.coerceIn(0f, 1f)
+    val pState = animateFloatAsState(clampedRaw, tween(420), label = "sumP")
     val track = TextPrimary.copy(alpha = 0.10f)
     val ringColor = if (live.isEmpty()) Good else accent
 
@@ -535,15 +541,23 @@ private fun DownloadSummary(s: BrowserState, live: List<DlItem>, doneCount: Int)
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(Modifier.size(58.dp), contentAlignment = Alignment.Center) {
-            Canvas(Modifier.fillMaxSize()) {
-                val sw = 5.dp.toPx()
-                val tl = Offset(sw / 2, sw / 2)
-                val sz = Size(size.width - sw, size.height - sw)
-                drawArc(track, 0f, 360f, false, tl, sz, style = Stroke(sw))
-                drawArc(ringColor, -90f, 360f * p, false, tl, sz, style = Stroke(sw, cap = StrokeCap.Round))
-            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .drawWithCache {
+                        val sw = 5.dp.toPx()
+                        val tl = Offset(sw / 2, sw / 2)
+                        val sz = Size(size.width - sw, size.height - sw)
+                        val trackStroke = Stroke(sw)
+                        val fgStroke = Stroke(sw, cap = StrokeCap.Round)
+                        onDrawBehind {
+                            drawArc(track, 0f, 360f, false, tl, sz, style = trackStroke)
+                            drawArc(ringColor, -90f, 360f * pState.value, false, tl, sz, style = fgStroke)
+                        }
+                    }
+            )
             if (live.isEmpty()) Icon(AppleIcons.Check, null, tint = Good, modifier = Modifier.size(24.dp))
-            else Text("${(p * 100).toInt()}%", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, style = DockNum)
+            else Text("${(clampedRaw * 100).toInt()}%", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold, style = DockNum)
         }
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
@@ -598,17 +612,16 @@ private fun DockDownloadRow(s: BrowserState, d: DlItem, modifier: Modifier = Mod
             DlStatus.QUEUED -> TextSecondary
         }, tween(250), label = "rowStatus"
     )
-    val progress by animateFloatAsState(d.progress.coerceIn(0f, 1f), tween(450), label = "rowP")
+    val rawP = d.progress.coerceIn(0f, 1f)
 
     Column(
         modifier
             .fillMaxWidth()
-            .animateContentSize(spring(dampingRatio = 0.85f, stiffness = 500f))
-            .groupedSurface(TileShape, reactive = true)
+            .groupedSurface(CardShape, reactive = false)
             .then(
                 if (done) Modifier.clickableHaptic {
                     if (d.file.exists() && MediaTools.isPlayable(d.file))
-                        MediaTools.playLocal(ctx, d.file, d.name, accent.toArgb())
+                        MediaTools.playLocal(ctx, d.file, d.name, accent.toArgb(), d.url)
                     else DownloadManager.open(ctx, d)
                 } else Modifier
             )
@@ -626,13 +639,20 @@ private fun DockDownloadRow(s: BrowserState, d: DlItem, modifier: Modifier = Mod
                     letterSpacing = (-0.2).sp, maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(3.dp))
+                val dockNote = d.statusNote?.takeIf { it.isNotBlank() }
                 Text(
                     when (d.status) {
-                        DlStatus.RUNNING -> "${(progress * 100).toInt()}%" +
-                            (if (d.speed > 0) "  ·  ${formatSpeed(d.speed)}" else "") +
-                            (if (d.shownTotal > 0) "  ·  ${formatBytes(d.done)} of ${formatBytes(d.shownTotal)}" else "")
+                        DlStatus.RUNNING -> when {
+                            dockNote != null -> dockNote
+                            d.phase == DlPhase.INITIALIZING -> "Initializing"
+                            d.phase == DlPhase.MERGING -> "Merging" + (if (d.shownTotal > 0) "  ·  ${formatBytes(d.done)}" else "")
+                            d.phase == DlPhase.FINISHING -> "Finishing" + (if (d.shownTotal > 0) "  ·  ${formatBytes(d.done)}" else "")
+                            else -> "Downloading · ${(rawP * 100).toInt()}%" +
+                                (if (d.speed > 0) "  ·  ${formatSpeed(d.speed)}" else "") +
+                                (if (d.shownTotal > 0) "  ·  ${formatBytes(d.done)} of ${if (d.totalIsEstimate) "~" else ""}${formatBytes(d.shownTotal)}" else "")
+                        }
                         DlStatus.DONE -> "Completed  ·  ${formatBytes(maxOf(d.total, d.done))}"
-                        DlStatus.PAUSED -> "Paused  ·  ${(progress * 100).toInt()}%"
+                        DlStatus.PAUSED -> "Paused  ·  ${(rawP * 100).toInt()}%"
                         DlStatus.FAILED -> d.error?.takeIf { it.isNotBlank() } ?: "Failed"
                         DlStatus.QUEUED -> "Queued"
                     },
@@ -663,7 +683,7 @@ private fun DockDownloadRow(s: BrowserState, d: DlItem, modifier: Modifier = Mod
         }
         if (!done) {
             Spacer(Modifier.height(12.dp))
-            GlassProgressBar(progress, Modifier.fillMaxWidth(), height = 5.dp)
+            GlassProgressBar(rawP, Modifier.fillMaxWidth(), height = 5.dp)
         }
     }
 }
@@ -678,7 +698,7 @@ private fun DetectedRow(s: BrowserState, tab: Tab, url: String, modifier: Modifi
     val tint = if (audio) MusicRed else VideoPurple
     val file = url.substringBefore('?').substringAfterLast('/').ifBlank { hostOf(url) }
     Row(
-        modifier.fillMaxWidth().groupedSurface(TileShape, reactive = true).padding(horizontal = 14.dp, vertical = 12.dp),
+        modifier.fillMaxWidth().groupedSurface(CardShape, reactive = true).padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(Modifier.size(48.dp).glassTile(RoundedCornerShape(13.dp), 0.14f, tint), contentAlignment = Alignment.Center) {
@@ -705,7 +725,20 @@ private fun DetectedRow(s: BrowserState, tab: Tab, url: String, modifier: Modifi
         Spacer(Modifier.width(8.dp))
         GlassIconButton(
             AppleIcons.PlayArrow, "Play",
-            { s.openPlayer(ctx, tab, url, s.effectiveAccent, s.playableAudio(tab, url)) },
+            {
+                if (audio) {
+                    MediaTools.playRemoteAudio(
+                        ctx = ctx,
+                        url = url,
+                        title = file,
+                        accent = s.effectiveAccent,
+                        ua = tab.web?.settings?.userAgentString,
+                        referer = tab.mediaRef[url] ?: tab.url
+                    )
+                } else {
+                    s.openPlayer(ctx, tab, url, s.effectiveAccent, s.playableAudio(tab, url))
+                }
+            },
             size = 44.dp, iconSize = 20.dp, tint = Color.White, accent = true
         )
     }

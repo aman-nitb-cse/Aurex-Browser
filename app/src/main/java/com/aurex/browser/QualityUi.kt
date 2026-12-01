@@ -13,7 +13,6 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.Image
@@ -251,9 +250,6 @@ private fun qualityTierTag(label: String): String {
 
 private class LastPrompt { var value by androidx.compose.runtime.mutableStateOf<QualityPrompt?>(null) }
 
-private val SheetShape = FloatingPopoverShape
-private val SheetOrigin = TransformOrigin(1f, 1f)
-
 /**
  * Redesigned Apple iOS 27 Liquid Glass Download Quality Sheet:
  *  - Compact floating frosted + liquid glass card anchored cleanly above the toolbar.
@@ -278,7 +274,7 @@ fun QualitySheetHost(s: BrowserState) {
     val style = LocalGlassStyle.current
     val dark = LocalPalette.current.dark
     val view = LocalView.current
-    val bottomGap = if (s.barTop || s.bare) 12.dp else toolbarFootprint(s.toolbarRows) + 10.dp
+    val bottomGap = if (s.barTop || s.bare) 12.dp else toolbarFootprint(s.toolbarRows, s.compactUi) + 10.dp
 
     // 0 = Video, 1 = Audio
     var tabMode by remember(prompt) { mutableIntStateOf(0) }

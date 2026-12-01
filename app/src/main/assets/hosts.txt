@@ -36,7 +36,6 @@
 0.0.0.0 wd.adcolony.com
 0.0.0.0 analytics.google.com
 0.0.0.0 click.googleanalytics.com
-0.0.0.0 google-analytics.com
 0.0.0.0 ssl.google-analytics.com
 0.0.0.0 mouseflow.com
 0.0.0.0 luckyorange.com

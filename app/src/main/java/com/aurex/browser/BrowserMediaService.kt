@@ -5,7 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.IntentFilter
+import android.media.AudioManager
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -48,6 +51,7 @@ class BrowserMediaService : Service() {
     private var mediaTitle: String = ""
     private var mediaHost: String = ""
     private var mediaUrl: String = ""
+    private var mediaArtUrl: String = ""
     private var accent: Int = 0xFF0A84FF.toInt()
     @Volatile private var isPlaying = false
     private var shown = false          // the notification exists (playing, or paused and still dismissible)
@@ -61,6 +65,36 @@ class BrowserMediaService : Service() {
     private val refreshPending = AtomicBoolean(false)
     private val notifLock = Any()
     private var lastArt: Bitmap? = null
+    private var noisyRegistered = false
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && isPlaying) {
+                // Bluetooth earbuds disconnected or headphones unplugged: pause immediately instead of blasting speaker!
+                if (MediaNotif.snap?.playing != false) {
+                    MediaNotif.perform(MediaNotif.ACTION_TOGGLE)
+                }
+            }
+        }
+    }
+
+    private fun registerNoisyGuard() {
+        if (noisyRegistered) return
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                noisyReceiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            noisyRegistered = true
+        }
+    }
+
+    private fun unregisterNoisyGuard() {
+        if (!noisyRegistered) return
+        noisyRegistered = false
+        runCatching { unregisterReceiver(noisyReceiver) }
+    }
     private val settleRun = Runnable { settlePaused() }
     private val idleRun = Runnable {
         MediaNotif.stop()
@@ -93,6 +127,8 @@ class BrowserMediaService : Service() {
         const val EXTRA_HOST      = "aurex_host"
         /** Page address: the source of the thumbnail (YouTube id or the page's og:image). */
         const val EXTRA_URL       = "aurex_url"
+        /** Direct album cover URL (Spotify/YTM/SoundCloud MediaSession artwork). */
+        const val EXTRA_ART_URL   = "aurex_art_url"
         private const val NOTIFICATION_ID = 7913
         private const val CHANNEL_ID     = "aurex_media_playback"
         private const val WAKE_TAG        = "Aurex:MediaPlayback"
@@ -144,6 +180,7 @@ class BrowserMediaService : Service() {
         intent?.getStringExtra(EXTRA_TITLE)?.let { mediaTitle = cleanTitle(it) }
         intent?.getStringExtra(EXTRA_HOST)?.let { mediaHost = it.removePrefix("www.") }
         intent?.getStringExtra(EXTRA_URL)?.let { mediaUrl = it }
+        if (intent?.hasExtra(EXTRA_ART_URL) == true) mediaArtUrl = intent.getStringExtra(EXTRA_ART_URL).orEmpty()
         intent?.getIntExtra(EXTRA_ACCENT, 0)?.takeIf { it != 0 }?.let { accent = it or 0xFF000000.toInt() }
 
         if (paused) {
@@ -163,6 +200,7 @@ class BrowserMediaService : Service() {
             ui.removeCallbacks(idleRun)
             promoteToForeground()
             acquireLocks()
+            registerNoisyGuard()
         }
         return START_NOT_STICKY
     }
@@ -170,6 +208,7 @@ class BrowserMediaService : Service() {
     override fun onDestroy() {
         if (live === this) live = null
         ui.removeCallbacksAndMessages(null)
+        unregisterNoisyGuard()
         releaseLocks()
         releaseSession()
         bgThread.quitSafely()
@@ -194,6 +233,7 @@ class BrowserMediaService : Service() {
                 (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
             }
         }
+        unregisterNoisyGuard()
         releaseLocks()
         releaseSession()
         stopSelf()
@@ -202,6 +242,7 @@ class BrowserMediaService : Service() {
     /** Paused for real (not a buffering dip): free the CPU / Wi-Fi locks and let the user swipe the card away. */
     private fun settlePaused() {
         if (isPlaying) return
+        unregisterNoisyGuard()
         releaseLocks()
         if (fgUp) {
             fgUp = false
@@ -355,6 +396,8 @@ class BrowserMediaService : Service() {
             PlaybackState.ACTION_SKIP_TO_NEXT or
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or
             PlaybackState.ACTION_SEEK_TO or
+            PlaybackState.ACTION_FAST_FORWARD or
+            PlaybackState.ACTION_REWIND or
             PlaybackState.ACTION_STOP
 
     private fun ensureSession(): MediaSession? {
@@ -369,6 +412,14 @@ class BrowserMediaService : Service() {
                     override fun onSkipToNext() = MediaNotif.perform(MediaNotif.ACTION_NEXT)
                     override fun onSkipToPrevious() = MediaNotif.perform(MediaNotif.ACTION_PREV)
                     override fun onSeekTo(pos: Long) = MediaNotif.seekTo(pos)
+                    override fun onFastForward() {
+                        val cur = MediaNotif.snap?.posMs ?: return
+                        MediaNotif.seekTo(cur + 10_000L)
+                    }
+                    override fun onRewind() {
+                        val cur = MediaNotif.snap?.posMs ?: return
+                        MediaNotif.seekTo((cur - 10_000L).coerceAtLeast(0L))
+                    }
                     override fun onStop() = dismissNow()
                 })
                 s.isActive = true
@@ -453,8 +504,18 @@ class BrowserMediaService : Service() {
             else AppLang.translate(if (playing) "Playing" else "Paused")
         val sub = "$site · $statusSuffix"
 
-        val fresh = NotifArt.mediaArt(this, mediaUrl) { thumbReady() }
-        val art = if (NotifArt.has(mediaUrl)) { lastArt = fresh; fresh } else (lastArt ?: fresh)
+        val directArt = if (mediaArtUrl.startsWith("http", true)) {
+            NotifArt.directThumbOrNull(this, mediaArtUrl) { thumbReady() }
+        } else null
+        val art = if (directArt != null) {
+            lastArt = directArt
+            directArt
+        } else if (mediaArtUrl.startsWith("http", true) && lastArt != null) {
+            lastArt ?: NotifArt.mediaArt(this, mediaUrl) { thumbReady() }
+        } else {
+            val fresh = NotifArt.mediaArt(this, mediaUrl) { thumbReady() }
+            if (NotifArt.has(mediaUrl)) { lastArt = fresh; fresh } else (lastArt ?: fresh)
+        }
         val token = syncSession(art, heading, site, s, playing)
 
         val prevAct = Notification.Action.Builder(

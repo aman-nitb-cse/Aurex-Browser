@@ -47,9 +47,15 @@ class MainActivity : ComponentActivity() {
                     if (!PipSupport.acceptTap(ACTION_PIP_NEXT)) return
                     if (!PipSupport.hasNextOr(pipHasNext)) return
                     Haptics.fireDetached(Hx.TAP)
-                    aurexWeb()?.playNextFromPip()
+                    state.pipTrustUntil = maxOf(state.pipTrustUntil, System.currentTimeMillis() + 6_500L)
+                    state.allowMediaResume()
+                    aurexWeb()?.let { w ->
+                        w.backgroundMediaActive = true
+                        w.armBackgroundTransition(6_000L, forcePlaying = true)
+                        w.playNextFromPip()
+                    }
                     pushPipState(playing = true)
-                    schedulePipReconcile(900L)
+                    schedulePipReconcile(1_050L)
                 }
                 ACTION_PIP_NOOP -> Unit
                 ACTION_PIP_CLOSE -> {
@@ -70,8 +76,18 @@ class MainActivity : ComponentActivity() {
     /** Whether a next video exists; the right PiP button is greyed out while this is false. */
     private var pipHasNext = true
 
+    private fun pipTargetTab(): Tab? {
+        val cur = state.tabs.getOrNull(state.current)
+        if (cur != null && (state.inlinePlayer || cur.videoPlaying)) return cur
+        val mini = state.miniPipTab
+        if (mini != null && !state.miniPipAudioOnly && state.miniPipHasVideo &&
+            (state.isVideoPlayingTab(mini) || state.miniPipPlaying)
+        ) return mini
+        return cur
+    }
+
     private fun aurexWeb(): AurexWebView? =
-        state.tabs.getOrNull(state.current)?.web as? AurexWebView
+        pipTargetTab()?.web as? AurexWebView
 
     /** Re-sends just the 3 PiP buttons (mute / play-pause / next) to the system. */
     private fun pushPipState(playing: Boolean? = null, muted: Boolean? = null, hasNext: Boolean? = null) {
@@ -106,7 +122,7 @@ class MainActivity : ComponentActivity() {
         if (!::state.isInitialized) return
         audioMode = true
         state.allowMediaResume()
-        aurexWeb()?.let { it.backgroundMediaActive = true; it.armBackgroundTransition() }
+        aurexWeb()?.let { it.backgroundMediaActive = true; it.pipLowPower = true; it.armBackgroundTransition() }
         state.startMediaService()
         moveTaskToBack(true)
         val dv = window?.decorView
@@ -167,15 +183,27 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            val sp = getSharedPreferences("liquid", Context.MODE_PRIVATE)
+            if (!sp.getBoolean("notifPermAsked", false)) {
+                sp.edit().putBoolean("notifPermAsked", true).apply()
+                notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
         }
 
         state = BrowserState(this)
         state.initialize(webUrlOf(intent))
-        applyDebugIntent(intent)
         if (savedInstanceState == null) handleNotifTap(intent)
         requestHighRefreshRate()
-        window.decorView.post { requestHighRefreshRate() }
+        window.decorView.post {
+            requestHighRefreshRate()
+            StartupTimer.markFirstFrame(this)
+            CrashVault.consumeLastCrashSummary(this)?.let { crashInfo ->
+                if (::state.isInitialized) {
+                    AppLog.warn("CrashRecovery", "Recovered from previous crash: $crashInfo")
+                    state.notify("Recovered from a previous crash · Copy log in Settings → General")
+                }
+            }
+        }
 
         val pipFilter = IntentFilter().apply {
             addAction(ACTION_PIP_PLAY_PAUSE)
@@ -195,24 +223,24 @@ class MainActivity : ComponentActivity() {
             val accent = targetAccent
             AurexTheme(
                 accent = accent,
-                schemeAccent = Color(state.accent),
                 glass = state.glass,
                 haptics = state.haptics,
                 glow = state.glow,
-                mode = state.themeMode
+                mode = state.themeMode,
+                hapticLevel = state.hapticLevel
             ) {
                 val dark = LocalPalette.current.dark
                 LaunchedEffect(dark, state.darkWeb) {
                     state.syncWebTheme(dark)
                 }
                 // Keep the PiP window shape and its play/pause button in sync with the video.
-                val pipTab    = state.tabs.getOrNull(state.current)
+                val pipTab    = pipTargetTab()
                 val vPlaying  = pipTab?.videoPlaying == true
                 val vPaused   = pipTab?.videoPaused  == true
                 val vw        = pipTab?.videoWidth    ?: 0
                 val vh        = pipTab?.videoHeight   ?: 0
                 val inlineOn  = state.inlinePlayer
-                LaunchedEffect(vPlaying, vPaused, vw, vh, state.autoPip, state.current, inlineOn, state.toolbarLocked) {
+                LaunchedEffect(vPlaying, vPaused, vw, vh, state.autoPip, state.current, state.miniPipTabId, state.miniPipAudioOnly, inlineOn, state.toolbarLocked) {
                     updatePipParams()
                     // Auto PiP arms itself once the video has played stably for AUTO_PIP_STABLE_MS
                     // (ads / previews never qualify), so the system flag is refreshed right after.
@@ -220,7 +248,7 @@ class MainActivity : ComponentActivity() {
                         delay(AUTO_PIP_STABLE_MS + 150L)
                         repeat(6) {
                             updatePipParams()
-                            val curTab = state.tabs.getOrNull(state.current)
+                            val curTab = pipTargetTab()
                             if (curTab == null || autoPipReady(curTab)) return@LaunchedEffect
                             delay(500L)
                         }
@@ -250,7 +278,6 @@ class MainActivity : ComponentActivity() {
                 if (onlyHome) state.load(state.tabs[0], url) else state.newTab(url)
             }
         }
-        applyDebugIntent(intent)
         handleNotifTap(intent)
     }
 
@@ -275,65 +302,6 @@ class MainActivity : ComponentActivity() {
         return if (scheme == "http" || scheme == "https") d.toString() else null
     }
 
-    /** Debug builds only: deterministic test hooks used by automated UI checks. */
-    private fun applyDebugIntent(intent: Intent?) {
-        if (intent == null) return
-        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (!debuggable) return
-        intent.getStringExtra("liquid_panel")?.let { name ->
-            state.openPanelRequest = when (name.lowercase()) {
-                "tabs"      -> Panel.Tabs
-                "bookmarks" -> Panel.Bookmarks
-                "history"   -> Panel.History
-                "downloads" -> Panel.Downloads
-                "media"     -> Panel.Media
-                "settings"  -> Panel.Settings
-                else        -> null
-            }
-        }
-        if (intent.getBooleanExtra("liquid_menu", false)) state.openMenuRequest = true
-        if (intent.extras?.containsKey("liquid_adult") == true) {
-            val want = intent.getBooleanExtra("liquid_adult", false)
-            // With the phone lock on, the filter can only be turned on from here, never off.
-            if (want || !state.adultLocked) {
-                state.blockAdult = want
-                state.save()
-            }
-        }
-        intent.getIntExtra("liquid_settings_tab", -1).takeIf { it in 0..6 }?.let { state.settingsTab = it }
-        intent.getStringExtra("liquid_toolbar_drag")
-            ?.takeIf { it.isNotBlank() }
-            ?.let { state.debugTrayDrag = it }
-        intent.getStringExtra("liquid_toolbar")?.let { raw ->
-            val valid = TOOLBAR_ACTIONS.map { a -> a.first }.filter { it != "menu" }.toSet()
-            state.toolbarItems = raw.split(',').map { it.trim() }
-                .filter { it in valid }.distinct().take(TOOLBAR_MAX_ITEMS)
-            state.save()
-        }
-        intent.getStringExtra("liquid_url")?.takeIf { it.isNotBlank() }?.let { state.newTab(it) }
-        intent.getStringExtra("liquid_download")?.takeIf { it.isNotBlank() }?.let { state.download(it) }
-        val scroll = intent.getIntExtra("liquid_scroll", 0)
-        if (scroll != 0) {
-            state.tabs.getOrNull(state.current)?.web?.evaluateJavascript(
-                "window.scrollBy({top:$scroll,behavior:'smooth'})", null
-            )
-        }
-        intent.getStringExtra("liquid_player")?.takeIf { it.isNotBlank() }?.let { url ->
-            runCatching {
-                startActivity(
-                    Intent(this, PlayerActivity::class.java)
-                        .putExtra("url", url)
-                        .putExtra("title", hostOf(url))
-                )
-            }
-        }
-        val theme = intent.getIntExtra("liquid_theme", -1)
-        if (theme in 0..2) {
-            state.themeMode = theme
-            state.save()
-        }
-    }
-
     /** Always 3 buttons, bottom centre: [audio/mute, play/pause, next]. See [PipSupport.buildActions]. */
     private fun pipActions(playing: Boolean): List<RemoteAction> =
         PipSupport.buildActions(this, playing, pipMuted, pipHasNext)
@@ -342,7 +310,7 @@ class MainActivity : ComponentActivity() {
     private var lastPipKey = ""
 
     private fun pipKey(): String {
-        val cur = state.tabs.getOrNull(state.current)
+        val cur = pipTargetTab()
         val a = PipSupport.aspect(cur?.videoWidth ?: 0, cur?.videoHeight ?: 0)
         val dv = window?.decorView
         return "${cur?.videoPlaying == true}|${a.numerator}/${a.denominator}|$pipMuted|$pipHasNext|${cur != null && autoPipReady(cur)}" +
@@ -352,8 +320,8 @@ class MainActivity : ComponentActivity() {
     private fun buildPipParams(freshHint: Boolean = false): PictureInPictureParams {
         lastPipKey = pipKey()
         PipSupport.resetSent()
-        val current  = state.tabs.getOrNull(state.current)
-        val isPlaying = current?.videoPlaying == true
+        val current  = pipTargetTab()
+        val isPlaying = current?.videoPlaying == true || (current?.web as? AurexWebView)?.isMediaPlaying == true
         val builder  = PictureInPictureParams.Builder()
             .setAspectRatio(PipSupport.aspect(current?.videoWidth ?: 0, current?.videoHeight ?: 0))
             .setActions(pipActions(isPlaying))
@@ -425,16 +393,21 @@ class MainActivity : ComponentActivity() {
     fun enterBrowserPip(): Boolean {
         if (Build.VERSION.SDK_INT < 26) return false
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        val mini = state.miniPipTab
+        if (!state.inlinePlayer && state.tabs.getOrNull(state.current)?.videoPlaying != true &&
+            mini != null && !state.miniPipAudioOnly && state.miniPipHasVideo &&
+            (state.isVideoPlayingTab(mini) || state.miniPipPlaying)
+        ) {
+            state.promoteMiniPipForSystemPip()
+        }
         val current = state.tabs.getOrNull(state.current)
-        // Built-in player open: the page is ALREADY reduced to the video (PIP_JS enter() ran when the player
-        // opened), so nothing has to be prepared and even a paused video may go to PiP (the user asked for it).
         val inline = state.inlinePlayer
         if (inline) { if (current == null) return false }
         else if (current?.videoPlaying != true) return false
         if (isInPictureInPictureMode) return true
         state.allowMediaResume()
-        aurexWeb()?.armBackgroundTransition()
-        if (!inline) state.pipCommand("enter()")
+        aurexWeb()?.armBackgroundTransition(5_200L, forcePlaying = true)
+        if (!inline) state.pipCommand("armTransition(5200);p.enter&&p.enter(true);p.resume&&p.resume()")
         // Controls fade out first so the system animates a clean, video-only frame into the window.
         state.pipEntering = true
         val ok = runCatching { enterPictureInPictureMode(buildPipParams(freshHint = true)) }.getOrDefault(false)
@@ -454,11 +427,18 @@ class MainActivity : ComponentActivity() {
         super.onPictureInPictureUiStateChanged(uiState)
         if (!::state.isInitialized) return
         if (uiState.isTransitioningToPip) {
+            val mini = state.miniPipTab
+            if (!state.inlinePlayer && state.tabs.getOrNull(state.current)?.videoPlaying != true &&
+                mini != null && !state.miniPipAudioOnly && state.miniPipHasVideo &&
+                (state.isVideoPlayingTab(mini) || state.miniPipPlaying)
+            ) {
+                state.promoteMiniPipForSystemPip()
+            }
             // Arm media + reduce page to video BEFORE the Home-swipe PiP animation begins (zero pause / zero chrome flash!)
             state.pipEntering = true
             state.allowMediaResume()
-            aurexWeb()?.armBackgroundTransition()
-            if (!state.inlinePlayer) state.pipCommand("enter()")
+            aurexWeb()?.armBackgroundTransition(5_200L, forcePlaying = true)
+            if (!state.inlinePlayer) state.pipCommand("armTransition(5200);p.enter&&p.enter(true);p.resume&&p.resume()")
             window?.decorView?.postDelayed({
                 if (!isDestroyed && !isInPictureInPictureMode) {
                     state.pipEntering = false
@@ -481,6 +461,7 @@ class MainActivity : ComponentActivity() {
         // (pipEntering / pipMode), so the window shows the video and coming back lands on the video page.
         // The built-in player owns the video (the user chose to watch it): no ad / preview filtering, ready at once.
         if (state.inlinePlayer) return state.autoPip && tab.videoPlaying
+        if (isPureAudioSite(tab.url)) return false
         val stableSince = tab.videoPlayingStableSince
         val stableEnough = stableSince > 0L && System.currentTimeMillis() - stableSince >= AUTO_PIP_STABLE_MS
         return state.autoPip && tab.videoPlaying && stableEnough
@@ -494,7 +475,7 @@ class MainActivity : ComponentActivity() {
     fun exitWithPip(): Boolean {
         if (Build.VERSION.SDK_INT < 26 || !::state.isInitialized) return false
         if (suppressPip || isInPictureInPictureMode) return false
-        val tab = state.tabs.getOrNull(state.current) ?: return false
+        val tab = pipTargetTab() ?: return false
         val playedFor = if (tab.videoPlayingStableSince > 0L) System.currentTimeMillis() - tab.videoPlayingStableSince else -1L
         if (!(autoPipReady(tab) || (state.autoPip && tab.videoPlaying && playedFor >= 1_200L))) return false
         return enterBrowserPip()
@@ -508,7 +489,7 @@ class MainActivity : ComponentActivity() {
         super.onUserLeaveHint()
         if (suppressPip) return
         if (!::state.isInitialized || isInPictureInPictureMode) return
-        val tab = state.tabs.getOrNull(state.current) ?: return
+        val tab = pipTargetTab() ?: return
         // Require the video to have been playing stably for ≥ 3 s before auto-entering PiP.
         // This stops YouTube mid-roll ads (which are real <video> elements) from firing
         // PiP on every home-button press. A genuine watch session always exceeds 3 s.
@@ -520,7 +501,7 @@ class MainActivity : ComponentActivity() {
         val autoEnter    = state.autoPip && tab.videoPlaying &&
             (autoPipReady(tab) || playedFor >= 1_200L)
         // Hand-over to the background / PiP: let the page restart a system-paused video for 1.2 s.
-        if (tab.videoPlaying) aurexWeb()?.armBackgroundTransition()
+        if (tab.videoPlaying) aurexWeb()?.armBackgroundTransition(5_200L, forcePlaying = true)
         if (autoEnter) enterBrowserPip()
     }
 
@@ -561,27 +542,39 @@ class MainActivity : ComponentActivity() {
         state.pipEntering = false
 
         if (isInPictureInPictureMode) {
+            // Safety net for OEM ROMs that skip onPictureInPictureUiStateChanged when leaving from Internal PiP:
+            val mini = state.miniPipTab
+            if (!state.inlinePlayer && state.tabs.getOrNull(state.current)?.videoPlaying != true &&
+                mini != null && !state.miniPipAudioOnly && state.miniPipHasVideo &&
+                (state.isVideoPlayingTab(mini) || state.miniPipPlaying)
+            ) {
+                state.promoteMiniPipForSystemPip()
+            }
             state.allowMediaResume()
-            aurexWeb()?.armBackgroundTransition()
-            aurexWeb()?.prepareForPip()
-            if (!state.inlinePlayer) state.pipCommand("enter()")   // built-in player: already in video-only layout
+            aurexWeb()?.let { w ->
+                w.backgroundMediaActive = true
+                w.pipLowPower = true
+                w.armBackgroundTransition(5_200L, forcePlaying = true)
+                w.prepareForPip()
+            }
+            // Pause all non-PiP background tabs immediately so PiP playback stays cool & battery-efficient!
+            state.onAppBackgrounded(keepMedia = true)
+            if (!state.inlinePlayer) state.pipCommand("armTransition(5200);p.enter&&p.enter(true)")
             updatePipParams()
 
-            // 2. The page is reduced to the video by PIP_JS (enter()). A second, competing
-            //    stylesheet used to be injected here; the two fought over the player's size,
-            //    which made the site re-layout / re-buffer and pause the video in a loop.
             if (!state.inlinePlayer) state.togglePipVideoFullscreenCss(true)
 
-            // 3. Continue only if the video stalled during the transition AND the user had not
-            //    paused it. The helper decides; a blind play() here used to undo a user pause.
+            // Continue smoothly across any WebView detach/re-attach frame (always respects explicit user pause).
             state.pipCommand("resume()")
-
-            // 4. Audio-only guard: the video picture must really be drawn in the small window.
-            //    Checked 3 times while the window settles; each check only acts when frames stopped.
-            // NOTE: inside this function `isInPictureInPictureMode` is the PARAMETER (always true here),
-            // which used to make revive() run even after the user had returned to the browser and
-            // seek the playing video (-> buffering / pause / jitter). Ask the Activity itself.
-            for (delayMs in longArrayOf(600L, 1800L)) {
+            for (delayMs in longArrayOf(180L, 480L, 1_050L)) {
+                window?.decorView?.postDelayed({
+                    if (this@MainActivity.isInPictureInPictureMode) {
+                        aurexWeb()?.let { w -> w.onResume(); w.resumeTimers() }
+                        state.pipCommand("resume()")
+                    }
+                }, delayMs)
+            }
+            for (delayMs in longArrayOf(600L, 1_800L)) {
                 window?.decorView?.postDelayed({
                     if (this@MainActivity.isInPictureInPictureMode) state.pipCommand("revive()")
                 }, delayMs)
@@ -593,32 +586,43 @@ class MainActivity : ComponentActivity() {
             // for 4 s a transient "no video" from the page's re-layout is ignored and the stable-play
             // clock is pre-filled, so Home / the PiP button / auto-enter work again at once.
             val retTab = state.tabs.getOrNull(state.current)
-            if (retTab?.videoPlaying == true) {
-                state.pipTrustUntil = System.currentTimeMillis() + 4_000L
-                retTab.videoPlayingStableSince = System.currentTimeMillis() - AUTO_PIP_STABLE_MS
-                // The system may pause the page during the hand-over: let the page restart it (1.2 s).
-                aurexWeb()?.armBackgroundTransition()
+            val wasPlaying = retTab?.videoPlaying == true || aurexWeb()?.isMediaPlaying == true
+            if (wasPlaying) {
+                state.allowMediaResume()
+                state.pipTrustUntil = System.currentTimeMillis() + 4_500L
+                retTab?.videoPlayingStableSince = System.currentTimeMillis() - AUTO_PIP_STABLE_MS
+                aurexWeb()?.armBackgroundTransition(4_200L, forcePlaying = true)
             }
-            // Clear PiP flags + resize so YouTube's controls answer the first tap.
-            aurexWeb()?.onReturnFromPip(keepTransition = retTab?.videoPlaying == true)
-            // Re-arm system auto-enter right away instead of waiting for the next state change.
+            aurexWeb()?.let { w ->
+                w.pipLowPower = false
+                w.onReturnFromPip(keepTransition = wasPlaying)
+            }
             lastPipKey = ""
             updatePipParams()
             window?.decorView?.postDelayed({ lastPipKey = ""; updatePipParams() }, 600L)
             window?.decorView?.postDelayed({ lastPipKey = ""; updatePipParams() }, 1800L)
 
-            if (audioMode) return  // audio-only: leave the page as-is so the sound continues
+            if (audioMode) return
 
-            // Closed with the X (Activity is no longer started) → pause video, like YouTube's own behaviour.
             val closedWithX = lifecycle.currentState == Lifecycle.State.CREATED
             if (closedWithX) stopForPipClose()
             if (state.inlinePlayer && !closedWithX) {
-                // PiP -> expanded while the in-app player was open: the video is still full-window, the player
-                // controls simply come back. Nothing to restore, nothing to resync.
+                if (wasPlaying) {
+                    aurexWeb()?.prepareForPip()
+                    state.pipCommand("resume()")
+                    window?.decorView?.postDelayed({
+                        if (!isInPictureInPictureMode && state.inlinePlayer) state.pipCommand("resume()")
+                    }, 300L)
+                }
                 return
             }
             state.inlinePlayer = false
             state.pipCommand("exit()")
+            if (!closedWithX && wasPlaying) {
+                window?.decorView?.postDelayed({
+                    if (!isInPictureInPictureMode && !state.inlinePlayer) state.pipCommand("resume()")
+                }, 320L)
+            }
             state.releaseMediaIfIdle()
         }
     }
@@ -630,14 +634,73 @@ class MainActivity : ComponentActivity() {
         if (::state.isInitialized) state.pipEntering = false
         if (audioMode && ::state.isInitialized) {
             audioMode = false
+            aurexWeb()?.pipLowPower = false
             state.pipCommand("exit()")
         }
         if (::state.isInitialized) {
             BrowserState.markLive(state)
             state.pipMode = isInPictureInPictureMode
             state.syncTabActivity()
+            PlayerSync.onHostResumed()
             state.refreshDefaults()
+            state.pruneInactiveTabs()
+            state.pruneUnusedSitePermissions()
+            PerfTier.refreshSystemMotion(this)
+            state.applySettings()
         }
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN && ::state.isInitialized) {
+            val ctrl = event.isCtrlPressed
+            val alt = event.isAltPressed
+            val shift = event.isShiftPressed
+            val curTab = state.focusedTab ?: state.tabs.getOrNull(state.current)
+            when {
+                ctrl && !alt && event.keyCode == android.view.KeyEvent.KEYCODE_T -> {
+                    val nt = state.newTab("", incognito = false, defer = false, select = true)
+                    state.editTabId = nt.id
+                    return true
+                }
+                ctrl && shift && event.keyCode == android.view.KeyEvent.KEYCODE_N -> {
+                    val nt = state.newTab("", incognito = true, defer = false, select = true)
+                    state.editTabId = nt.id
+                    return true
+                }
+                ctrl && !alt && event.keyCode == android.view.KeyEvent.KEYCODE_W -> {
+                    if (state.tabs.size > 1) state.closeTab(state.current)
+                    return true
+                }
+                ctrl && !alt && event.keyCode == android.view.KeyEvent.KEYCODE_L -> {
+                    curTab?.let { state.editTabId = it.id }
+                    return true
+                }
+                ctrl && !alt && event.keyCode == android.view.KeyEvent.KEYCODE_F -> {
+                    if (curTab != null && !curTab.isHome) state.findTriggerTick++
+                    return true
+                }
+                (ctrl && !alt && event.keyCode == android.view.KeyEvent.KEYCODE_R) ||
+                    event.keyCode == android.view.KeyEvent.KEYCODE_F5 -> {
+                    curTab?.web?.reload()
+                    return true
+                }
+                ctrl && event.keyCode == android.view.KeyEvent.KEYCODE_TAB -> {
+                    if (state.tabs.size > 1) {
+                        val delta = if (shift) -1 else 1
+                        val nextIdx = (state.current + delta + state.tabs.size) % state.tabs.size
+                        state.selectTab(state.tabs[nextIdx])
+                    }
+                    return true
+                }
+                alt && event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (curTab?.web?.canGoBack() == true) { curTab.web?.goBack(); return true }
+                }
+                alt && event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (curTab?.web?.canGoForward() == true) { curTab.web?.goForward(); return true }
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     /**
@@ -659,7 +722,8 @@ class MainActivity : ComponentActivity() {
         // webpages never burn CPU/battery or heat the phone while minimized or screen-off.
         if (::state.isInitialized) {
             val inPip = Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode
-            state.onAppBackgrounded(keepMedia = inPip || audioMode)
+            val keepBgMedia = inPip || audioMode || (state.backgroundPlay && state.tabs.any { it.videoPlaying || it.audioPlaying || (it.web as? AurexWebView)?.backgroundMediaActive == true })
+            state.onAppBackgrounded(keepMedia = keepBgMedia)
         }
     }
 }

@@ -16,8 +16,13 @@ internal class CookieHome(val host: String) {
  * This network interceptor drops the header as soon as a hop leaves the site it was meant for.
  */
 internal object CookieGuard {
-    private fun sameSite(a: String, b: String): Boolean =
-        a == b || a.endsWith(".$b") || b.endsWith(".$a")
+    private fun sameSite(a: String, b: String): Boolean {
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        val ra = PasswordVault.registrableDomain(a)
+        val rb = PasswordVault.registrableDomain(b)
+        return ra.isNotEmpty() && ra == rb
+    }
 
     val interceptor = Interceptor { chain ->
         val req = chain.request()

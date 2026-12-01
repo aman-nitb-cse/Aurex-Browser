@@ -42,7 +42,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import kotlin.math.cos
 import kotlin.math.sin
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -65,6 +64,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 
+// ── Unified 120 FPS Apple Fluid Motion Tokens (0-alloc shared specs) ────────
+
+object AurexMotion {
+    val EaseApple = androidx.compose.animation.core.CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
+    val EaseExit = androidx.compose.animation.core.CubicBezierEasing(0.32f, 0.0f, 0.67f, 0.0f)
+
+    val SpringPress = spring<Float>(dampingRatio = 0.80f, stiffness = 920f)
+    val SpringRelease = spring<Float>(dampingRatio = 0.72f, stiffness = 540f)
+    val SpringSnappy = spring<Float>(dampingRatio = 0.86f, stiffness = 560f)
+    val SpringFluid = spring<Float>(dampingRatio = 0.82f, stiffness = 430f)
+    val SpringBloom = spring<Float>(dampingRatio = 0.78f, stiffness = 500f)
+    val SpringGentle = spring<Float>(dampingRatio = 0.88f, stiffness = 340f)
+    val SpringBouncy = spring<Float>(dampingRatio = 0.60f, stiffness = 460f)
+
+    val SlideInSpring = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.86f, stiffness = 460f)
+    val SizeSpring = spring<androidx.compose.ui.unit.IntSize>(dampingRatio = 0.84f, stiffness = 460f)
+}
+
 // ── Aurex glass design tokens ────────────────────────────────────────────────
 
 val Capsule = RoundedCornerShape(percent = 50)
@@ -73,7 +90,7 @@ val CardShape = RoundedCornerShape(26.dp)
 val TileShape = RoundedCornerShape(16.dp)
 val SmallShape = RoundedCornerShape(12.dp)
 
-/** UI theme mode: 0 = Auto / system, 1 = Light, 2 = Dark. */
+/** UI theme mode: 0 = Auto / system, 1 = Light, 2 = Dark (pure OLED black). */
 object ThemeModes {
     const val AUTO = 0
     const val LIGHT = 1
@@ -113,7 +130,7 @@ val DarkPalette = AurexPalette(
     bg = Color(0xFF070A14),
     bgTop = Color(0xFF070A14),
     bgBottom = Color(0xFF0A0C18),
-    glass = Color(0xFF10131E),
+    glass = Color(0xFF202634),
     textPrimary = Color(0xFFFFFFFF),
     textSecondary = Color(0xFFE2E2EC),
     textTertiary = Color(0xFFB8B8C6),
@@ -147,9 +164,6 @@ val LightPalette = AurexPalette(
 )
 
 val LocalPalette = staticCompositionLocalOf { DarkPalette }
-
-val Ink: Color
-    @Composable @ReadOnlyComposable get() = LocalPalette.current.bg
 
 val TextPrimary: Color
     @Composable @ReadOnlyComposable get() = LocalPalette.current.textPrimary
@@ -225,6 +239,14 @@ object PerfTier {
     var tier: Int = if (Build.VERSION.SDK_INT < 29) TIER_LOW else TIER_BALANCED
         private set
 
+    /** User-toggled Reduced motion preference (lighter blur & crisp minimal motion). */
+    var userReducedMotion by mutableStateOf(false)
+        private set
+
+    /** True when Android system "Remove animations" (ANIMATOR_DURATION_SCALE == 0) is active. */
+    var systemReducedMotion by mutableStateOf(false)
+        private set
+
     /** True when Android reports THERMAL_STATUS_MODERATE+ (reactive Compose state for instant GPU/shader cooldown). */
     var thermalWarm by mutableStateOf(false)
         private set
@@ -232,10 +254,33 @@ object PerfTier {
     @Volatile
     private var thermalRegistered: Boolean = false
 
-    val low: Boolean get() = tier == TIER_LOW
-    val balanced: Boolean get() = tier == TIER_BALANCED
-    val high: Boolean get() = tier == TIER_HIGH
-    val useAgsl: Boolean get() = tier == TIER_HIGH && !thermalWarm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    val reducedMotion: Boolean get() = userReducedMotion || systemReducedMotion
+    val low: Boolean get() = tier == TIER_LOW || reducedMotion
+    val balanced: Boolean get() = !low && tier == TIER_BALANCED
+    val useAgsl: Boolean get() = !low && !thermalWarm && tier == TIER_HIGH &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+
+    fun label(): String = when {
+        userReducedMotion -> "Reduced"
+        tier == TIER_LOW -> "Low-RAM"
+        tier == TIER_BALANCED -> "Balanced"
+        else -> "High"
+    }
+
+    fun applyReducedMotion(on: Boolean) {
+        userReducedMotion = on
+    }
+
+    fun refreshSystemMotion(ctx: android.content.Context) {
+        val scale = runCatching {
+            android.provider.Settings.Global.getFloat(
+                ctx.contentResolver,
+                android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            )
+        }.getOrDefault(1f)
+        systemReducedMotion = scale <= 0.01f
+    }
 
     /**
      * Automatic hardware + live OS thermal calibration:
@@ -257,6 +302,7 @@ object PerfTier {
                 else -> TIER_HIGH
             }
         }
+        refreshSystemMotion(app)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !thermalRegistered) {
             thermalRegistered = true
             runCatching {
@@ -292,14 +338,17 @@ fun AurexTheme(
     haptics: Boolean,
     glow: Boolean,
     mode: Int = ThemeModes.DARK,
-    /** Accent for Material widgets. Kept separate so a moving site accent never re-themes the whole tree. */
-    schemeAccent: Color = accent,
+    hapticLevel: Int = 3,
     content: @Composable () -> Unit
 ) {
     val hapticCtx = androidx.compose.ui.platform.LocalContext.current
     androidx.compose.runtime.remember { Haptics.init(hapticCtx) }
     val hapticView = androidx.compose.ui.platform.LocalView.current
-    androidx.compose.runtime.SideEffect { Haptics.enabled = haptics; Haptics.attach(hapticView) }
+    androidx.compose.runtime.SideEffect {
+        Haptics.enabled = haptics && hapticLevel > 0
+        Haptics.applyIntensity(hapticLevel)
+        Haptics.attach(hapticView)
+    }
     val systemDark = isSystemInDarkTheme()
     val dark = when (mode) {
         ThemeModes.LIGHT -> false
@@ -307,7 +356,7 @@ fun AurexTheme(
         else -> systemDark
     }
     val palette = if (dark) DarkPalette else LightPalette
-    // Apple system blue is fixed: no wallpaper / website / user-picked accent.
+    // Apple system blue is fixed: matches original Aurex default across dark and light modes.
     val ink = if (dark) Color(0xFF0A84FF) else Color(0xFF007AFF)
     val baseTextStyle = remember(dark) {
         TextStyle(color = palette.textPrimary, fontSize = 15.sp, letterSpacing = (-0.24).sp)
@@ -370,19 +419,19 @@ internal fun Modifier.glassEdge(
 ): Modifier = drawWithCache {
     val outline = shape.createOutline(size, layoutDirection, this)
     val none = Color.White.copy(alpha = 0f)
-    val rim = (if (subtle) 0.65.dp else 0.75.dp).toPx()
-    val warm = Color(1f, 0.95f, 0.88f)
+    val rim = (if (subtle) 0.80.dp else 0.90.dp).toPx()
+    val warm = Color(1f, 0.97f, 0.93f)
     val cool = Color(0.84f, 0.91f, 1f)
 
-    val glowA = if (subtle) 0f else (if (dark) 0.035f else 0.12f)
+    val glowA = if (subtle) 0f else (if (dark) 0.03f else 0.12f)
     val glow = Brush.verticalGradient(
         0f to Color.White.copy(alpha = glowA),
         1f to Color.White.copy(alpha = glowA * 0.30f)
     )
     val top = Brush.verticalGradient(
-        0f to (if (dark) Color.White.copy(alpha = if (subtle) 0.22f else 0.26f) else Color(0xFF0F172A).copy(alpha = if (subtle) 0.09f else 0.10f)),
-        0.55f to (if (dark) Color.White.copy(alpha = if (subtle) 0.08f else 0.10f) else Color(0xFF0F172A).copy(alpha = 0.08f)),
-        1f to (if (dark) Color.White.copy(alpha = if (subtle) 0.07f else 0.09f) else Color(0xFF0F172A).copy(alpha = 0.15f))
+        0f to (if (dark) Color.White.copy(alpha = if (subtle) 0.30f else 0.34f) else Color(0xFF0F172A).copy(alpha = if (subtle) 0.10f else 0.12f)),
+        0.52f to (if (dark) Color.White.copy(alpha = if (subtle) 0.15f else 0.18f) else Color(0xFF0F172A).copy(alpha = 0.08f)),
+        1f to (if (dark) Color.White.copy(alpha = if (subtle) 0.14f else 0.16f) else Color(0xFF0F172A).copy(alpha = 0.15f))
     )
     val glowStrokes = arrayOf(
         Stroke(1.8.dp.toPx()),
@@ -390,38 +439,24 @@ internal fun Modifier.glassEdge(
     )
     val rimStroke = Stroke(rim * 2f)
     val touchRimStroke = Stroke(rim * 2.2f)
-    val hx = size.width * 0.5f
-    val hy = size.height * 0.5f
     val maxDim = maxOf(size.width, size.height)
 
-    var cachedAngleQ = Int.MIN_VALUE
-    var cachedTopLeft: Brush? = null
-    var cachedBottomRight: Brush? = null
+    val a = Offset(0f, 0f)
+    val b = Offset(size.width, size.height)
+    val cachedTopLeft = Brush.linearGradient(
+        0f to warm.copy(alpha = if (dark) (if (subtle) 0.26f else 0.34f) else 0.82f),
+        0.28f to none,
+        1f to none,
+        start = a, end = b
+    )
+    val cachedBottomRight = Brush.linearGradient(
+        0f to none,
+        0.72f to none,
+        1f to cool.copy(alpha = if (dark) (if (subtle) 0.18f else 0.24f) else 0.68f),
+        start = a, end = b
+    )
 
     onDrawWithContent {
-        val th = GlassTilt.x * 0.55f + GlassTilt.y * 0.25f
-        val angleQ = (th * 100f).toInt()
-        if (angleQ != cachedAngleQ || cachedTopLeft == null || cachedBottomRight == null) {
-            cachedAngleQ = angleQ
-            val c = cos(th)
-            val sn = sin(th)
-            val rx = hx * c - hy * sn
-            val ry = hx * sn + hy * c
-            val a = Offset(hx - rx, hy - ry)
-            val b = Offset(hx + rx, hy + ry)
-            cachedTopLeft = Brush.linearGradient(
-                0f to warm.copy(alpha = if (dark) (if (subtle) 0.26f else 0.34f) else 0.82f),
-                0.28f to none,
-                1f to none,
-                start = a, end = b
-            )
-            cachedBottomRight = Brush.linearGradient(
-                0f to none,
-                0.72f to none,
-                1f to cool.copy(alpha = if (dark) (if (subtle) 0.18f else 0.24f) else 0.68f),
-                start = a, end = b
-            )
-        }
 
         val pr = touch?.press?.value?.coerceIn(0f, 1.25f) ?: 0f
         val rp = touch?.ripple?.value?.coerceIn(0f, 1f) ?: 0f
@@ -530,16 +565,16 @@ fun Modifier.liquidGlass(
     // identical blur radius, identical translucent frost, identical delicate specular rim everywhere!
     val sliderT = ((s.opacity - 0.35f) / 0.65f).coerceIn(0f, 1f)
     val base = if (hasLiveBackdrop) {
-        val lo = if (dark) 0.28f else 0.44f
-        val hi = if (dark) 0.48f else 0.64f
-        (lo + (hi - lo) * sliderT + extraOpacity * 0.10f).coerceIn(0.26f, 0.68f)
+        val lo = if (dark) 0.56f else 0.58f
+        val hi = if (dark) 0.78f else 0.78f
+        (lo + (hi - lo) * sliderT + extraOpacity * 0.12f).coerceIn(0.54f, 0.86f)
     } else {
-        val lo = if (dark) 0.48f else 0.72f
-        val hi = if (dark) 0.68f else 0.88f
-        (lo + (hi - lo) * sliderT + extraOpacity * 0.10f).coerceIn(0.46f, 0.90f)
+        val lo = if (dark) 0.82f else 0.88f
+        val hi = if (dark) 0.94f else 0.97f
+        (lo + (hi - lo) * sliderT + extraOpacity * 0.08f).coerceIn(0.80f, 0.97f)
     }
 
-    val fill = if (dark) androidx.compose.ui.graphics.lerp(p.glass, Color.White, 0.05f).copy(alpha = base)
+    val fill = if (dark) p.glass.copy(alpha = base)
                else Color.White.copy(alpha = base)
     val shadowDp = if (highFidelity) (9f + lv * 4.5f).dp else (2f + lv * 1.5f).dp
     // One single consistent GPU blur radius across the entire UI (matches 3-dot Menu & Quality Sheet identically!)
@@ -554,14 +589,16 @@ fun Modifier.liquidGlass(
         else -> this
     }
 
+    // Skip invisible black shadows on dark non-backdrop surfaces (eliminates 20+ redundant HWUI shadow passes on HomePage!)
+    val drawShadow = !PerfTier.low && (!dark || hasLiveBackdrop)
     var m: Modifier = (
-        if (PerfTier.low) root
+        if (!drawShadow) root
         else root.shadow(
             elevation = shadowDp,
             shape = shape,
             clip = false,
-            ambientColor = Color.Black.copy(alpha = if (dark) 0.30f else 0.12f),
-            spotColor = Color.Black.copy(alpha = if (dark) 0.40f else 0.18f)
+            ambientColor = Color.Black.copy(alpha = if (dark) 0.28f else 0.10f),
+            spotColor = Color.Black.copy(alpha = if (dark) 0.38f else 0.16f)
         )
     ).clip(shape)
 
@@ -629,12 +666,10 @@ fun Modifier.liquidGlass(
  * Low-tier phones get the lit body + border and the swell, without the extra gradient passes.
  */
 fun Modifier.tintedGlass(shape: Shape, tint: Color, swell: Float = 0.075f): Modifier = composed {
-    val s = LocalGlassStyle.current
     val dark = LocalPalette.current.dark
     val highFidelity = Build.VERSION.SDK_INT >= 29 && !PerfTier.low
     val touch = if (LocalWindowInteractive.current && highFidelity) remember { GlassTouch() } else null
     val scope = if (touch != null) rememberCoroutineScope() else null
-    if (highFidelity) GlassTiltLease(enabled = s.glow)
 
     val none = Color.White.copy(alpha = 0f)
     val lit = androidx.compose.ui.graphics.lerp(tint, Color.White, if (dark) 0.28f else 0.32f)
@@ -686,48 +721,63 @@ val Separator: Color
         if (LocalPalette.current.dark) Color.White.copy(alpha = 0.13f) else Color(0xFF0F172A).copy(alpha = 0.10f)
 
 /**
- * Clean, uniform Apple iOS inset-grouped card surface for Settings, Downloads, Media rows,
- * Bookmarks & History:
- *  - Dark mode: sleek deep charcoal (`#14161D`) with a whisper-thin hairline border (zero whitish frosted haze).
- *  - Light mode: crisp elevated pure white (`#FFFFFF`) card over `#ECEFF6` canvas with subtle slate border.
+ * Universal Aurex Frosted Glass Card Surface (exact match to the floating right-bottom menu card):
+ *  - Dark mode: cool dark slate frosted gradient (`#242B3A` -> `#1B202C`) with crisp `0.95dp` silver-white glass rim.
+ *  - Light mode: crisp elevated frosted white card over `#ECEFF6` canvas with clean specular rim.
+ *  - 0-FBO GPU-friendly draw path so every list (Settings, Downloads, Bookmarks, History, Privacy, Passwords, Media)
+ *    matches the floating Liquid Glass cards identically at rock-solid 120 FPS!
  */
 fun Modifier.groupedSurface(shape: Shape = CardShape, reactive: Boolean = false): Modifier = composed {
     val p = LocalPalette.current
-    val s = LocalGlassStyle.current
     val dark = p.dark
     val highFidelity = Build.VERSION.SDK_INT >= 29 && !PerfTier.low
 
     val touch = if (LocalWindowInteractive.current && reactive && highFidelity) remember { GlassTouch() } else null
     val scope = if (touch != null) rememberCoroutineScope() else null
-    if (reactive && highFidelity) GlassTiltLease(enabled = s.glow)
     val root: Modifier = if (touch != null && scope != null) this.glassPressTilt(touch, scope) else this
 
-    val fill = if (dark) Color(0xFF14161D) else Color.White.copy(alpha = 0.98f)
+    val fillBrush = remember(dark) {
+        if (dark) {
+            Brush.verticalGradient(
+                0f to Color(0xFF252C3B).copy(alpha = 0.90f),
+                0.48f to Color(0xFF1F2533).copy(alpha = 0.90f),
+                1f to Color(0xFF191E2A).copy(alpha = 0.93f)
+            )
+        } else {
+            Brush.verticalGradient(
+                0f to Color.White.copy(alpha = 0.97f),
+                1f to Color(0xFFF7F9FD).copy(alpha = 0.96f)
+            )
+        }
+    }
+    val rim = remember(dark) {
+        if (dark) {
+            Brush.verticalGradient(
+                0f to Color.White.copy(alpha = 0.30f),
+                0.50f to Color.White.copy(alpha = 0.15f),
+                1f to Color.White.copy(alpha = 0.13f)
+            )
+        } else {
+            Brush.verticalGradient(
+                0f to Color.White.copy(alpha = 0.96f),
+                0.5f to Color(0xFF0F172A).copy(alpha = 0.08f),
+                1f to Color(0xFF0F172A).copy(alpha = 0.14f)
+            )
+        }
+    }
     val base: Modifier = (
-        if (!dark && !PerfTier.low) {
+        if (!PerfTier.low) {
             root.shadow(
-                elevation = 3.dp,
+                elevation = if (dark) 6.dp else 4.dp,
                 shape = shape,
                 clip = false,
-                ambientColor = Color.Black.copy(alpha = 0.07f),
-                spotColor = Color.Black.copy(alpha = 0.11f)
+                ambientColor = Color.Black.copy(alpha = if (dark) 0.24f else 0.07f),
+                spotColor = Color.Black.copy(alpha = if (dark) 0.34f else 0.12f)
             )
         } else root
-    ).clip(shape).background(fill)
+    ).clip(shape).background(fillBrush)
 
-    val rim = if (dark) {
-        Brush.verticalGradient(
-            0f to Color.White.copy(alpha = 0.10f),
-            0.5f to Color.White.copy(alpha = 0.055f),
-            1f to Color.White.copy(alpha = 0.04f)
-        )
-    } else {
-        Brush.verticalGradient(
-            0f to Color(0xFF0F172A).copy(alpha = 0.07f),
-            1f to Color(0xFF0F172A).copy(alpha = 0.13f)
-        )
-    }
-    base.border(0.75.dp, rim, shape)
+    base.border(0.95.dp, rim, shape)
 }
 
 /**
@@ -755,30 +805,20 @@ fun Modifier.liquidGlassBar(shape: Shape = Capsule, blurProgress: () -> Float = 
                 val w2 = size.width * 0.58f
                 val s1 = androidx.compose.ui.geometry.Size(w1, h)
                 val s2 = androidx.compose.ui.geometry.Size(w2, h)
-                var lastShiftQ = Int.MIN_VALUE
-                var topStreak: Brush? = null
-                var botStreak: Brush? = null
+                val topStreak = Brush.horizontalGradient(
+                    0f to clear,
+                    0.50f to Color.White.copy(alpha = if (dark) 0.46f else 0.96f),
+                    1f to clear
+                )
+                val botStreak = Brush.horizontalGradient(
+                    0f to clear,
+                    0.50f to cyan.copy(alpha = if (dark) 0.24f else 0.50f),
+                    1f to clear
+                )
                 onDrawWithContent {
                     drawContent()
-                    val shift = (GlassTilt.x * 0.22f).coerceIn(-0.20f, 0.20f)
-                    val q = (shift * 60f).toInt()
-                    if (q != lastShiftQ || topStreak == null || botStreak == null) {
-                        lastShiftQ = q
-                        val cTop = (0.50f + shift).coerceIn(0.24f, 0.76f)
-                        val cBot = (0.50f - shift).coerceIn(0.24f, 0.76f)
-                        topStreak = Brush.horizontalGradient(
-                            0f to clear,
-                            cTop to Color.White.copy(alpha = if (dark) 0.46f else 0.96f),
-                            1f to clear
-                        )
-                        botStreak = Brush.horizontalGradient(
-                            0f to clear,
-                            cBot to cyan.copy(alpha = if (dark) 0.24f else 0.50f),
-                            1f to clear
-                        )
-                    }
-                    topStreak?.let { drawRect(brush = it, topLeft = Offset(size.width * 0.11f, topY), size = s1) }
-                    botStreak?.let { drawRect(brush = it, topLeft = Offset(size.width * 0.21f, botY), size = s2) }
+                    drawRect(brush = topStreak, topLeft = Offset(size.width * 0.11f, topY), size = s1)
+                    drawRect(brush = botStreak, topLeft = Offset(size.width * 0.21f, botY), size = s2)
                 }
             }
         }
@@ -792,7 +832,7 @@ fun Modifier.glassTile(
 ): Modifier = composed {
     val p = LocalPalette.current
     val dark = p.dark
-    val darkUnderlay = Color(0xFF0A0D16)
+    val darkUnderlay = Color(0xFF1E2432)
     val rim = Brush.verticalGradient(
         0f to Color.White.copy(alpha = if (dark) 0.22f else 0.88f),
         1f to (if (dark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.08f))
@@ -853,15 +893,15 @@ fun GlowPress(
     val interactive = enabled && LocalWindowInteractive.current
     val lowTier = PerfTier.low
     val scaleState = animateFloatAsState(
-        if (pressed && interactive && !glassBody) 1.030f else 1f,
+        if (pressed && interactive && !glassBody) 0.964f else 1f,
         if (lowTier) tween(if (pressed) 35 else 80)
-        else if (pressed) spring(dampingRatio = 0.62f, stiffness = 780f)
-        else spring(dampingRatio = 0.52f, stiffness = 480f),
+        else if (pressed) AurexMotion.SpringPress
+        else AurexMotion.SpringRelease,
         label = "pressScale"
     )
     val glowState = animateFloatAsState(
         if (pressed && interactive && !glassBody) 1f else 0f,
-        tween(if (pressed) 35 else if (lowTier) 80 else 140),
+        tween(if (pressed) 40 else if (lowTier) 80 else 150),
         label = "pressGlow"
     )
     val dark = LocalPalette.current.dark
@@ -968,9 +1008,9 @@ fun Modifier.clickableHaptic(haptic: Boolean = true, kind: Hx = Hx.TAP, onClick:
     )
     val scState = animateFloatAsState(
         if (pressed && interactive) 0.978f else 1f,
-        if (lowTier) tween(if (pressed) 35 else 80)
-        else if (pressed) spring(dampingRatio = 0.68f, stiffness = 780f)
-        else spring(dampingRatio = 0.56f, stiffness = 500f),
+        if (lowTier) tween(if (pressed) 32 else 75)
+        else if (pressed) AurexMotion.SpringPress
+        else AurexMotion.SpringRelease,
         label = "tapScale"
     )
     this

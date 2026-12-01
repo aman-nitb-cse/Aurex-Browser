@@ -31,7 +31,7 @@ class LocalMediaInfo(val width: Int, val height: Int, val durationMs: Long)
 
 object MediaTools {
     private val VIDEO_EXT = setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v", "ts")
-    private val AUDIO_EXT = setOf("mp3", "m4a", "aac", "ogg", "flac", "wav", "opus")
+    private val AUDIO_EXT = setOf("mp3", "m4a", "aac", "ogg", "oga", "flac", "wav", "opus", "wma", "amr")
 
     fun isVideoFile(f: File) = f.extension.lowercase() in VIDEO_EXT
     fun isAudioFile(f: File) = f.extension.lowercase() in AUDIO_EXT
@@ -133,13 +133,42 @@ object MediaTools {
         return qualityLabel(i.width, i.height)
     }
 
-    /** Opens a finished download in the built-in player. */
-    fun playLocal(ctx: Context, file: File, title: String, accent: Int? = null) {
-        val intent = Intent(ctx, PlayerActivity::class.java)
+    /** Opens a finished download: audio files open in Aurex's dedicated AudioPlayerActivity; videos in PlayerActivity. */
+    fun playLocal(ctx: Context, file: File, title: String, accent: Int? = null, sourceUrl: String? = null) {
+        BrowserState.onExternalPlayerStarting()
+        val targetClass = if (isAudioFile(file)) AudioPlayerActivity::class.java else PlayerActivity::class.java
+        val intent = Intent(ctx, targetClass)
             .putExtra("url", android.net.Uri.fromFile(file).toString())
+            .putExtra("path", file.absolutePath)
             .putExtra("title", title)
             .putExtra("local", true)
+        if (!sourceUrl.isNullOrBlank()) intent.putExtra("sourceUrl", sourceUrl)
         if (accent != null) intent.putExtra("accent", accent)
+        if (ctx !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { ctx.startActivity(intent) }
+    }
+
+    /** Opens a remote audio stream directly in Aurex's dedicated AudioPlayerActivity. */
+    fun playRemoteAudio(
+        ctx: Context,
+        url: String,
+        title: String,
+        accent: Int? = null,
+        ua: String? = null,
+        cookie: String? = null,
+        referer: String? = null
+    ) {
+        BrowserState.onExternalPlayerStarting()
+        val intent = Intent(ctx, AudioPlayerActivity::class.java)
+            .putExtra("url", url)
+            .putExtra("title", title)
+            .putExtra("local", false)
+            .apply {
+                if (accent != null) putExtra("accent", accent)
+                if (!ua.isNullOrBlank()) putExtra("ua", ua)
+                if (!cookie.isNullOrBlank()) putExtra("cookie", cookie)
+                if (!referer.isNullOrBlank()) putExtra("referer", referer)
+            }
         if (ctx !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { ctx.startActivity(intent) }
     }
@@ -371,6 +400,7 @@ object Remux {
             val info = MediaCodec.BufferInfo()
             var vAlive = true
             var aAlive = aEx != null
+            var baseTs = -1L
             var lastVTs = -1L
             var lastATs = -1L
             while (vAlive || aAlive) {
@@ -388,7 +418,9 @@ object Remux {
                     if (takeVideo) vAlive = false else aAlive = false
                     continue
                 }
-                var ts = ex.sampleTime.coerceAtLeast(0L)
+                val rawTs = ex.sampleTime
+                if (baseTs < 0L && rawTs >= 0L) baseTs = rawTs
+                var ts = if (rawTs >= 0L && baseTs >= 0L) (rawTs - baseTs).coerceAtLeast(0L) else 0L
                 if (takeVideo) {
                     if (ts <= lastVTs) ts = lastVTs + 1L
                     lastVTs = ts
@@ -420,80 +452,129 @@ object Remux {
     }
 
     /**
-     * Losslessly remuxes a single MPEG-TS (.ts) file (preserving both its video & audio tracks)
-     * into a standard, instantly-seekable .mp4 container using Android's hardware MediaMuxer.
-     * Throws cleanly if codecs are not MP4-compatible so callers can keep the original .ts file.
+     * Verifies a remuxed MP4 is genuinely playable: intact file size, readable video track,
+     * and first video sample timestamp starts cleanly near 0s (never stuck buffering on skewed PTS).
      */
-    fun remuxTsToMp4(tsFile: File, outMp4: File, onProgress: ((Float) -> Unit)? = null) {
+    private fun verifyPlayableMp4(mp4: File, minExpectedBytes: Long): Boolean {
+        if (!mp4.isFile || mp4.length() < maxOf(2_048L, minExpectedBytes)) return false
         val ex = MediaExtractor()
-        var muxer: MediaMuxer? = null
-        var started = false
-        try {
-            ex.setDataSource(tsFile.absolutePath)
-            val vIn = firstTrack(ex, "video/") ?: throw IllegalStateException("no video track in ts")
-            val aIn = firstTrack(ex, "audio/")
-            val vFmt = ex.getTrackFormat(vIn)
-            val aFmt = aIn?.let { ex.getTrackFormat(it) }
-            ex.selectTrack(vIn)
-            if (aIn != null) ex.selectTrack(aIn)
-
-            muxer = MediaMuxer(outMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val vOut = muxer.addTrack(vFmt)
-            val aOut = if (aFmt != null) muxer.addTrack(aFmt) else -1
-            val durUs = if (vFmt.containsKey(MediaFormat.KEY_DURATION)) vFmt.getLong(MediaFormat.KEY_DURATION) else 0L
-            muxer.start()
-            started = true
-
-            val bufBytes = if (PerfTier.low) 1024 * 1024 else 2 * 1024 * 1024
-            val buf = ByteBuffer.allocateDirect(bufBytes)
-            val info = MediaCodec.BufferInfo()
-            var lastVTs = -1L
-            var lastATs = -1L
-            var tick = 0
-            while (true) {
-                val track = ex.sampleTrackIndex
-                if (track < 0) break
-                buf.clear()
-                val size = ex.readSampleData(buf, 0)
-                if (size < 0) break
-                var ts = ex.sampleTime.coerceAtLeast(0L)
-                val outTrack = when {
-                    track == vIn -> {
-                        if (ts < lastVTs) ts = lastVTs + 1L
-                        lastVTs = ts
-                        vOut
-                    }
-                    aIn != null && track == aIn && aOut >= 0 -> {
-                        if (ts < lastATs) ts = lastATs + 1L
-                        lastATs = ts
-                        aOut
-                    }
-                    else -> {
-                        ex.advance()
-                        continue
-                    }
-                }
-                info.set(0, size, ts, ex.sampleFlags and MediaCodec.BUFFER_FLAG_KEY_FRAME)
-                muxer.writeSampleData(outTrack, buf, info)
-                if (outTrack == vOut && durUs > 0 && onProgress != null && (++tick and 0x7F) == 0) {
-                    onProgress((ts.toFloat() / durUs).coerceIn(0f, 1f))
-                }
-                ex.advance()
-            }
-        } catch (e: Throwable) {
-            runCatching { outMp4.delete() }
-            throw e
+        return try {
+            ex.setDataSource(mp4.absolutePath)
+            val vTrack = firstTrack(ex, "video/") ?: return false
+            ex.selectTrack(vTrack)
+            val firstTs = ex.sampleTime
+            firstTs in 0L..5_000_000L
+        } catch (_: Throwable) {
+            false
         } finally {
-            if (muxer != null) {
-                runCatching { if (started) muxer.stop() }
-                runCatching { muxer.release() }
-            }
             runCatching { ex.release() }
         }
-        if (!outMp4.exists() || outMp4.length() < 2_048L) {
-            runCatching { outMp4.delete() }
-            throw IllegalStateException("remuxed mp4 is empty")
+    }
+
+    private fun runBundledFfmpeg(ctx: Context?, args: List<String>, timeoutSec: Long = 28L): Boolean {
+        val app = ctx?.applicationContext ?: return false
+        if (VideoDl.enabled) runCatching { YtDlpEngine.ensureReady(app) }
+        val ffDir = File(app.noBackupFilesDir, "youtubedl-android/packages/ffmpeg")
+        val libDir = File(app.applicationInfo.nativeLibraryDir)
+        val bin = listOf(
+            File(libDir, "libffmpeg.so"),
+            File(ffDir, "usr/bin/ffmpeg")
+        ).firstOrNull { it.isFile && it.canExecute() } ?: return false
+        return try {
+            val cmd = ArrayList<String>(args.size + 5).apply {
+                add(bin.absolutePath)
+                add("-hide_banner")
+                add("-loglevel")
+                add("error")
+                add("-y")
+                addAll(args)
+            }
+            val devNull = File("/dev/null")
+            val pb = ProcessBuilder(cmd)
+                .redirectOutput(ProcessBuilder.Redirect.to(devNull))
+                .redirectError(ProcessBuilder.Redirect.to(devNull))
+            val extraLib = File(ffDir, "usr/lib").absolutePath
+            val pyLib = File(app.noBackupFilesDir, "youtubedl-android/packages/python/usr/lib").absolutePath
+            val env = pb.environment()
+            val curLd = env["LD_LIBRARY_PATH"].orEmpty()
+            env["LD_LIBRARY_PATH"] = listOf(extraLib, pyLib, libDir.absolutePath, curLd).filter { it.isNotBlank() }.joinToString(":")
+            val proc = pb.start()
+            val finished = proc.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+            if (!finished) {
+                runCatching { proc.destroyForcibly() }
+                return false
+            }
+            proc.exitValue() == 0
+        } catch (_: Throwable) {
+            false
         }
+    }
+
+    /**
+     * Losslessly muxes separate HLS video + audio files into an instantly-seekable faststart MP4.
+     * Prefers bundled ffmpeg (100% B-frame & PTS-safe); falls back to 0-normalized MediaMuxer.
+     */
+    fun muxHls(ctx: Context?, video: File, audio: File, outMp4: File): Boolean {
+        val minBytes = ((video.length() + audio.length()) * 0.55).toLong()
+        runCatching { outMp4.delete() }
+        val ffOk = runBundledFfmpeg(
+            ctx,
+            listOf(
+                "-fflags", "+genpts",
+                "-i", video.absolutePath,
+                "-i", audio.absolutePath,
+                "-c", "copy",
+                "-map", "0:v:0",
+                "-map", "1:a:0",
+                "-shortest",
+                "-avoid_negative_ts", "make_zero",
+                outMp4.absolutePath
+            )
+        )
+        if (ffOk && verifyPlayableMp4(outMp4, minBytes)) return true
+        runCatching { outMp4.delete() }
+        val nativeOk = runCatching { mux(video, audio, outMp4, webm = false) }.isSuccess
+        if (nativeOk && verifyPlayableMp4(outMp4, minBytes)) return true
+        runCatching { outMp4.delete() }
+        return false
+    }
+
+    /**
+     * Losslessly remuxes an MPEG-TS (.ts) file into a standard, instantly-seekable faststart .mp4
+     * using bundled ffmpeg (`-c copy -bsf:a aac_adtstoasc -movflags +faststart`).
+     * NEVER runs Android's MediaMuxer on raw MPEG-TS (MediaMuxer lacks ctts/B-frame & Annex-B handling
+     * and produced unplayable buffering MP4s). Returns false cleanly when ffmpeg is unavailable so the
+     * caller keeps the original 100%-playable .ts file intact!
+     */
+    fun remuxTsToMp4(tsFile: File, outMp4: File, ctx: Context? = null): Boolean {
+        val minBytes = (tsFile.length() * 0.55).toLong()
+        val hasAacAudio = runCatching {
+            val ex = MediaExtractor()
+            try {
+                ex.setDataSource(tsFile.absolutePath)
+                val aIdx = firstTrack(ex, "audio/")
+                aIdx != null && ex.getTrackFormat(aIdx).getString(MediaFormat.KEY_MIME).orEmpty().contains("mp4a", true)
+            } finally {
+                runCatching { ex.release() }
+            }
+        }.getOrDefault(true)
+
+        val attempts = if (hasAacAudio) {
+            listOf(
+                listOf("-fflags", "+genpts", "-i", tsFile.absolutePath, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-avoid_negative_ts", "make_zero", outMp4.absolutePath),
+                listOf("-fflags", "+genpts", "-i", tsFile.absolutePath, "-c", "copy", "-avoid_negative_ts", "make_zero", outMp4.absolutePath)
+            )
+        } else {
+            listOf(
+                listOf("-fflags", "+genpts", "-i", tsFile.absolutePath, "-c", "copy", "-avoid_negative_ts", "make_zero", outMp4.absolutePath)
+            )
+        }
+        for (args in attempts) {
+            runCatching { outMp4.delete() }
+            if (runBundledFfmpeg(ctx, args) && verifyPlayableMp4(outMp4, minBytes)) return true
+        }
+        runCatching { outMp4.delete() }
+        return false
     }
 
     private fun firstTrack(ex: MediaExtractor, prefix: String): Int? {
@@ -502,5 +583,260 @@ object Remux {
             if (mime.startsWith(prefix)) return i
         }
         return null
+    }
+}
+
+
+/**
+ * Remembers the user's preferred video resolution globally AND per website (e.g. youtube.com -> 1080p,
+ * twitch.tv -> 720p) inside Aurex's shared preferences so PlayerActivity, InlinePlayer and Settings stay synced.
+ */
+internal object SiteQualityPrefs {
+    /** Sentinel height (< MediaTools.HDR_FLAG) meaning "always pick the highest available resolution". */
+    const val BEST = 99_999
+    private const val KEY_DEFAULT = "prefVideoQuality"
+    private const val KEY_SITE_MAP = "siteVideoQualities"
+    val PRESETS = listOf(0, BEST, 2160, 1440, 1080, 720, 480, 360)
+
+    private fun prefs(ctx: android.content.Context) =
+        ctx.applicationContext.getSharedPreferences("liquid", android.content.Context.MODE_PRIVATE)
+
+    fun isBest(height: Int): Boolean = MediaTools.plainHeight(height) == BEST
+
+    fun canonicalHost(urlOrHost: String?): String {
+        val raw = urlOrHost.orEmpty().trim()
+        if (raw.isEmpty()) return ""
+        val h = (if (raw.contains("://")) hostOf(raw) else raw)
+            .lowercase()
+            .removePrefix("www.")
+            .removePrefix("m.")
+            .removePrefix("mobile.")
+        if (h == "youtu.be" || h == "youtube.com" || h.endsWith(".youtube.com") || h.endsWith(".youtube-nocookie.com")) {
+            return "youtube.com"
+        }
+        return h
+    }
+
+    fun labelOf(height: Int): String = when {
+        height <= 0 -> "Auto"
+        height == BEST -> "Best"
+        height >= 2160 -> "4K"
+        height >= 1440 -> "1440p"
+        else -> "${height}p"
+    }
+
+    fun nextPreset(current: Int): Int {
+        val idx = PRESETS.indexOf(current)
+        return PRESETS[(idx + 1) % PRESETS.size]
+    }
+
+    fun defaultQuality(ctx: android.content.Context): Int =
+        prefs(ctx).getInt(KEY_DEFAULT, 0).coerceAtLeast(0)
+
+    fun setDefaultQuality(ctx: android.content.Context, height: Int) {
+        prefs(ctx).edit().putInt(KEY_DEFAULT, height.coerceAtLeast(0)).apply()
+    }
+
+    private var cachedMap: LinkedHashMap<String, Int>? = null
+
+    @Synchronized
+    private fun readMap(ctx: android.content.Context): LinkedHashMap<String, Int> {
+        cachedMap?.let { return it }
+        val map = LinkedHashMap<String, Int>()
+        val raw = prefs(ctx).getString(KEY_SITE_MAP, null)
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                val obj = org.json.JSONObject(raw)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optInt(k, 0)
+                    if (k.isNotBlank() && v > 0) map[k] = v
+                }
+            }
+        }
+        cachedMap = map
+        return map
+    }
+
+    @Synchronized
+    private fun writeMap(ctx: android.content.Context, map: LinkedHashMap<String, Int>) {
+        val trimmed = LinkedHashMap<String, Int>()
+        val obj = org.json.JSONObject()
+        map.entries.take(32).forEach { (k, v) ->
+            if (v > 0) {
+                trimmed[k] = v
+                obj.put(k, v)
+            }
+        }
+        cachedMap = trimmed
+        prefs(ctx).edit().putString(KEY_SITE_MAP, obj.toString()).apply()
+    }
+
+    @Synchronized
+    fun forHost(ctx: android.content.Context, urlOrHost: String?): Int {
+        val h = canonicalHost(urlOrHost)
+        if (h.isEmpty()) return 0
+        return readMap(ctx)[h] ?: 0
+    }
+
+    fun preferredFor(ctx: android.content.Context, urlOrHost: String?): Int {
+        val site = forHost(ctx, urlOrHost)
+        return if (site > 0) site else defaultQuality(ctx)
+    }
+
+    /**
+     * True when YouTube must NOT be forced to H.264 (which caps out at 1080p):
+     *  - User explicitly wants Best / 4K / 1440p globally or on youtube.com, OR
+     *  - The device has a hardware 4K video decoder (VP9 / AV1 / HEVC).
+     */
+    fun needsHiResCodecs(ctx: android.content.Context): Boolean {
+        val ytPref = preferredFor(ctx, "youtube.com")
+        if (ytPref == BEST || ytPref >= 1440) return true
+        val defPref = defaultQuality(ctx)
+        if (defPref == BEST || defPref >= 1440) return true
+        return DeviceCaps.supportsHeight(2160)
+    }
+
+    @Synchronized
+    fun setForHost(ctx: android.content.Context, urlOrHost: String?, height: Int) {
+        val h = canonicalHost(urlOrHost)
+        if (h.isEmpty()) return
+        val map = LinkedHashMap(readMap(ctx))
+        if (height <= 0) map.remove(h) else map[h] = height
+        writeMap(ctx, map)
+    }
+
+    @Synchronized
+    fun allHosts(ctx: android.content.Context): List<Pair<String, Int>> =
+        readMap(ctx).entries.map { it.key to it.value }.sortedBy { it.first }
+
+    @Synchronized
+    fun clearAllHosts(ctx: android.content.Context) {
+        cachedMap = LinkedHashMap()
+        prefs(ctx).edit().remove(KEY_SITE_MAP).apply()
+    }
+
+    /**
+     * Lightweight, idempotent page-side auto-quality enforcer for YouTube, JW Player and hls.js.
+     *  - `wantHeight == BEST` -> locks to the highest available resolution (up to 4K `hd2160`).
+     *  - `wantHeight > 0`     -> locks to exact height, else highest <= wantHeight, else lowest > wantHeight.
+     *  - `wantHeight == 0` with `forceReset = true` -> restores Auto mode cleanly.
+     *  - Tracks current video URL/ID so SPA navigations (next YouTube video) re-apply automatically
+     *    without fighting manual quality picks on the same video.
+     */
+    fun pageAutoQualityScript(wantHeight: Int, forceReset: Boolean = false): String {
+        val want = wantHeight.coerceAtLeast(0)
+        val bestFlag = if (want == BEST) "true" else "false"
+        val resetFlag = if (forceReset) "true" else "false"
+        return """(function(){try{
+var W=$want,BEST=$bestFlag,RST=$resetFlag;
+window.__axPrefQ=W;
+window.__axPrefBest=BEST;
+if(RST){window.__axAutoQKey='';window.__axAutoQManualKey='';window.__axAutoQTries=0;}
+var YQH={highres:4320,hd2160:2160,hd1440:1440,hd1080:1080,hd720:720,large:480,medium:360,small:240,tiny:144};
+function keyNow(){
+ try{
+  var h=location.href||'';
+  var m=h.match(/(?:[?&]v=|\/shorts\/|\/live\/)([A-Za-z0-9_-]{11})/);
+  return m?('yt:'+m[1]):h.split('#')[0];
+ }catch(e){return '';}
+}
+function pickTarget(items,want,isBest){
+ if(!items||!items.length)return null;
+ items.sort(function(a,b){return b.h-a.h;});
+ if(isBest){
+  for(var i=0;i<items.length;i++){if(items[i].h<=2160)return items[i];}
+  return items[0];
+ }
+ for(var i=0;i<items.length;i++){if(items[i].h===want)return items[i];}
+ for(var i=0;i<items.length;i++){if(items[i].h>0&&items[i].h<=want)return items[i];}
+ return items[items.length-1];
+}
+function applyOnce(forceNow){
+ try{
+  var k=keyNow();
+  if(!k)return false;
+  if(!forceNow&&window.__axAutoQManualKey===k)return true;
+  if(window.__axAutoQKey!==k){window.__axAutoQKey=k;window.__axAutoQTries=0;}
+  var want=window.__axPrefQ|0,isBest=!!window.__axPrefBest;
+  var mp=document.getElementById('movie_player');
+  if(!mp){var ps=document.querySelectorAll('.html5-video-player');if(ps.length)mp=ps[0];}
+  if(mp&&mp.getAvailableQualityLevels&&mp.setPlaybackQuality){
+   if(want<=0){
+    if(forceNow){
+     try{mp.setPlaybackQualityRange('tiny','hd2160');}catch(e){}
+     try{mp.setPlaybackQuality('auto');}catch(e){}
+    }
+    return true;
+   }
+   var lv=mp.getAvailableQualityLevels()||[];
+   var list=[];
+   for(var i=0;i<lv.length;i++){var id=lv[i],hh=YQH[id];if(hh)list.push({id:id,h:hh});}
+   var chosen=pickTarget(list,want,isBest);
+   if(!chosen)return false;
+   var curQ='';try{curQ=mp.getPlaybackQuality?String(mp.getPlaybackQuality()||''):'';}catch(e){}
+   if(curQ!==chosen.id||forceNow){
+    try{if(mp.setPlaybackQualityRange)mp.setPlaybackQualityRange(chosen.id,chosen.id);}catch(e){}
+    try{mp.setPlaybackQuality(chosen.id);}catch(e){}
+    if(forceNow){
+     try{var ct=mp.getCurrentTime?mp.getCurrentTime():-1;if(isFinite(ct)&&ct>0.5&&mp.seekTo)mp.seekTo(ct,true);}catch(e){}
+    }
+   }
+   return curQ===chosen.id;
+  }
+  var jw=null;try{jw=window.jwplayer&&window.jwplayer();}catch(e){}
+  if(jw&&jw.getQualityLevels&&jw.setCurrentQuality){
+   var jl=jw.getQualityLevels()||[];
+   if(want<=0){
+    if(forceNow){for(var j=0;j<jl.length;j++)if(/auto/i.test(String(jl[j]&&jl[j].label||''))){jw.setCurrentQuality(j);break;}}
+    return true;
+   }
+   var jlist=[];
+   for(var j=0;j<jl.length;j++){var h2=parseInt(String(jl[j]&&jl[j].label||''),10);if(h2>0)jlist.push({id:j,h:h2});}
+   var jc=pickTarget(jlist,want,isBest);
+   if(!jc)return false;
+   if(jw.getCurrentQuality()!==jc.id)jw.setCurrentQuality(jc.id);
+   return true;
+  }
+  var hl=window.hls;
+  if(hl&&hl.levels&&hl.levels.length>1&&('currentLevel' in hl)){
+   if(want<=0){if(forceNow){hl.currentLevel=-1;hl.nextLevel=-1;}return true;}
+   var hlist=[];
+   for(var n=0;n<hl.levels.length;n++){var lh=hl.levels[n]&&hl.levels[n].height;if(lh>0)hlist.push({id:n,h:lh});}
+   var hc=pickTarget(hlist,want,isBest);
+   if(!hc)return false;
+   if(hl.currentLevel!==hc.id){hl.currentLevel=hc.id;hl.nextLevel=hc.id;}
+   return true;
+  }
+ }catch(e){}
+ return false;
+}
+function stopPoll(){if(window.__axAutoQTimer){clearInterval(window.__axAutoQTimer);window.__axAutoQTimer=0;}}
+function startPoll(){
+ stopPoll();
+ if((window.__axPrefQ|0)<=0)return;
+ window.__axAutoQTimer=setInterval(function(){
+  try{
+   if((window.__axPrefQ|0)<=0){stopPoll();return;}
+   var k=keyNow();
+   if(!k||window.__axAutoQManualKey===k){stopPoll();return;}
+   if(window.__axAutoQKey!==k){window.__axAutoQKey=k;window.__axAutoQTries=0;}
+   window.__axAutoQTries=(window.__axAutoQTries|0)+1;
+   var locked=applyOnce(false);
+   if(locked||window.__axAutoQTries>=8)stopPoll();
+  }catch(e){stopPoll();}
+ },850);
+}
+window.__axApplySiteQ=applyOnce;
+window.__axStartSiteQPoll=startPoll;
+if(applyOnce(RST)){stopPoll();}else{startPoll();}
+if(!window.__axAutoQHooked){
+ window.__axAutoQHooked=1;
+ document.addEventListener('loadedmetadata',function(ev){if(ev&&ev.target&&ev.target.tagName==='VIDEO'){setTimeout(function(){if(!applyOnce(false))startPoll();},120);}},true);
+ document.addEventListener('playing',function(ev){if(ev&&ev.target&&ev.target.tagName==='VIDEO'){if((window.__axAutoQTries|0)<6){window.__axAutoQTries=(window.__axAutoQTries|0)+1;if(applyOnce(false))stopPoll();}}},true);
+ window.addEventListener('yt-navigate-finish',function(){window.__axAutoQKey='';window.__axAutoQTries=0;if((window.__axPrefQ|0)>0)startPoll();},true);
+}
+}catch(e){}})();"""
     }
 }

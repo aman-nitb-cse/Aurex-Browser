@@ -97,6 +97,22 @@ data class AurexDetectedStream(
  * Clips under 200 KB and known ad / tracker hosts are dropped. Results arrive on the main
  * thread through [onStreamDetected] and are kept in [detectedStreams].
  */
+private val WV_TOKEN_RX = Regex(""";\s*wv\b""", RegexOption.IGNORE_CASE)
+private val BUILD_TOKEN_RX = Regex("""\s+Build/[^;)]+""", RegexOption.IGNORE_CASE)
+private val VERSION_TOKEN_RX = Regex("""\bVersion/\d+(?:\.\d+)*\s+""", RegexOption.IGNORE_CASE)
+private val MULTI_SPACE_RX = Regex("""\s{2,}""")
+
+/** Strips Android WebView markers (`; wv`, `Version/4.0 `, `Build/...`) to match standard Chrome for Android. */
+internal fun sanitizeChromeUa(raw: String): String {
+    if (raw.isBlank()) return raw
+    return raw
+        .replace(WV_TOKEN_RX, "")
+        .replace(BUILD_TOKEN_RX, "")
+        .replace(VERSION_TOKEN_RX, "")
+        .replace(MULTI_SPACE_RX, " ")
+        .trim()
+}
+
 class AurexWebView(context: Context) : WebView(context) {
 
     /**
@@ -106,6 +122,8 @@ class AurexWebView(context: Context) : WebView(context) {
      */
     @Volatile
     var backgroundMediaActive: Boolean = false
+    /** True during System PiP / Audio-only mode: skips stream sniffing & relaxes JS polling to save battery. */
+    @Volatile var pipLowPower: Boolean = false
 
     /** Called on webpage scroll/load; `settleOnly = true` during active scroll for zero main-thread stutter. */
     @Volatile
@@ -160,26 +178,63 @@ class AurexWebView(context: Context) : WebView(context) {
     // that kind of mismatch on a signed-in account. So Instagram always gets the phone's own WebView agent;
     // every other site gets what the user chose. Synced together with the bridges, before each navigation.
     // ------------------------------------------------------------------------------------
-    /** True native mobile Android WebView UA string, captured eagerly before any desktop override. */
-    private val defaultMobileUa: String =
+    /** True native mobile Android WebView UA string (kept strictly for hands-off Meta/Instagram sessions). */
+    private val rawMobileUa: String =
         runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull()
             ?.takeIf { it.isNotBlank() }
             ?: runCatching { settings.userAgentString }.getOrNull().orEmpty()
 
-    /** Original mobile Chromium Client Hints (Sec-CH-UA-Mobile: ?1, Platform: Android), captured eagerly. */
-    private val defaultMobileMeta: UserAgentMetadata? =
+    /**
+     * Standard Chrome-for-Android mobile UA: strips Android WebView markers (`; wv`, `Version/4.0 `, `Build/...`)
+     * so embedded video players never reject Aurex with "This player isn't supported in this browser".
+     */
+    private val chromeMobileUa: String = sanitizeChromeUa(rawMobileUa)
+
+    /** Original mobile Chromium Client Hints, captured eagerly before any override. */
+    private val rawMobileMeta: UserAgentMetadata? =
         runCatching {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
                 WebSettingsCompat.getUserAgentMetadata(settings)
             } else null
         }.getOrNull()
 
-    /** Desktop Chromium Client Hints (Sec-CH-UA-Mobile: ?0, Platform: Linux x86_64). */
+    /** Replaces "Android WebView" with "Google Chrome" in Sec-CH-UA brand lists so player servers accept Aurex. */
+    private fun chromeBrandList(base: UserAgentMetadata?): List<UserAgentMetadata.BrandVersion> {
+        val srcList = base?.brandVersionList.orEmpty()
+        if (srcList.isEmpty()) return emptyList()
+        return srcList.map { bv ->
+            if (bv.brand.contains("WebView", ignoreCase = true)) {
+                UserAgentMetadata.BrandVersion.Builder()
+                    .setBrand("Google Chrome")
+                    .setMajorVersion(bv.majorVersion)
+                    .setFullVersion(bv.fullVersion)
+                    .build()
+            } else {
+                bv
+            }
+        }
+    }
+
+    /** Clean Mobile Chrome Client Hints (Sec-CH-UA: "Google Chrome", Sec-CH-UA-Mobile: ?1, Platform: Android). */
+    private val chromeMobileMeta: UserAgentMetadata? by lazy {
+        runCatching {
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) return@runCatching null
+            val base = rawMobileMeta ?: return@runCatching null
+            val b = UserAgentMetadata.Builder(base)
+            val brands = chromeBrandList(base)
+            if (brands.isNotEmpty()) b.setBrandVersionList(brands)
+            b.build()
+        }.getOrNull()
+    }
+
+    /** Desktop Chrome Client Hints (Sec-CH-UA: "Google Chrome", Sec-CH-UA-Mobile: ?0, Platform: Linux x86_64). */
     private val desktopUaMeta: UserAgentMetadata? by lazy {
         runCatching {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) return@runCatching null
-            val base = defaultMobileMeta
+            val base = rawMobileMeta
             val b = if (base != null) UserAgentMetadata.Builder(base) else UserAgentMetadata.Builder()
+            val brands = chromeBrandList(base)
+            if (brands.isNotEmpty()) b.setBrandVersionList(brands)
             b.setMobile(false)
                 .setPlatform("Linux")
                 .setPlatformVersion("6.6.0")
@@ -192,34 +247,46 @@ class AurexWebView(context: Context) : WebView(context) {
     }
 
     @Volatile private var wantedUa: String? = null
-    private var appliedDesktop: Boolean? = null
+    // -1 = unset, 0 = raw WebView (hands-off Meta), 1 = Chrome Mobile, 2 = Chrome Desktop
+    private var appliedUaMode: Int = -1
 
-    /** The user agent the user asked for on ordinary sites (null = the phone's own). Main thread. */
+    /** The user agent the user asked for on ordinary sites (null = standard Chrome Mobile). Main thread. */
     fun setPreferredUa(ua: String?) {
         wantedUa = ua
         applyUaFor(runCatching { url }.getOrNull(), force = true)
     }
 
     private fun applyUaFor(target: String?, force: Boolean = false) {
-        val wantDesktop = wantedUa != null && !isHandsOffHost(target)
-        if (!force && wantDesktop == appliedDesktop) return
-        appliedDesktop = wantDesktop
+        val handsOff = isHandsOffHost(target)
+        val nextMode = when {
+            handsOff -> 0
+            wantedUa != null -> 2
+            else -> 1
+        }
+        if (!force && nextMode == appliedUaMode) return
+        appliedUaMode = nextMode
         runCatching {
-            // Explicitly set the real native mobile UA string when turning Desktop OFF
-            // (setting `null` is ignored or delayed on several Chromium WebView builds).
-            val nextUa = if (wantDesktop) wantedUa else defaultMobileUa
+            val nextUa = when (nextMode) {
+                0 -> rawMobileUa
+                2 -> wantedUa
+                else -> chromeMobileUa
+            }
             if (!nextUa.isNullOrBlank()) {
                 settings.userAgentString = nextUa
                 cachedUa = nextUa
             }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
-                val meta = if (wantDesktop) desktopUaMeta else defaultMobileMeta
+                val meta = when (nextMode) {
+                    0 -> rawMobileMeta
+                    2 -> desktopUaMeta
+                    else -> chromeMobileMeta
+                }
                 if (meta != null) WebSettingsCompat.setUserAgentMetadata(settings, meta)
             }
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             // Clear any saved zoomed-out desktop scale so Mobile mode renders at exact 100% phone width!
-            if (!wantDesktop) setInitialScale(0)
+            if (nextMode != 2) setInitialScale(0)
         }
     }
 
@@ -319,6 +386,7 @@ class AurexWebView(context: Context) : WebView(context) {
             javaScriptEnabled              = true
             domStorageEnabled              = true
         }
+        applyUaFor(null, force = true)
     }
 
     /**
@@ -386,6 +454,11 @@ class AurexWebView(context: Context) : WebView(context) {
     var isMediaMuted: Boolean = false
         private set
 
+    /** True when the current streaming site has a Next video / playlist item (used by System & In-App PiP). */
+    @Volatile
+    var hasNextMedia: Boolean = false
+        private set
+
     /**
      * Called on the main thread every time the page's REAL playback state changes
      * (isPlaying, isMuted, hasNext). Hook the browser's own play/pause icons here so they
@@ -396,6 +469,14 @@ class AurexWebView(context: Context) : WebView(context) {
 
     /** Last known bounding rect of the active <video> inside the window (for smooth Android 12+ PiP zoom). */
     @Volatile var videoRectInWindow: android.graphics.Rect? = null
+
+    /** Clears cached media flags on top-level navigation so stale playing state never leaks across pages. */
+    fun resetMediaState() {
+        isMediaPlaying = false
+        isMediaMuted = false
+        hasNextMedia = false
+        videoRectInWindow = null
+    }
     private val winLoc = IntArray(2)
 
     /** Called by the page (JS) on every video / YouTube player event; forwards the state at once. */
@@ -403,9 +484,10 @@ class AurexWebView(context: Context) : WebView(context) {
         @JavascriptInterface
         fun onState(isPlaying: Boolean, isMuted: Boolean, hasNext: Boolean) {
             post {
-                if (!isAttachedToWindow || !isShown) return@post   // ignore background tabs
+                if (!isAttachedToWindow || (!isShown && !backgroundMediaActive)) return@post
                 isMediaPlaying = isPlaying
                 isMediaMuted = isMuted
+                hasNextMedia = hasNext
                 onMediaStateChanged?.invoke(isPlaying, isMuted, hasNext)
                 val act = hostActivity() ?: return@post
                 if (act.isFinishing || act.isDestroyed) return@post
@@ -479,13 +561,17 @@ class AurexWebView(context: Context) : WebView(context) {
                 if (r != "true") evaluateJavascript(BOOTSTRAP_JS, null)
                 else if (isMediaPlaying || backgroundMediaActive) evaluateJavascript(SYNC_JS, null)
             }
-            if (sniffEnabled) {
+            if (sniffEnabled && !pipLowPower) {
                 evaluateJavascript(CHECK_SNIFF_JS) { r ->
-                    if (r != "true" && sniffEnabled) evaluateJavascript(SNIFF_JS, null)
+                    if (r != "true" && sniffEnabled && !pipLowPower) evaluateJavascript(SNIFF_JS, null)
                 }
             }
-            // Adaptive cadence: 3.5s while media is actively playing, 9s on idle reading pages (85% fewer V8 wakeups!)
-            val nextMs = if (isMediaPlaying || backgroundMediaActive) 3_500L else 9_000L
+            // Adaptive battery-aware cadence: 12s in PiP/Audio-only, 3.5s active foreground video, 10s idle pages!
+            val nextMs = when {
+                pipLowPower -> 12_000L
+                isMediaPlaying || backgroundMediaActive -> 3_500L
+                else -> 10_000L
+            }
             postDelayed(this, nextMs)
         }
     }
@@ -526,16 +612,20 @@ class AurexWebView(context: Context) : WebView(context) {
      * restart a video that the system pauses during the hand-over. At every other time a pause is
      * left alone, so YouTube's own button and the PiP button work on the first tap.
      */
-    fun armBackgroundTransition() {
+    fun armBackgroundTransition(durationMs: Long = 1_800L, forcePlaying: Boolean = false) {
+        val dur = durationMs.coerceIn(800L, 6_000L)
         runJs(
             "(function(){var now=Date.now();" +
-                    "if(!(now<(window.__aurexBgTransitionUntil||0))){" +
+                    "if($forcePlaying){window.__aurexBgWasPlaying=true;window.__aurexExplicitUserPause=false;}" +
+                    "else if(!(now<(window.__aurexBgTransitionUntil||0))){" +
                     "var was=false;" +
                     "try{var mp=document.getElementById('movie_player');" +
-                    "if(mp&&typeof mp.getPlayerState==='function'){was=(mp.getPlayerState()===1);}" +
-                    "else{var v=document.querySelector('video');was=!!(v&&!v.paused&&!v.ended);}}catch(e){}" +
+                    "var v=(mp&&mp.querySelector&&mp.querySelector('video'))||document.querySelector('video');" +
+                    "if(v&&!v.paused&&!v.ended){was=true;}" +
+                    "else if(mp&&typeof mp.getPlayerState==='function'){was=(mp.getPlayerState()===1);}}catch(e){}" +
                     "window.__aurexBgWasPlaying=was;}" +
-                    "window.__aurexBgTransitionUntil=now+1200;})();"
+                    "window.__aurexBgTransitionStart=now;" +
+                    "window.__aurexBgTransitionUntil=Math.max(window.__aurexBgTransitionUntil||0,now+$dur);})();"
         )
     }
 
@@ -602,9 +692,6 @@ class AurexWebView(context: Context) : WebView(context) {
     // ------------------------------------------------------------------------------------
     // Universal video stream sniffer – public API
     // ------------------------------------------------------------------------------------
-
-    /** Snapshot of every stream found so far, newest first. */
-    fun detectedStreams(): List<AurexDetectedStream> = synchronized(detected) { ArrayList(detected) }
 
     /**
      * Network hook. Safe to call from any thread (Chromium calls shouldInterceptRequest on an IO
@@ -825,6 +912,11 @@ class AurexWebView(context: Context) : WebView(context) {
     /** One tiny ranged GET (bytes=0-0): total size from Content-Range / Content-Length. Never blocks the UI. */
     private fun probeSize(url: String, ua: String, cookie: String?, referer: String): Probe {
         return try {
+            val targetHost = Uri.parse(url).host.orEmpty()
+            val pageHost = Uri.parse(referer).host.orEmpty()
+            if (isPrivateOrLocalHost(targetHost) && !isPrivateOrLocalHost(pageHost)) {
+                return Probe(-1L, true)
+            }
             val rb = Request.Builder()
                 .url(url)
                 .header("Accept", "*/*")
@@ -1043,12 +1135,14 @@ class AurexWebView(context: Context) : WebView(context) {
             "serving-sys.com", "mookie1.com", "vungle.com", "applovin.com", "mopub.com", "adcolony.com",
             "unityads.unity3d.com", "ads.twitter.com", "ads.tiktok.com", "ads.yahoo.com", "advertising.com",
             "casalemedia.com", "lijit.com", "sharethrough.com", "connatix.com", "primis.tech",
-            "adsystem.com", "exoclick.com", "juicyads.com", "trafficjunky.net", "popads.net", "propellerads.com"
+            "adsystem.com", "exoclick.com", "juicyads.com", "trafficjunky.net", "popads.net", "propellerads.com",
+            "tenor.com", "giphy.com", "gfycat.com"
         )
 
-        /** Path fragments that mark ad delivery. */
+        /** Path fragments that mark ads, GIFs, UI chimes, or decorative previews. */
         val AD_PATH_HINTS = listOf(
-            "/ads/", "/adserver/", "/adserv", "/vast/", "/preroll", "/pre-roll", "/doubleclick/", "/ad_break"
+            "/ads/", "/adserver/", "/adserv", "/vast/", "/preroll", "/pre-roll", "/midroll", "/doubleclick/", "/ad_break",
+            "/tweet_video/", "/sfx/", "/ui-sounds/", "/click-sound", "/storyboard", "/sprite", "/hover-preview"
         )
 
         val sniffExec: ThreadPoolExecutor by lazy {
@@ -1084,8 +1178,9 @@ class AurexWebView(context: Context) : WebView(context) {
         val TOGGLE_PLAY_JS = """
             (function() {
               window.__aurexBgTransitionUntil = 0;
-              // PiP window open: the PiP helper presses the site's own play/pause button.
+              // PiP window or Audio Pill open: delegate to universal __lqPip helper (video + Spotify/audio/MediaSession).
               if (window.__lqPipOn && window.__lqPip && window.__lqPip.toggle) { window.__lqPip.toggle(); return; }
+              if (window.__lqPip && window.__lqPip.hasAudio && window.__lqPip.hasAudio() && window.__lqPip.toggleAudio) { window.__lqPip.toggleAudio(); return; }
               var getV = function() { return document.querySelector('video'); };
               var getMp = function() { return document.getElementById('movie_player'); };
               // The REAL media state decides: YouTube reports 3 (buffering) / -1 (unstarted) while
@@ -1124,8 +1219,19 @@ class AurexWebView(context: Context) : WebView(context) {
 
         val NEXT_JS = """
             (function(){
-              window.__aurexBgTransitionUntil = 0;
               window.__aurexExplicitUserPause = false;
+              window.__aurexBgWasPlaying = true;
+              window.__aurexBgTransitionStart = Date.now();
+              window.__aurexBgTransitionUntil = Math.max(window.__aurexBgTransitionUntil || 0, Date.now() + 6000);
+              if (window.__lqPip && window.__lqPip.nextTrack) {
+                try {
+                  window.__lqPip.armTransition && window.__lqPip.armTransition(6000);
+                  if (window.__lqPip.nextTrack()) {
+                    setTimeout(function(){ try { window.__aurexReport && window.__aurexReport(); } catch (e) {} }, 420);
+                    return;
+                  }
+                } catch (e) {}
+              }
               var curHref = location.href;
               var curVid = '';
               try { curVid = new URL(curHref).searchParams.get('v') || ''; } catch (e) {}
@@ -1208,14 +1314,15 @@ class AurexWebView(context: Context) : WebView(context) {
                 return mv || v || document.querySelector('video');
               }
               function nextAvailable(){
+                try {
+                  if (window.__lqPip && window.__lqPip.hasNextTrack && window.__lqPip.hasNextTrack()) return true;
+                } catch (e) {}
                 var mp = ytPlayer();
                 if (mp && typeof mp.nextVideo === 'function') return true;
-                var b = document.querySelector('.ytp-next-button:not([aria-disabled="true"]), a.ytp-next-button, button[aria-label*="Next"]:not([disabled])');
-                if (b) {
-                  try { var cs = getComputedStyle(b); if (cs.display !== 'none' && cs.visibility !== 'hidden') return true; } catch (e) { return true; }
-                }
-                if (location.hostname.indexOf('youtube.com') >= 0 && location.pathname.indexOf('/watch') === 0) {
-                  return !!document.querySelector('ytm-video-with-context-renderer a[href*="/watch?v="], ytm-compact-video-renderer a[href*="/watch?v="], a.compact-media-item-image[href*="/watch?v="]');
+                var b = document.querySelector('.ytp-next-button:not([aria-disabled="true"]), a.ytp-next-button, button[data-testid="control-button-skip-forward"]:not([disabled]), .skipControl__next:not([disabled]), button[aria-label*="Next" i]:not([disabled])');
+                if (b) return true;
+                if (location.hostname.indexOf('youtube.com') >= 0 && (location.pathname.indexOf('/watch') === 0 || location.pathname.indexOf('/shorts') === 0)) {
+                  return true;
                 }
                 return false;
               }
@@ -1273,7 +1380,9 @@ class AurexWebView(context: Context) : WebView(context) {
               window.__aurexSync = function(){ hookYt(); report(null, false); };
               ['pointerdown','touchstart','keydown'].forEach(function(t){
                 document.addEventListener(t, function(){
-                  window.__aurexBgTransitionUntil = 0;
+                  if (Date.now() - (window.__aurexBgTransitionStart || 0) > 450) {
+                    window.__aurexBgTransitionUntil = 0;
+                  }
                 }, { capture: true, passive: true });
               });
               ['play','playing','pause','waiting','canplay','volumechange','ended'].forEach(function(t){
@@ -1399,6 +1508,12 @@ class AurexWebView(context: Context) : WebView(context) {
               }
               function scanVideo(v){
                 try {
+                  if (!v) return;
+                  if (v.getAttribute && (v.getAttribute('aria-hidden') === 'true' || v.getAttribute('role') === 'presentation')) return;
+                  var d = v.duration;
+                  if (isFinite(d) && d > 0 && d < 3.0) return;
+                  if ((v.videoWidth > 0 && v.videoWidth < 140) || (v.videoHeight > 0 && v.videoHeight < 140)) return;
+                  if (v.loop && !v.controls && (v.muted || v.volume < 0.01)) return;
                   handle(v.currentSrc, v);
                   var a = v.getAttribute('src');
                   if (a) handle(a, v);

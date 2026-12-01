@@ -26,6 +26,7 @@ object AurexHttp {
             })
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(18, TimeUnit.SECONDS)
+            .dns(AurexDns)
             .retryOnConnectionFailure(true)
             .build()
     }

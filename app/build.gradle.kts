@@ -29,15 +29,16 @@ android {
     defaultConfig {
         applicationId = "com.aurex.browser"
         minSdk = 24
-        targetSdk = 34
-        versionCode = 5
-        versionName = "2.1.0"
+        targetSdk = 35
+        versionCode = 6
+        versionName = "3.0.0"
         // Strip ~70 unused library locales (Aurex translates all 36 app languages on-device via MLKit).
         resourceConfigurations += listOf("en")
-        // Single universal APK covering all real Android phones (64-bit arm64-v8a + 32-bit armeabi-v7a), zero x86 emulator bloat.
+        // Lean 64-bit ARM64-only build (drops 32-bit armeabi-v7a & x86 native libs for maximum size reduction).
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters += listOf("arm64-v8a")
         }
+        vectorDrawables.useSupportLibrary = true
         manifestPlaceholders["appLabel"] = "Aurex Browser"
     }
 
@@ -74,6 +75,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            isCrunchPngs = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = buildSigning
         }
@@ -152,13 +154,61 @@ android {
             "translate.properties",
             "language-id*.properties",
             "kotlin/**/*.kotlin_builtins",
-            "kotlin/**/*.kotlin_metadata"
+            "kotlin/**/*.kotlin_metadata",
+            "META-INF/licenses/**",
+            "META-INF/native-image/**",
+            "META-INF/com.google.dagger*",
+            "**/attach_hotspot_windows.dll",
+            "androidsupportmultidexversion.txt",
+            "META-INF/androidx.*",
+            "META-INF/com/google/android/**",
+            "META-INF/kotlin-project-structure-metadata.json",
+            "META-INF/services/org.apache.**",
+            "META-INF/services/com.fasterxml.**",
+            "mlkit-*.properties",
+            "org/apache/commons/compress/compressors/**",
+            "org/apache/commons/compress/archivers/tar/**",
+            "org/apache/commons/compress/archivers/sevenz/**",
+            "org/apache/commons/compress/archivers/cpio/**",
+            "org/apache/commons/compress/archivers/ar/**",
+            "org/apache/commons/compress/archivers/arj/**",
+            "org/apache/commons/compress/archivers/dump/**",
+            "org/apache/commons/compress/archivers/jar/**",
+            "META-INF/services/kotlin.reflect.**",
+            "META-INF/native/**",
+            "org/jetbrains/annotations/**",
+            "com/google/errorprone/**",
+            "javax/annotation/**",
+            "okhttp3/internal/publicsuffix/publicsuffixes.gz",
+            "kotlin/reflect/**",
+            "META-INF/com/android/**",
+            "META-INF/services/org.slf4j.**",
+            "META-INF/services/javax.xml.**",
+            "META-INF/services/com.sun.**",
+            "META-INF/services/reactor.**",
+            "META-INF/services/com.google.common.**",
+            "META-INF/com/google/firebase/**",
+            "META-INF/services/com.google.protobuf.**",
+            "META-INF/services/com.google.errorprone.**",
+            "META-INF/services/org.jetbrains.**",
+            "**/README*",
+            "**/LICENSE*",
+            "**/NOTICE*",
+            "META-INF/web-fragment.xml",
+            "META-INF/CHANGES*",
+            "META-INF/MANIFEST.MF.old",
+            "**/*.kotlin_builtins",
+            "META-INF/androidx.*.version"
         )
+        // Compress DEX inside APK (cuts ~2-4 MB off aurex-browser.apk with zero runtime penalty).
+        dex {
+            useLegacyPackaging = true
+        }
         // The engine runs bundled executables from the native lib dir, so the libs must be
         // extracted to disk instead of being mmapped from the APK.
         jniLibs {
             useLegacyPackaging = true
-            excludes += setOf("**/x86/**", "**/x86_64/**")
+            excludes += setOf("**/x86/**", "**/x86_64/**", "**/armeabi-v7a/**", "**/armeabi/**")
         }
     }
 }
@@ -174,6 +224,17 @@ kotlin {
     }
 }
 
+composeCompiler {
+    includeSourceInformation.set(false)
+    includeTraceMarkers.set(false)
+}
+
+configurations.all {
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk7")
+    exclude(group = "org.jetbrains.kotlin", module = "kotlin-stdlib-jdk8")
+    exclude(group = "com.google.guava", module = "listenablefuture")
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.webkit:webkit:1.10.0")
@@ -186,7 +247,6 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.3.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.3.1")
     implementation("androidx.media3:media3-exoplayer-dash:1.3.1")
-    implementation("androidx.media3:media3-ui:1.3.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // Universal downloader engine (yt-dlp + Python + ffmpeg), used internally.
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")

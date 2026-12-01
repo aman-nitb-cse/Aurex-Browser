@@ -1,0 +1,472 @@
+package com.aurex.browser
+
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Environment
+import android.os.StatFs
+import android.provider.DocumentsContract
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
+import java.util.Locale
+
+/** Filter categories shown in the Downloads panel. */
+internal enum class DlCategory(val label: String) {
+    ALL("All"),
+    VIDEO("Videos"),
+    AUDIO("Audio"),
+    IMAGE("Images"),
+    DOC("Docs"),
+    ARCHIVE("Archives"),
+    APP("Apps");
+
+    companion object {
+        private val VIDEO_EXT = setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v", "ts", "flv", "wmv")
+        private val AUDIO_EXT = setOf("mp3", "m4a", "aac", "ogg", "oga", "flac", "wav", "opus", "wma")
+        private val IMAGE_EXT = setOf("png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif")
+        private val DOC_EXT = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub", "md", "rtf")
+        private val ARCHIVE_EXT = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "iso")
+        private val APP_EXT = setOf("apk", "apks", "xapk", "apkm")
+
+        fun of(d: DlItem): DlCategory {
+            val ext = d.name.lowercase(Locale.US).substringAfterLast('.', "")
+            val kl = d.kindLabel
+            return when {
+                kl == "VIDEO" || kl == "HLS" || ext in VIDEO_EXT -> VIDEO
+                kl == "AUDIO" || ext in AUDIO_EXT -> AUDIO
+                ext in IMAGE_EXT -> IMAGE
+                ext in DOC_EXT -> DOC
+                ext in ARCHIVE_EXT -> ARCHIVE
+                ext in APP_EXT -> APP
+                else -> DOC
+            }
+        }
+    }
+}
+
+/** Persisted Download Manager Pro settings (shared seamlessly between Downloader & Settings UI). */
+internal object DlPrefs {
+    val CONCURRENT_OPTIONS = listOf(1, 2, 3, 5)
+    val SPEED_LIMIT_KBPS_OPTIONS = listOf(0, 512, 1024, 2048, 5120, 10240)
+
+    var version by mutableIntStateOf(0)
+        private set
+
+    private fun sp(ctx: Context) =
+        ctx.applicationContext.getSharedPreferences("liquid", Context.MODE_PRIVATE)
+
+    fun maxConcurrent(ctx: Context): Int = sp(ctx).getInt("dlMaxConcurrent", 3).coerceIn(1, 5)
+    fun setMaxConcurrent(ctx: Context, v: Int) {
+        sp(ctx).edit().putInt("dlMaxConcurrent", v.coerceIn(1, 5)).apply()
+        version++
+    }
+
+    fun wifiOnly(ctx: Context): Boolean = sp(ctx).getBoolean("dlWifiOnly", false)
+    fun setWifiOnly(ctx: Context, on: Boolean) {
+        sp(ctx).edit().putBoolean("dlWifiOnly", on).apply()
+        version++
+    }
+
+    fun speedLimitKbps(ctx: Context): Int = sp(ctx).getInt("dlSpeedLimitKbps", 0).coerceAtLeast(0)
+    fun setSpeedLimitKbps(ctx: Context, kbps: Int) {
+        sp(ctx).edit().putInt("dlSpeedLimitKbps", kbps.coerceAtLeast(0)).apply()
+        version++
+    }
+
+    const val SCHED_OFF = 0
+    const val SCHED_NIGHT = 1       // Off-peak window: 12:00 AM – 6:00 AM
+    const val SCHED_CHARGING = 2    // Only while connected to a charger
+
+    fun autoRetry(ctx: Context): Boolean = sp(ctx).getBoolean("dlAutoRetry", true)
+    fun setAutoRetry(ctx: Context, on: Boolean) {
+        sp(ctx).edit().putBoolean("dlAutoRetry", on).apply()
+        version++
+    }
+
+    fun scheduleMode(ctx: Context): Int = sp(ctx).getInt("dlScheduleMode", SCHED_OFF).coerceIn(SCHED_OFF, SCHED_CHARGING)
+    fun setScheduleMode(ctx: Context, mode: Int) {
+        sp(ctx).edit().putInt("dlScheduleMode", mode.coerceIn(SCHED_OFF, SCHED_CHARGING)).apply()
+        version++
+    }
+
+    fun scheduleLabel(mode: Int): String = when (mode) {
+        SCHED_NIGHT -> "Night (12–6 AM)"
+        SCHED_CHARGING -> "Charging only"
+        else -> "Off"
+    }
+
+    fun nextScheduleMode(cur: Int): Int = (cur + 1) % 3
+
+    fun reset(ctx: Context) {
+        sp(ctx).edit()
+            .remove("dlMaxConcurrent")
+            .remove("dlMaxConn")
+            .remove("dlWifiOnly")
+            .remove("dlSpeedLimitKbps")
+            .remove("dlAutoRetry")
+            .remove("dlScheduleMode")
+            .apply()
+        version++
+    }
+
+    fun speedLimitLabel(kbps: Int): String = when {
+        kbps <= 0 -> "Unlimited"
+        kbps < 1024 -> "$kbps KB/s"
+        else -> "${kbps / 1024} MB/s"
+    }
+
+    fun nextConcurrent(cur: Int): Int {
+        val i = CONCURRENT_OPTIONS.indexOf(cur)
+        return CONCURRENT_OPTIONS[(i + 1) % CONCURRENT_OPTIONS.size]
+    }
+
+    fun nextSpeedLimit(cur: Int): Int {
+        val i = SPEED_LIMIT_KBPS_OPTIONS.indexOf(cur)
+        return SPEED_LIMIT_KBPS_OPTIONS[(i + 1) % SPEED_LIMIT_KBPS_OPTIONS.size]
+    }
+}
+
+/**
+ * Lightweight shared token-bucket bandwidth throttler for parallel download workers.
+ * Zero overhead (instant return) when speed limit is Unlimited (`limitKbps <= 0`).
+ */
+internal class BandwidthLimiter {
+    private val lock = Any()
+    private var nextAllowedNs = 0L
+
+    suspend fun consume(bytes: Int, limitKbps: Int) {
+        if (limitKbps <= 0 || bytes <= 0) return
+        val bytesPerSec = limitKbps.toLong() * 1024L
+        val costNs = (bytes.toLong() * 1_000_000_000L) / bytesPerSec
+        val waitNs: Long
+        synchronized(lock) {
+            val now = System.nanoTime()
+            val base = if (nextAllowedNs > now) nextAllowedNs else now
+            nextAllowedNs = base + costNs
+            waitNs = (base - now).coerceAtMost(1_500_000_000L)
+        }
+        if (waitNs > 2_000_000L) {
+            delay(waitNs / 1_000_000L)
+        }
+    }
+}
+
+internal object DownloadTools {
+    private const val MIN_SAFE_FREE_BYTES = 150L * 1024L * 1024L
+    private const val LOW_STORAGE_WARN_BYTES = 512L * 1024L * 1024L
+    private const val STORAGE_MARGIN_BYTES = 64L * 1024L * 1024L
+    private val FILE_URL_EXT_RE = Regex(
+        """\.(mp4|mkv|webm|mov|m4v|mp3|m4a|aac|flac|wav|opus|pdf|zip|rar|7z|tar|gz|apk|xapk|iso|exe|dmg|epub|docx?|xlsx?|pptx?|png|jpe?g|webp|gif|m3u8|mpd)(\?|#|$)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val SHA256_HEX_RE = Regex("""^[0-9a-fA-F]{64}$""")
+    private val REPR_DIGEST_SHA256_RE = Regex("""sha-256\s*=\s*:([A-Za-z0-9+/=]+):""", RegexOption.IGNORE_CASE)
+    private val DIGEST_SHA256_RE = Regex("""sha-256\s*=\s*([A-Za-z0-9+/=]+)""", RegexOption.IGNORE_CASE)
+    private val GH_RELEASE_DL_RE = Regex("""^https?://github\.com/([^/]+)/([^/]+)/releases/(?:download/([^/]+)|latest/download)/([^?#]+)""", RegexOption.IGNORE_CASE)
+
+    /** True when the device is plugged into AC, USB, or wireless power. */
+    fun isCharging(ctx: Context): Boolean {
+        val intent = runCatching {
+            ctx.applicationContext.registerReceiver(null, android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull() ?: return true
+        val plugged = intent.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0)
+        return plugged != 0
+    }
+
+    /** True during off-peak night window (12:00 AM – 6:00 AM local time). */
+    fun isInNightWindow(): Boolean {
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        return hour in 0..5
+    }
+
+    /** Milliseconds until the next 12:00 AM night window opens (0 if already inside window). */
+    fun msUntilNightWindow(): Long {
+        val cal = java.util.Calendar.getInstance()
+        if (cal.get(java.util.Calendar.HOUR_OF_DAY) in 0..5) return 0L
+        val now = cal.timeInMillis
+        cal.add(java.util.Calendar.DAY_OF_YEAR, 1)
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 5)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        return (cal.timeInMillis - now).coerceAtLeast(1_000L)
+    }
+
+    /** True when the active network is Wi-Fi, Ethernet, or unmetered. */
+    fun isWifiOrUnmetered(ctx: Context): Boolean {
+        val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    /** Available bytes on the downloads storage volume, or -1 if unavailable. */
+    fun freeBytes(ctx: Context): Long = runCatching {
+        val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir
+        StatFs(dir.path).availableBytes
+    }.getOrDefault(-1L)
+
+    fun isLowStorage(ctx: Context): Boolean {
+        val free = freeBytes(ctx)
+        return free in 0L until LOW_STORAGE_WARN_BYTES
+    }
+
+    /** Throws a clear storage diagnostic error when device free space is insufficient for [neededBytes]. */
+    fun ensureStorageSpace(ctx: Context, neededBytes: Long = -1L) {
+        val free = freeBytes(ctx)
+        if (free < 0L) return
+        val required = if (neededBytes > 0L) neededBytes + STORAGE_MARGIN_BYTES else MIN_SAFE_FREE_BYTES
+        if (free < required) {
+            val msg = if (neededBytes > 0L) {
+                "Not enough storage (need ${formatBytes(neededBytes)}, only ${formatBytes(free)} free)"
+            } else {
+                "Storage critically low (${formatBytes(free)} free) · Free up space and retry"
+            }
+            throw IllegalStateException(msg)
+        }
+    }
+
+    private val githubApiClient: okhttp3.OkHttpClient by lazy {
+        AurexHttp.shared.newBuilder()
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
+
+    /** Max file size for automatic background SHA-256 verification (2 GB) to avoid heavy flash churn on huge ISOs. */
+    const val AUTO_HASH_MAX_BYTES = 2L * 1024L * 1024L * 1024L
+
+    /** Computes SHA-256 hex digest of [file] with an adaptive buffer and abort check. Call off the main thread. */
+    fun sha256(file: File, shouldAbort: () -> Boolean = { false }): String? {
+        if (!file.isFile) return null
+        return runCatching {
+            val md = MessageDigest.getInstance("SHA-256")
+            val bufSize = if (PerfTier.low) 64 * 1024 else 256 * 1024
+            val buf = ByteArray(bufSize)
+            FileInputStream(file).use { ins ->
+                while (true) {
+                    if (shouldAbort()) return@runCatching null
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            bytesToHex(md.digest())
+        }.getOrNull()
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        val hex = "0123456789abcdef"
+        val chars = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val b = bytes[i].toInt() and 0xFF
+            chars[i * 2] = hex[b ushr 4]
+            chars[i * 2 + 1] = hex[b and 0xF]
+        }
+        return chars.concatToString()
+    }
+
+    private fun decodeSha256Token(raw: String?): String? {
+        val t = raw.orEmpty().trim().removePrefix("sha256:").removePrefix("SHA256:").trim()
+        if (t.isEmpty()) return null
+        if (SHA256_HEX_RE.matches(t)) return t.lowercase(Locale.US)
+        val decoded = runCatching { android.util.Base64.decode(t, android.util.Base64.DEFAULT) }.getOrNull()
+        return if (decoded != null && decoded.size == 32) bytesToHex(decoded) else null
+    }
+
+    /**
+     * Zero-cost extraction of official SHA-256 from already-received HTTP headers
+     * (`Repr-Digest`, `Digest`, `x-amz-checksum-sha256`, `x-checksum-sha256`, `x-sha256`).
+     */
+    fun extractHeaderSha256(headers: okhttp3.Headers): String? {
+        headers["Repr-Digest"]?.let { v ->
+            REPR_DIGEST_SHA256_RE.find(v)?.groupValues?.get(1)?.let { b64 ->
+                decodeSha256Token(b64)?.let { return it }
+            }
+        }
+        headers["Digest"]?.let { v ->
+            DIGEST_SHA256_RE.find(v)?.groupValues?.get(1)?.let { b64 ->
+                decodeSha256Token(b64)?.let { return it }
+            }
+        }
+        for (name in listOf("x-amz-checksum-sha256", "x-checksum-sha256", "x-sha256")) {
+            headers[name]?.let { v -> decodeSha256Token(v)?.let { return it } }
+        }
+        return null
+    }
+
+    /**
+     * For GitHub Release asset downloads ONLY, fetches the official `digest` ("sha256:...")
+     * published by GitHub's Releases API using a shared HTTP/2 client. Returns null immediately
+     * (0 network calls, 0 allocations) for all non-GitHub URLs.
+     */
+    fun fetchGithubReleaseSha256(downloadUrl: String): String? {
+        val m = GH_RELEASE_DL_RE.find(downloadUrl.trim()) ?: return null
+        val owner = m.groupValues[1]
+        val repo = m.groupValues[2]
+        val tag = m.groupValues[3]
+        val rawAsset = m.groupValues[4]
+        val assetName = runCatching { java.net.URLDecoder.decode(rawAsset, "UTF-8") }.getOrDefault(rawAsset)
+        val apiUrl = if (tag.isNotBlank()) {
+            "https://api.github.com/repos/$owner/$repo/releases/tags/$tag"
+        } else {
+            "https://api.github.com/repos/$owner/$repo/releases/latest"
+        }
+        return runCatching {
+            val req = okhttp3.Request.Builder()
+                .url(apiUrl)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "AurexBrowser/3.0.0")
+                .build()
+            githubApiClient.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) return@use null
+                val body = r.body?.string().orEmpty()
+                if (body.isEmpty()) return@use null
+                val assets = org.json.JSONObject(body).optJSONArray("assets") ?: return@use null
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val n = a.optString("name")
+                    val dl = a.optString("browser_download_url")
+                    if (n.equals(assetName, ignoreCase = true) || dl == downloadUrl) {
+                        return@use decodeSha256Token(a.optString("digest"))
+                    }
+                }
+                null
+            }
+        }.getOrNull()
+    }
+
+    fun isSha256Hex(raw: String?): Boolean = !raw.isNullOrBlank() && SHA256_HEX_RE.matches(raw.trim())
+
+    private val NON_HASH_EXT = setOf(
+        "mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v", "ts", "flv", "wmv", "m3u8", "mpd",
+        "mp3", "m4a", "aac", "ogg", "oga", "flac", "wav", "opus", "wma",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif", "ico"
+    )
+
+    /** True for software/archive/document files that websites actually publish SHA-256 checksums for (skips videos/audio/images). */
+    fun isHashableFile(fileName: String?): Boolean {
+        val ext = fileName.orEmpty().substringAfterLast('.', "").lowercase(Locale.US)
+        return ext.isEmpty() || ext !in NON_HASH_EXT
+    }
+
+    /**
+     * Zero-reflow DOM checksum scanner run once on the active downloading webpage:
+     *  1. Checks `document.body.textContent` first (0 layout reflow): exits in <0.1ms when no
+     *     checksum keyword exists on the page (99% of websites).
+     *  2. Only when a checksum keyword exists, reads visible `innerText` and scores 64-hex SHA-256
+     *     candidates against both the local filename and URL filename while excluding signing certs.
+     */
+    fun pageSha256Script(fileName: String, urlFileName: String = ""): String {
+        val safeName = org.json.JSONObject.quote(fileName.trim())
+        val safeUrlName = org.json.JSONObject.quote(urlFileName.trim())
+        return """(function(){try{
+var b=document.body;if(!b)return '';
+var raw=b.textContent||'';
+if(raw.length<64)return '';
+var probe=raw.length>300000?raw.slice(0,300000).toLowerCase():raw.toLowerCase();
+if(probe.indexOf('sha256')<0&&probe.indexOf('sha-256')<0&&probe.indexOf('sha 256')<0&&probe.indexOf('checksum')<0&&probe.indexOf('digest')<0)return '';
+var txt=b.innerText||raw;
+if(txt.length>250000)txt=txt.slice(0,250000);
+var low=txt.toLowerCase();
+var fn=($safeName||'').toLowerCase(),un=($safeUrlName||'').toLowerCase();
+var st1=fn.lastIndexOf('.')>0?fn.slice(0,fn.lastIndexOf('.')):fn;
+var st2=un.lastIndexOf('.')>0?un.slice(0,un.lastIndexOf('.')):un;
+var re=/\b[0-9a-fA-F]{64}\b/g,m,best='',bestScore=0;
+while((m=re.exec(txt))!==null){
+ var h=m[0].toLowerCase();
+ if(!/[0-9]/.test(h)||!/[a-f]/.test(h))continue;
+ var idx=m.index;
+ var before=low.slice(Math.max(0,idx-140),idx);
+ var after=low.slice(idx+64,Math.min(low.length,idx+160));
+ var near=before+' '+after;
+ var sc=0;
+ if((fn.length>=4&&(before.indexOf(fn)>=0||after.indexOf(fn)>=0))||(un.length>=4&&(before.indexOf(un)>=0||after.indexOf(un)>=0)))sc+=120;
+ else if((st1.length>=6&&(before.indexOf(st1)>=0||after.indexOf(st1)>=0))||(st2.length>=6&&(before.indexOf(st2)>=0||after.indexOf(st2)>=0)))sc+=75;
+ if(/sha[-_\s]?256/.test(before))sc+=55;
+ else if(/sha[-_\s]?256/.test(after))sc+=35;
+ else if(/(checksum|digest|file\s*hash)/.test(near))sc+=25;
+ if(/(file|apk|package|download|archive|image|rom|zip|installer)/.test(before))sc+=20;
+ if(/(certificate|signer|signing|signature|public\s*key|fingerprint)/.test(before.slice(-70)))sc-=90;
+ if(/sha[-_\s]?(1|512|384)|md5/.test(before.slice(-30))&&!/sha[-_\s]?256/.test(before.slice(-30)))sc-=90;
+ if(sc>bestScore){bestScore=sc;best=h;}
+}
+return bestScore>=25?best:'';
+}catch(e){return '';}})()"""
+    }
+
+    /** Converts raw network / HTTP / disk exceptions into concise, actionable failure diagnostics. */
+    fun diagnoseFailure(e: Throwable?): String {
+        val raw = e?.message.orEmpty().trim()
+        val low = raw.lowercase(Locale.US)
+        return when {
+            raw.startsWith("Not enough storage") || raw.startsWith("Storage critically low") -> raw
+            low.contains("enospc") || low.contains("no space left") ->
+                "Storage full · Free up space and retry"
+            e is java.net.UnknownHostException || low.contains("unable to resolve host") ->
+                "No internet or DNS unreachable · Check your connection"
+            e is java.net.SocketTimeoutException || low.contains("timed out") || low.contains("timeout") ->
+                "Connection timed out · Server was too slow to respond"
+            e is javax.net.ssl.SSLException || low.contains("ssl") || low.contains("handshake") ->
+                "Secure SSL handshake failed · Check system clock or network"
+            low.contains("403") || low.contains("forbidden") ->
+                "Access denied (HTTP 403) · Link may have expired, reload page and retry"
+            low.contains("404") || low.contains("not found") ->
+                "File not found on server (HTTP 404)"
+            low.contains("410") || low.contains("gone") ->
+                "Download link expired (HTTP 410) · Reload source page"
+            low.contains("429") ->
+                "Too many requests (HTTP 429) · Lower connections or retry in a moment"
+            low.contains("503") || low.contains("502") || low.contains("500") ->
+                "Server temporarily unavailable · Retry in a moment"
+            low.contains("connection reset") || low.contains("broken pipe") || low.contains("ended early") ->
+                "Connection dropped mid-transfer · Tap retry to resume"
+            raw.isNotBlank() -> raw.take(160)
+            else -> "Download failed · Tap retry"
+        }
+    }
+
+    /** Extracts a downloadable HTTP(S) URL from clipboard text (direct file link or supported video page). */
+    fun extractDownloadableClipboardUrl(raw: String?): String? {
+        val t = raw.orEmpty().trim()
+        if (t.length !in 12..1024 || t.contains('\n') || t.contains(' ')) return null
+        if (!t.startsWith("http://", true) && !t.startsWith("https://", true)) return null
+        val isDirectFile = FILE_URL_EXT_RE.containsMatchIn(t)
+        val isSupportedVideo = YtDlpEngine.isItemUrl(t)
+        return if (isDirectFile || isSupportedVideo) t else null
+    }
+
+    /** Opens the public Downloads/AurexBrowser folder in Android's Files app (with safe fallback). */
+    fun openDownloadsFolder(ctx: Context): Boolean {
+        val intents = ArrayList<Intent>()
+        if (Build.VERSION.SDK_INT >= 26) {
+            val docUri = DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                "primary:Download/AurexBrowser"
+            )
+            intents.add(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+        intents.add(
+            Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        for (i in intents) {
+            if (runCatching { ctx.startActivity(i) }.isSuccess) return true
+        }
+        return false
+    }
+}

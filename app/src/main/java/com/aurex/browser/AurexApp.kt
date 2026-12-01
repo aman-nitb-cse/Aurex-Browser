@@ -18,6 +18,7 @@ class AurexApp : Application() {
     }
 
     override fun onCreate() {
+        StartupTimer.markAppStart()
         super.onCreate()
         PerfTier.init(this)
         NotifIsland.init(this)
@@ -33,6 +34,7 @@ class AurexApp : Application() {
         // Offload cold-start disk house-keeping (stale cookie cleanup + .nomedia sync) off the UI thread.
         Thread({
             runCatching { cacheDir.listFiles { f -> f.name.startsWith("ytdlp_cookies_") }?.forEach { it.delete() } }
+            runCatching { CacheManager.autoTrimIfNeeded(this) }
             runCatching { MediaVisibility.sync(this) }
         }, "aurex-boot-io").apply { isDaemon = true; start() }
         // Tier-aware cold-start warmup:
@@ -40,9 +42,12 @@ class AurexApp : Application() {
         //  - BALANCED: defer 4s so startup & first page render stay silky smooth.
         //  - HIGH: defer 800ms to avoid competing with Frame 1 UI draw.
         if (VideoDl.enabled && !PerfTier.low) {
-            val delayMs = if (PerfTier.balanced) 4_000L else 800L
+            val delayMs = if (PerfTier.balanced) 4_500L else 1_200L
             Handler(Looper.getMainLooper()).postDelayed({
-                if (VideoDl.enabled && !PerfTier.low) YtDlpEngine.warmUpAsync(this)
+                val netAware = getSharedPreferences("liquid", MODE_PRIVATE).getBoolean("networkAware", true)
+                if (VideoDl.enabled && !PerfTier.low && NetworkAdvisor.shouldPrefetch(this, netAware)) {
+                    YtDlpEngine.warmUpAsync(this)
+                }
             }, delayMs)
         }
     }

@@ -9,7 +9,6 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.AudioManager
-import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
 import android.os.Looper
@@ -21,12 +20,12 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.animation.SizeTransform
 import android.view.SurfaceView
-import android.view.TextureView
 import android.view.PixelCopy
 import android.graphics.Bitmap
 import androidx.compose.animation.core.Animatable
@@ -57,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -101,8 +101,6 @@ import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -119,6 +117,7 @@ class PlayerActivity : ComponentActivity() {
     private var mediaSession: MediaSession? = null
     /** Compose follows a player swap (seamless quality switch) through this. */
     private val playerRef = mutableStateOf<ExoPlayer?>(null)
+    private var activeSurfaceView: SurfaceView? = null
     private lateinit var playerListener: Player.Listener
     private var hiResLoad = false
     private var hiResBytes = 0
@@ -190,6 +189,25 @@ class PlayerActivity : ComponentActivity() {
     private var externalContentSize = 0L
     /** True until the orientation was matched to the video (portrait video -> portrait screen, landscape -> landscape). */
     private var needOrient = true
+    private var autoLandscape = true
+    private val extSubCues = mutableStateOf<List<Subtitles.Cue>>(emptyList())
+    private val extSubName = mutableStateOf("")
+    private val subPickerLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@registerForActivityResult
+        Thread {
+            val parsed = runCatching { Subtitles.parseUri(this, uri) }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (parsed != null && parsed.second.isNotEmpty()) {
+                    extSubName.value = parsed.first
+                    extSubCues.value = parsed.second
+                    Toast.makeText(this, AppLang.translate("Subtitles loaded"), Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, AppLang.translate("Unsupported subtitle file"), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
 
     @Suppress("DEPRECATION")
     private fun noTransition() {
@@ -202,6 +220,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun orientFor(portrait: Boolean) {
+        if (!autoLandscape && !portrait) return
         requestedOrientation = if (portrait) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     }
@@ -499,6 +518,7 @@ class PlayerActivity : ComponentActivity() {
         applySystemBars()
 
         val isExternalAction = intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND
+        if (isExternalAction) BrowserState.onExternalPlayerStarting()
         val extUri = if (isExternalAction) extractExternalUri(intent) else null
         val rawUrl = if (isExternalAction) extUri?.toString() else intent.getStringExtra("url")
         val url = rawUrl?.trim()
@@ -514,11 +534,14 @@ class PlayerActivity : ComponentActivity() {
 
         // Quality switched from the in-page / inline player: open in the SAME orientation the screen has right now
         // (landscape stays landscape, portrait stays portrait) and do not re-match it to the video's shape afterwards.
+        autoLandscape = getSharedPreferences("liquid", Context.MODE_PRIVATE).getBoolean("autoLandscape", true)
         val keepOrient = !isExternalAction && intent.getBooleanExtra("keepOrient", false)
         if (keepOrient) {
-            orientFor(portrait = !intent.getBooleanExtra("landscape", false))
+            val wantPortrait = !intent.getBooleanExtra("landscape", false)
+            requestedOrientation = if (wantPortrait) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             needOrient = false
-        } else if (!isExternalAction && intent.getBooleanExtra("landscape", false)) {
+        } else if (!isExternalAction && autoLandscape && intent.getBooleanExtra("landscape", false)) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
         isLocal = (!isExternalAction && intent.getBooleanExtra("local", false)) || scheme == "file" || scheme == "content"
@@ -544,7 +567,7 @@ class PlayerActivity : ComponentActivity() {
         val origin = if (!uri.scheme.isNullOrBlank() && !uri.host.isNullOrBlank())
             "${uri.scheme}://${uri.host}/" else ""
         userAgent = (if (isExternalAction) null else intent.getStringExtra("ua")?.takeIf { it.isNotBlank() })
-            ?: runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: runCatching { sanitizeChromeUa(WebSettings.getDefaultUserAgent(this)) }.getOrNull()?.takeIf { it.isNotBlank() }
         referer = ((if (isExternalAction) null else intent.getStringExtra("referer")?.takeIf { it.isNotBlank() }) ?: origin).takeIf { it.isNotBlank() }
         cookie = if (isLocal) null else siteCookie(url)
             ?.takeIf { it.isNotBlank() }
@@ -554,6 +577,10 @@ class PlayerActivity : ComponentActivity() {
         // 403 / "container unsupported", so the page itself is resolved to proper stream links.
         val host = uri.host.orEmpty()
         wantHeight = intent.getIntExtra("height", 0)
+        if (wantHeight <= 0 && !isLocal) {
+            val savedQ = SiteQualityPrefs.preferredFor(this, pageUrl ?: url)
+            if (savedQ > 0) wantHeight = savedQ
+        }
         val cdn = host.endsWith("googlevideo.com") || host.contains("youtube") || url.startsWith("blob:") || wantHeight > 0
         // A blob: / MSE player (ok.ru, many embed sites) has no link a player can open: the page itself is handed to
         // the engine, whose generic extractor finds the real stream (the same way "Save page" does).
@@ -751,12 +778,32 @@ class PlayerActivity : ComponentActivity() {
                     isLocal = isLocal,
                     choices = choices.value,
                     choiceIndex = choiceIndex.intValue,
-                    onChoice = { userPickedQuality = true; selectChoice(it, player.currentPosition, instant = true) },
+                    onChoice = { idx ->
+                        userPickedQuality = true
+                        choices.value.getOrNull(idx)?.let { picked ->
+                            val pickedTier = if (picked.height > 0) DeviceCaps.tier(picked) else 0
+                            SiteQualityPrefs.setForHost(this@PlayerActivity, pageUrl ?: url, pickedTier)
+                        }
+                        selectChoice(idx, player.currentPosition, instant = true)
+                    },
                     switching = qualitySwitching.value,
                     onRetry = { retry() },
                     onClose = { finish() },
                     onPip = { enterPip() },
-                    onDownload = { download() }
+                    onDownload = { download() },
+                    onSurfaceReady = { activeSurfaceView = it },
+                    extSubCues = extSubCues.value,
+                    extSubName = extSubName.value,
+                    onPickSubFile = {
+                        runCatching {
+                            subPickerLauncher.launch(arrayOf("application/x-subrip", "text/vtt", "text/plain", "*/*"))
+                        }
+                    },
+                    onClearExtSub = {
+                        extSubCues.value = emptyList()
+                        extSubName.value = ""
+                    },
+                    sponsorBlockEnabled = SponsorBlock.isEnabled(this@PlayerActivity)
                 )
             }
         }
@@ -766,10 +813,14 @@ class PlayerActivity : ComponentActivity() {
         else prefs.getLong(posKey, 0L)
         val localFile = if (isLocal) FragFix.localFile(url) else null
         if (localFile != null) {
+            val safeResume = if (resume > 0L) {
+                val localDur = MediaTools.probe(localFile)?.durationMs ?: 0L
+                if (localDur > 5_000L && resume >= localDur - 3_000L) 0L else resume
+            } else 0L
             // A downloaded file is already on the phone: it starts at once, nothing is prepared or rewritten first.
             // HLS downloads have no seek index; it is read from the file's fragment headers in memory (a few ms), so
             // seeking and the duration work like in VLC / MX - for every codec, and the file itself is never touched.
-            if (FragFix.needsFix(localFile)) playIndexed(localFile, resume) else playDirect(resume)
+            if (FragFix.needsFix(localFile)) playIndexed(localFile, safeResume) else playDirect(safeResume)
         } else if (canResolve && cdn) startResolve(resume) else playDirect(resume)
         runCatching { setPictureInPictureParams(buildPipParams()) }
     }
@@ -784,12 +835,18 @@ class PlayerActivity : ComponentActivity() {
      * (see [ChunkedDataSource]) so it never throttles a 2K / 4K stream; every other host is untouched.
      */
     private fun dataFactory(h: Map<String, String>): androidx.media3.datasource.DefaultDataSource.Factory {
+        if (isLocal && h.isEmpty()) return androidx.media3.datasource.DefaultDataSource.Factory(this)
         val http = httpFactory(h)
         return androidx.media3.datasource.DefaultDataSource.Factory(
             this,
             androidx.media3.datasource.DataSource.Factory { ChunkedDataSource(http.createDataSource(), http) }
         )
     }
+
+    private fun localExtractorsFactory(): ExtractorsFactory =
+        androidx.media3.extractor.DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setConstantBitrateSeekingAlwaysEnabled(true)
 
     private fun kindMime(u: String): String? = when (mediaKind(u)) {
         "HLS" -> MimeTypes.APPLICATION_M3U8
@@ -805,7 +862,13 @@ class PlayerActivity : ComponentActivity() {
         val vItem = MediaItem.Builder().setUri(videoUrl).apply {
             (kindMime(videoUrl) ?: forceMime ?: if (forceHls) MimeTypes.APPLICATION_M3U8 else null)?.let { setMimeType(it) }
         }.build()
-        val vSrc = DefaultMediaSourceFactory(dataFactory(vHeaders))
+        val isLocalUri = isLocal || videoUrl.startsWith("file:", true) || videoUrl.startsWith("content:", true)
+        val vFactory = if (isLocalUri) {
+            DefaultMediaSourceFactory(androidx.media3.datasource.DefaultDataSource.Factory(this), localExtractorsFactory())
+        } else {
+            DefaultMediaSourceFactory(dataFactory(vHeaders))
+        }
+        val vSrc = vFactory
             .setLoadErrorHandlingPolicy(androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy(6))
             .createMediaSource(vItem)
         if (audioUrl == null) return vSrc
@@ -819,13 +882,30 @@ class PlayerActivity : ComponentActivity() {
     /** True from a start at a given position until the first picture: that start must land on the exact frame. */
     private var exactStart = false
 
+    /** Applies global/per-website resolution constraint to adaptive HLS/DASH ExoPlayer tracks. */
+    private fun applyAdaptiveTrackPref(exo: ExoPlayer) {
+        if (isLocal || choices.value.size > 1) return
+        val want = MediaTools.plainHeight(wantHeight)
+        if (want <= 0) return
+        val b = exo.trackSelectionParameters.buildUpon()
+        if (want == SiteQualityPrefs.BEST) {
+            b.clearVideoSizeConstraints()
+            b.setForceHighestSupportedBitrate(true)
+        } else {
+            b.setMaxVideoSize(Int.MAX_VALUE, want)
+            b.setForceHighestSupportedBitrate(true)
+        }
+        exo.trackSelectionParameters = b.build()
+    }
+
     private fun begin(src: MediaSource, startMs: Long) {
         // A quality switch continues at the same second. With CLOSEST_SYNC the new stream snapped to ITS nearest keyframe
         // (seconds away in 4K / 8K), so the progress bar jumped forward / back. EXACT decodes up to the real position.
-        if (startMs > 0L) {
+        if (startMs > 0L && !isLocal) {
             exactStart = true
             player.setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
         }
+        applyAdaptiveTrackPref(player)
         player.setMediaSource(src, startMs.coerceAtLeast(0L))
         if (handoff == 1) handoffParked = startMs.coerceAtLeast(0L)
         player.prepare()
@@ -945,13 +1025,21 @@ class PlayerActivity : ComponentActivity() {
         r.choices.filter { DeviceCaps.tier(it) >= 2160 }.takeIf { it.isNotEmpty() }?.let { warm ->
             Thread { warm.forEach { runCatching { hwDecodes(it); hwDecodes(it, hardwareOnly = false) } } }.start()
         }
-        // A quality picked in the in-app player wins: that height, else the best one below it.
-        // (an HDR pick carries a marker on top of the height: compare the plain height, or it would match "everything")
+        // A quality picked in the in-app player or saved per website wins:
+        //  - BEST -> sharpest stream this phone decodes in hardware (up to 4K)
+        //  - Explicit height -> exact match, else highest below it, else lowest above it
         val want = MediaTools.plainHeight(wantHeight)
-        val wanted = if (want > 0)
-            r.choices.indexOfFirst { DeviceCaps.tier(it) == want }.takeIf { it >= 0 }
-                ?: r.choices.withIndex().filter { DeviceCaps.tier(it.value) in 1..want }.maxByOrNull { DeviceCaps.tier(it.value) }?.index
-        else null
+        val wanted = when {
+            want == SiteQualityPrefs.BEST ->
+                r.choices.indexOfFirst { it.height > 0 && hwDecodes(it) }.takeIf { it >= 0 }
+                    ?: r.choices.indexOfFirst { it.height > 0 && hwDecodes(it, hardwareOnly = false) }.takeIf { it >= 0 }
+                    ?: 0
+            want > 0 ->
+                r.choices.indexOfFirst { DeviceCaps.tier(it) == want }.takeIf { it >= 0 }
+                    ?: r.choices.withIndex().filter { DeviceCaps.tier(it.value) in 1..want }.maxByOrNull { DeviceCaps.tier(it.value) }?.index
+                    ?: r.choices.withIndex().filter { DeviceCaps.tier(it.value) > want }.minByOrNull { DeviceCaps.tier(it.value) }?.index
+            else -> null
+        }
         resolving.value = false
         if (wanted != null) { selectChoice(wanted, startMs); return }
         // Nothing was picked: the list is sharp -> soft, so start with the sharpest stream this phone decodes in hardware.
@@ -1129,12 +1217,6 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun findPlayerView(v: android.view.View): PlayerView? {
-        if (v is PlayerView) return v
-        if (v is android.view.ViewGroup) for (i in 0 until v.childCount) findPlayerView(v.getChildAt(i))?.let { return it }
-        return null
-    }
-
     /** Picture + sound change hands, on the main thread, in one step. */
     private fun swapNow() {
         val sb = standby ?: return
@@ -1153,7 +1235,11 @@ class PlayerActivity : ComponentActivity() {
             old.volume = 0f
             sb.setAudioAttributes(mediaAudioAttributes(), true)      // takes the audio focus over
             player = sb
-            findPlayerView(window.decorView)?.player = sb            // the picture follows in the same step
+            activeSurfaceView?.let { sv ->
+                runCatching { old.clearVideoSurfaceView(sv) }
+                sb.setVideoSurfaceView(sv)
+                sv.tag = sb
+            }
             playerRef.value = sb                                     // ... and the controls
             if (!isLocal) syncNativeSession()
             playUrlState.value = c.video
@@ -1212,7 +1298,13 @@ class PlayerActivity : ComponentActivity() {
                     PerfTier.TIER_BALANCED -> 72 * 1024 * 1024
                     else -> 144 * 1024 * 1024
                 }
-                if (hiResLoad) {
+                if (isLocal) {
+                    // Instant local flash playback: 50ms startup & 100ms scrub with zero buffering spinner!
+                    setBufferDurationsMs(4_000, 16_000, 50, 100)
+                    setBackBuffer(if (PerfTier.low) 3_000 else 8_000, true)
+                    setTargetBufferBytes(stdBufBytes)
+                    setPrioritizeTimeOverSizeThresholds(true)
+                } else if (hiResLoad) {
                     setBufferDurationsMs(15_000, 45_000, 550, 1_800)
                     setBackBuffer(if (PerfTier.low) 3_000 else 6_000, false)
                     setTargetBufferBytes(minOf(hiResBytes, stdBufBytes))
@@ -1245,7 +1337,7 @@ class PlayerActivity : ComponentActivity() {
                 .build()
             setAudioAttributes(mediaAudioAttributes(), handleAudioFocus)
             setHandleAudioBecomingNoisy(true)
-            setWakeMode(C.WAKE_MODE_NETWORK)
+            setWakeMode(if (isLocal) C.WAKE_MODE_LOCAL else C.WAKE_MODE_NETWORK)
         }
     }
 
@@ -1405,6 +1497,18 @@ class PlayerActivity : ComponentActivity() {
                     override fun onSeekTo(pos: Long) {
                         if (::player.isInitialized) { player.seekTo(pos.coerceAtLeast(0L)); syncNativeSession() }
                     }
+                    override fun onFastForward() {
+                        if (::player.isInitialized) {
+                            val d = player.duration
+                            val t = (player.currentPosition + 10_000L).let { if (d != C.TIME_UNSET && d > 0) it.coerceAtMost(d) else it }
+                            player.seekTo(t); syncNativeSession()
+                        }
+                    }
+                    override fun onRewind() {
+                        if (::player.isInitialized) {
+                            player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)); syncNativeSession()
+                        }
+                    }
                     override fun onStop() { if (::player.isInitialized) player.pause() }
                 })
                 isActive = true
@@ -1424,7 +1528,8 @@ class PlayerActivity : ComponentActivity() {
                     .setActions(
                         PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
                             PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-                            PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_STOP
+                            PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_FAST_FORWARD or
+                            PlaybackState.ACTION_REWIND or PlaybackState.ACTION_STOP
                     )
                     .setState(
                         if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
@@ -1662,26 +1767,38 @@ class PlayerActivity : ComponentActivity() {
 // ----------------------------------------------------------------------------------------------
 
 private const val AUTO_HIDE_MS = 3_200L
-private val PLAYER_SPEEDS = listOf(0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f)
+private const val SPEED_STEP = 0.25f
+private const val SPEED_MIN = 0.25f
+private val PLAYER_SPEEDS = listOf(0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
 private val SLEEP_OPTIONS = listOf(0, 5, 10, 15, 30, 45, 60, 90)
-private val BOOST_OPTIONS = listOf(0, 25, 50, 75, 100)
 /**
  * The picture modes the resize button cycles through (one tap = next mode). Only the two that really differ and keep
  * the picture undistorted: Fit (the whole video, bars where needed) and Crop (fills the screen, the edges are cut).
  * "Fill (stretch)" bends the picture, and "Fit width" / "Fit height" always end up the same as Fit or Crop depending
  * on how the phone is held, so they are not offered.
  */
+private const val RESIZE_FIT = 0
+private const val RESIZE_ZOOM = 1
 private val ASPECTS = listOf(
-    "Fit" to AspectRatioFrameLayout.RESIZE_MODE_FIT,
-    "Crop" to AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    "Fit" to RESIZE_FIT,
+    "Crop" to RESIZE_ZOOM
 )
 
-private enum class PlayerPanel { SPEED, QUALITY, AUDIO, SUBS, SLEEP, BOOST, MORE }
+private enum class PlayerPanel { SPEED, QUALITY, AUDIO, SUBS, SLEEP, MORE }
 
 private class TrackOpt(val label: String, val group: Tracks.Group, val index: Int, val selected: Boolean, val sort: Int)
 
-private fun speedLabel(s: Float): String =
-    if (s == s.toInt().toFloat()) "${s.toInt()}x" else "${s}x"
+private fun snapSpeed(s: Float): Float =
+    ((s / SPEED_STEP).roundToInt() * SPEED_STEP).coerceAtLeast(SPEED_MIN)
+
+private fun speedLabel(s: Float): String {
+    val q = (s * 100f).roundToInt()
+    return when {
+        q % 100 == 0 -> "${q / 100}x"
+        q % 10 == 0 -> "${q / 100}.${(q / 10) % 10}x"
+        else -> "${q / 100}.${(q % 100).toString().padStart(2, '0')}x"
+    }
+}
 
 private fun trackOptions(tracks: Tracks, type: Int): List<TrackOpt> {
     val out = ArrayList<TrackOpt>()
@@ -1712,6 +1829,11 @@ private fun trackOptions(tracks: Tracks, type: Int): List<TrackOpt> {
 
 private fun applyTrack(player: Player, type: Int, opt: TrackOpt?) {
     val b = player.trackSelectionParameters.buildUpon()
+    if (type == C.TRACK_TYPE_VIDEO) {
+        // Clear any previous per-website cap so Auto or a higher manual pick takes effect immediately.
+        b.clearVideoSizeConstraints()
+        b.setForceHighestSupportedBitrate(false)
+    }
     if (opt == null) {
         b.clearOverridesOfType(type)
         if (type == C.TRACK_TYPE_TEXT) b.setTrackTypeDisabled(type, true)
@@ -2128,9 +2250,16 @@ internal fun PlayerScreen(
     onDownload: () -> Unit,
     // true from the tap on a quality until the new stream's first picture: spinner at once, last frame dimmed, no jitter
     switching: Boolean = false,
-    // overlay = drawn over the page's own <video> (WebVideoPlayer): transparent, no PlayerView, fit / zoom go to the page
+    // overlay = drawn over the page's own <video> (WebVideoPlayer): transparent, no SurfaceView, fit / zoom go to the page
     overlay: Boolean = false,
-    onFit: ((Int, Float) -> Unit)? = null
+    onFit: ((Int, Float) -> Unit)? = null,
+    onSurfaceReady: ((SurfaceView?) -> Unit)? = null,
+    extSubCues: List<Subtitles.Cue> = emptyList(),
+    extSubName: String = "",
+    onPickSubFile: (() -> Unit)? = null,
+    onClearExtSub: (() -> Unit)? = null,
+    sponsorBlockEnabled: Boolean = true,
+    externalSkipEvent: InlineSkipEvent? = null
 ) {
     // A seamless quality switch hands the screen to another ExoPlayer: every handler / loop below reads the current one.
     @Suppress("NAME_SHADOWING")
@@ -2192,7 +2321,6 @@ internal fun PlayerScreen(
     val aspectIndex = if (screenLandscape) aspectLand else aspectPort
     var sleepMinutes by remember { mutableIntStateOf(0) }
     var panel by remember { mutableStateOf<PlayerPanel?>(null) }
-    var audioBoostPct by remember { mutableIntStateOf(0) }
     var nightMode by remember { mutableStateOf(aspectPrefs.getBoolean("playerNightMode", false)) }
     var showRemaining by remember { mutableStateOf(false) }
     var dblTapSide by remember { mutableIntStateOf(0) } // -1 left, +1 right, 0 hidden
@@ -2206,22 +2334,6 @@ internal fun PlayerScreen(
         dblTapAccSec = 0
     }
 
-    // Hardware Audio Boost (100% -> 200%) cleanly attached to ExoPlayer's audio session
-    DisposableEffect(player, audioBoostPct) {
-        val exo = player as? ExoPlayer
-        val sid = exo?.audioSessionId ?: 0
-        val enhancer = if (audioBoostPct > 0 && sid > 0 && !overlay) {
-            runCatching {
-                LoudnessEnhancer(sid).apply {
-                    setTargetGain(audioBoostPct * 15) // up to +1500 mB (+15 dB)
-                    enabled = true
-                }
-            }.getOrNull()
-        } else null
-        onDispose {
-            runCatching { enhancer?.enabled = false; enhancer?.release() }
-        }
-    }
     // The picture the in-app player showed when it handed over to this one (a quality switch such as 4K): it stays on
     // screen until the new stream renders its first frame, so the swap never shows a black screen ('player opens again').
     val bridge = remember { if (overlay) null else PlayerSync.takeBridge() }
@@ -2239,6 +2351,19 @@ internal fun PlayerScreen(
     LaunchedEffect(resolveError) { if (resolveError != null) bridgeUp = false }
     var tracks by remember { mutableStateOf(player.currentTracks) }
     var videoH by remember { mutableIntStateOf(player.videoSize.height) }
+    var subtitleLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var extSubLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var subOffsetMs by remember { mutableLongStateOf(0L) }
+    var subSizeIdx by remember { mutableIntStateOf(Subtitles.textSizeIdx(context)) }
+    var subColorIdx by remember { mutableIntStateOf(Subtitles.colorIdx(context)) }
+    var subBgIdx by remember { mutableIntStateOf(Subtitles.bgIdx(context)) }
+    val sbCfg = remember(SponsorBlock.version, sponsorBlockEnabled) {
+        SponsorBlock.config(context).let { if (sponsorBlockEnabled) it else it.copy(enabled = false) }
+    }
+    var sbSegments by remember(pageUrl, sbCfg.enabled) { mutableStateOf<List<SponsorBlock.Segment>>(emptyList()) }
+    val sbSkipped = remember(pageUrl) { HashSet<Int>() }
+    var sbManualSeg by remember(pageUrl) { mutableStateOf<SponsorBlock.Segment?>(null) }
+    var sbUndoSeg by remember(pageUrl) { mutableStateOf<SponsorBlock.Segment?>(null) }
     var videoW by remember { mutableIntStateOf(player.videoSize.width) }
     var lastTouchAt by remember { mutableLongStateOf(SystemClock.uptimeMillis()) }
     fun touch() { lastTouchAt = SystemClock.uptimeMillis() }
@@ -2259,6 +2384,9 @@ internal fun PlayerScreen(
                 if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED && !timeline.isEmpty) error = null
             }
             override fun onVideoSizeChanged(v: androidx.media3.common.VideoSize) { videoH = v.height; videoW = v.width }
+            override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
+                subtitleLines = cueGroup.cues.mapNotNull { it.text?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            }
             override fun onRenderedFirstFrame() { bridgeUp = false }
             override fun onPlayerError(e: PlaybackException) {
                 buffering = false
@@ -2296,7 +2424,20 @@ internal fun PlayerScreen(
         delay(sleepMinutes * 60_000L)
         player.pause(); hud = "Sleep timer - paused"; sleepMinutes = 0
     }
-    LaunchedEffect(hud) { if (hud != null) { delay(900); hud = null } }
+    LaunchedEffect(hud) {
+        val h = hud ?: return@LaunchedEffect
+        val ms = if (h.startsWith("Skipped") || h.startsWith("Undo")) 2_400L else 1_100L
+        delay(ms)
+        hud = null
+    }
+    LaunchedEffect(externalSkipEvent?.id) {
+        val ev = externalSkipEvent ?: return@LaunchedEffect
+        if (android.os.SystemClock.uptimeMillis() - ev.id > 5_000L) return@LaunchedEffect
+        Haptics.fire(hostView, Hx.TICK)
+        if (ev.showToast) hud = "Skipped ${ev.label}"
+        val sec = ev.backToMs / 1000.0
+        sbUndoSeg = SponsorBlock.Segment(sec, sec + 1.0, "sponsor")
+    }
     LaunchedEffect(unlockVisible) { if (unlockVisible) { delay(2500); unlockVisible = false } }
     LaunchedEffect(controlsVisible, isPlaying, locked, buffering, error, dragging, panel) {
         if (!controlsVisible || locked || !isPlaying || buffering || error != null || dragging || panel != null) return@LaunchedEffect
@@ -2354,10 +2495,74 @@ internal fun PlayerScreen(
             delay(250)
         }
     }
+    LaunchedEffect(extSubName, extSubCues) { subOffsetMs = 0L }
+    // Lightweight 120ms ticker ONLY when an external SRT / VTT file is loaded (0 overhead otherwise!)
+    LaunchedEffect(extSubCues, subOffsetMs, isPlaying) {
+        if (extSubCues.isEmpty()) {
+            extSubLines = emptyList()
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            extSubLines = Subtitles.activeLinesAt(extSubCues, player.currentPosition.coerceAtLeast(0L), subOffsetMs)
+            delay(if (isPlaying) 120L else 400L)
+        }
+    }
+    // SponsorBlock for BOTH standalone PlayerActivity AND in-app fullscreen InlinePlayer (colored seekbar + pills)
+    LaunchedEffect(pageUrl, playUrl, sbCfg) {
+        if (!sbCfg.enabled) {
+            sbSegments = emptyList()
+            sbManualSeg = null
+            sbUndoSeg = null
+            return@LaunchedEffect
+        }
+        val vid = YtThumb.idOf(pageUrl) ?: YtThumb.idOf(playUrl)
+            ?: run { sbSegments = emptyList(); return@LaunchedEffect }
+        SponsorBlock.fetch(context, vid) { segs -> sbSegments = segs }
+    }
+    LaunchedEffect(sbUndoSeg) {
+        if (sbUndoSeg != null) {
+            delay(4_500L)
+            sbUndoSeg = null
+        }
+    }
+    LaunchedEffect(sbSegments, isPlaying, overlay, sbCfg) {
+        if (sbSegments.isEmpty() || !isPlaying) {
+            sbManualSeg = null
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            val posMs = player.currentPosition
+            var foundManual: SponsorBlock.Segment? = null
+            for (i in sbSegments.indices) {
+                val seg = sbSegments[i]
+                if (seg.action == SbAction.SHOW || seg.action == SbAction.OFF) continue
+                if (posMs in seg.startMs until (seg.endMs - 350L)) {
+                    if (seg.action == SbAction.SKIP && !overlay) {
+                        if (sbCfg.skipOnce && i in sbSkipped) continue
+                        sbSkipped.add(i)
+                        val savedSec = ((seg.endMs - posMs).coerceAtLeast(0L)) / 1000.0
+                        player.seekTo(seg.endMs)
+                        SponsorBlock.recordSkip(context, savedSec)
+                        Haptics.fire(hostView, Hx.TICK)
+                        if (sbCfg.showToast) hud = "Skipped ${seg.label()}"
+                        sbUndoSeg = seg
+                        sbManualSeg = null
+                        break
+                    } else if (seg.action == SbAction.MANUAL) {
+                        foundManual = seg
+                        break
+                    }
+                }
+            }
+            sbManualSeg = foundManual
+            delay(300L)
+        }
+    }
     val videoOpts = remember(tracks) { trackOptions(tracks, C.TRACK_TYPE_VIDEO) }
     val audioOpts = remember(tracks) { trackOptions(tracks, C.TRACK_TYPE_AUDIO) }
     val textOpts = remember(tracks) { trackOptions(tracks, C.TRACK_TYPE_TEXT) }
-    val subsOff = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) || textOpts.none { it.selected }
+    val embeddedSubsOff = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) || textOpts.none { it.selected }
+    val subsOff = extSubCues.isEmpty() && embeddedSubsOff
     val curChoice = choices.getOrNull(choiceIndex)
     val qualityLabel = when {
         choices.size > 1 && curChoice != null ->
@@ -2397,15 +2602,9 @@ internal fun PlayerScreen(
 
     LaunchedEffect(aspectIndex, zoom) { if (overlay) onFit?.invoke(aspectIndex, zoom) }
 
-    val fitMode = ASPECTS[aspectIndex].second == AspectRatioFrameLayout.RESIZE_MODE_FIT
-    // Dedicated live GPU Liquid Glass backdrop for BOTH PlayerActivity & InlinePlayer:
-    //  - Never reuses WebView's software `pageBackdrop` (Chromium paints <video> solid black on software Canvas!).
-    //  - Standalone PlayerActivity: async PixelCopy from Video SurfaceView (zero UI feedback, 5 Hz live while a
-    //    floating window is open so moving video refracts continuously through the Liquid Glass!).
-    //  - InlinePlayer (WebView <video>): clean async PixelCopy from Activity.window while controls are up and no
-    //    floating panel is drawn (zero feedback loop) so the real playing video refracts vividly from Frame 0!
+    val fitMode = ASPECTS[aspectIndex].second == RESIZE_FIT
     val ownedPlayerBackdrop = remember { GlassBackdrop() }
-    var playerViewRef by remember { mutableStateOf<PlayerView?>(null) }
+    var videoSurfaceRef by remember { mutableStateOf<SurfaceView?>(null) }
     val copyHandler = remember { Handler(Looper.getMainLooper()) }
     val copyLoc = remember { IntArray(2) }
     val copyPool = remember { arrayOfNulls<Bitmap>(2) }
@@ -2425,9 +2624,8 @@ internal fun PlayerScreen(
     fun requestVideoGlassFrame() {
         if (copyInFlight || PerfTier.low || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         if (!overlay) {
-            val pv = playerViewRef
-            val vs = pv?.videoSurfaceView
-            if (vs is SurfaceView && vs.holder.surface.isValid && vs.width > 16 && vs.height > 16) {
+            val vs = videoSurfaceRef
+            if (vs != null && vs.holder.surface.isValid && vs.width > 16 && vs.height > 16) {
                 runCatching {
                     val aspect = vs.width.toFloat() / vs.height.toFloat().coerceAtLeast(1f)
                     val bw = if (aspect >= 1f) 200 else (200f * aspect).roundToInt().coerceIn(80, 200)
@@ -2453,19 +2651,6 @@ internal fun PlayerScreen(
                         }
                     }, copyHandler)
                 }.onFailure { copyInFlight = false }
-            } else if (vs is TextureView && vs.isAvailable && vs.width > 16 && vs.height > 16) {
-                runCatching {
-                    val aspect = vs.width.toFloat() / vs.height.toFloat().coerceAtLeast(1f)
-                    val bw = if (aspect >= 1f) 200 else (200f * aspect).roundToInt().coerceIn(80, 200)
-                    val bh = if (aspect >= 1f) (200f / aspect).roundToInt().coerceIn(80, 200) else 200
-                    val bmp = vs.getBitmap(bw, bh) ?: return
-                    vs.getLocationInWindow(copyLoc)
-                    val bounds = androidx.compose.ui.geometry.Rect(
-                        copyLoc[0].toFloat(), copyLoc[1].toFloat(),
-                        (copyLoc[0] + vs.width).toFloat(), (copyLoc[1] + vs.height).toFloat()
-                    )
-                    ownedPlayerBackdrop.setCustomFrame(bmp, bounds)
-                }
             }
         } else {
             val win = activity?.window ?: return
@@ -2578,31 +2763,96 @@ internal fun PlayerScreen(
             shiftPx = (srcCenterY - mine).coerceIn(-it.size.height * 0.1f, it.size.height * 0.1f)
         }
     }.then(if (overlay) Modifier else Modifier.background(Color.Black))) {
-        if (!overlay) AndroidView(
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    playerViewRef = this
-                    this.player = player
-                    useController = false
-                    // the last picture stays until the new stream shows its first one (no black flash on a quality switch)
-                    setKeepContentOnPlayerReset(true)
-                    setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                    subtitleView?.setUserDefaultStyle()
-                    subtitleView?.setUserDefaultTextSize()
+        if (!overlay) {
+            DisposableEffect(Unit) {
+                onDispose {
+                    val sv = videoSurfaceRef
+                    if (sv != null) {
+                        runCatching { (sv.tag as? Player)?.clearVideoSurfaceView(sv) }
+                        sv.tag = null
+                    }
+                    videoSurfaceRef = null
+                    onSurfaceReady?.invoke(null)
                 }
-            },
-            modifier = Modifier.fillMaxSize().graphicsLayer {
-                scaleX = zoom; scaleY = zoom
-                translationY = shownShift
-            },
-            update = { v -> playerViewRef = v; v.player = player; v.useController = false; v.resizeMode = ASPECTS[aspectIndex].second }
-        )
+            }
+            BoxWithConstraints(
+                Modifier
+                    .fillMaxSize()
+                    .clipToBounds(),
+                contentAlignment = Alignment.Center
+            ) {
+                val surfaceModifier = if (videoW > 0 && videoH > 0 && maxWidth > 0.dp && maxHeight > 0.dp) {
+                    val vAr = videoW.toFloat() / videoH.toFloat()
+                    val sAr = maxWidth.value / maxHeight.value
+                    val (tw, th) = if (fitMode) {
+                        if (vAr > sAr) maxWidth to (maxWidth / vAr) else (maxHeight * vAr) to maxHeight
+                    } else {
+                        if (vAr > sAr) (maxHeight * vAr) to maxHeight else maxWidth to (maxWidth / vAr)
+                    }
+                    Modifier.requiredSize(tw, th)
+                } else {
+                    Modifier.fillMaxSize()
+                }
+                AndroidView(
+                    factory = { ctx ->
+                        SurfaceView(ctx).apply {
+                            videoSurfaceRef = this
+                            onSurfaceReady?.invoke(this)
+                            player.setVideoSurfaceView(this)
+                            tag = player
+                        }
+                    },
+                    modifier = surfaceModifier.graphicsLayer {
+                        scaleX = zoom; scaleY = zoom
+                        translationY = shownShift
+                    },
+                    update = { sv ->
+                        videoSurfaceRef = sv
+                        onSurfaceReady?.invoke(sv)
+                        if (sv.tag !== player) {
+                            runCatching { (sv.tag as? Player)?.clearVideoSurfaceView(sv) }
+                            player.setVideoSurfaceView(sv)
+                            sv.tag = player
+                        }
+                    }
+                )
+            }
+            val shownSubLines = if (extSubCues.isNotEmpty()) extSubLines else if (!embeddedSubsOff) subtitleLines else emptyList()
+            if (shownSubLines.isNotEmpty()) {
+                val subBgA = Subtitles.bgAlpha(subBgIdx)
+                val subTextColor = Subtitles.textColor(subColorIdx)
+                val subSp = Subtitles.fontSizeSp(subSizeIdx).sp
+                Column(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 24.dp, vertical = if (barsVisible) 92.dp else 28.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    shownSubLines.forEach { line ->
+                        Text(
+                            line,
+                            color = subTextColor,
+                            fontSize = subSp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .then(
+                                    if (subBgA > 0f) Modifier.background(Color.Black.copy(alpha = subBgA), RoundedCornerShape(8.dp))
+                                    else Modifier
+                                )
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
 
         if (!overlay && bridgeUp && bridgeImage != null) Image(
             bitmap = bridgeImage,
             contentDescription = null,
-            contentScale = if (ASPECTS[aspectIndex].second == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) ContentScale.Crop else ContentScale.Fit,
+            contentScale = if (ASPECTS[aspectIndex].second == RESIZE_ZOOM) ContentScale.Crop else ContentScale.Fit,
             modifier = Modifier.fillMaxSize().background(Color.Black).graphicsLayer {
                 scaleX = zoom; scaleY = zoom
                 translationY = shownShift
@@ -2723,12 +2973,19 @@ internal fun PlayerScreen(
                 enter = fadeIn(tween(120)) + scaleIn(spring(dampingRatio = 0.66f, stiffness = 520f), initialScale = 0.84f),
                 exit = fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.90f)
             ) {
-                Box(
+                val hudText = hud.orEmpty()
+                val isSbHud = hudText.startsWith("Skipped") || hudText.startsWith("Undo")
+                Row(
                     Modifier
                         .liquidGlass(Capsule, 1.15f, 0.02f, reactive = false)
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .padding(horizontal = 15.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(hud.orEmpty(), color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    if (isSbHud) {
+                        Box(Modifier.size(8.dp).background(Color(0xFF00D400), CircleShape))
+                    }
+                    Text(hudText, color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
 
@@ -2846,7 +3103,7 @@ internal fun PlayerScreen(
                                 Icon(AppleIcons.Lock, "Lock screen", tint = Color.White, modifier = Modifier.size(17.5.dp))
                             }
                         }
-                        val moreLit = panel == PlayerPanel.MORE || sleepMinutes > 0 || audioBoostPct > 0 || nightMode
+                        val moreLit = panel == PlayerPanel.MORE || panel == PlayerPanel.SUBS || sleepMinutes > 0 || nightMode || !subsOff
                         GlowPress(
                             onClick = { panel = if (panel == PlayerPanel.MORE) null else PlayerPanel.MORE },
                             shape = CircleShape,
@@ -2898,12 +3155,23 @@ internal fun PlayerScreen(
                             style = androidx.compose.ui.text.TextStyle(fontFeatureSettings = "tnum"),
                             maxLines = 1
                         )
+                        val sliderSbSegments = remember(sbSegments, duration, sbCfg.showSeekbar) {
+                            if (!sbCfg.showSeekbar || sbSegments.isEmpty() || duration <= 0L) emptyList()
+                            else sbSegments.map { seg ->
+                                Triple(
+                                    (seg.startMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f),
+                                    (seg.endMs.toFloat() / duration.toFloat()).coerceIn(0f, 1f),
+                                    Color(seg.colorArgb)
+                                )
+                            }
+                        }
                         GlassSlider(
                             value = if (duration > 0L) position.toFloat().coerceIn(0f, duration.toFloat()) else 0f,
                             onValueChange = { if (duration > 0L) { dragging = true; position = it.toLong() }; touch() },
                             modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
                             valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
                             bufferedFraction = if (duration > 0) (bufferedPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+                            segments = sliderSbSegments,
                             onValueChangeFinished = { player.seekTo(position); dragging = false }
                         )
                         val durDisplay = when {
@@ -2927,7 +3195,7 @@ internal fun PlayerScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        PlayerChip(speedLabel(speed), AppleIcons.Speed, speed != 1f) {
+                        PlayerChip(speedLabel(speed), AppleIcons.Speed, abs(speed - 1f) > 0.01f) {
                             panel = if (panel == PlayerPanel.SPEED) null else PlayerPanel.SPEED
                         }
                         if (!isLocal) {
@@ -2946,11 +3214,56 @@ internal fun PlayerScreen(
                                 panel = if (panel == PlayerPanel.AUDIO) null else PlayerPanel.AUDIO
                             }
                         }
-                        if (textOpts.isNotEmpty()) {
-                            PlayerGlassOrb(AppleIcons.ClosedCaption, "Subtitles", !subsOff || panel == PlayerPanel.SUBS, size = 34.dp, iconSize = 17.dp) {
-                                panel = if (panel == PlayerPanel.SUBS) null else PlayerPanel.SUBS
+                    }
+                }
+            }
+
+            // ---- SponsorBlock Floating Pill (Manual Skip OR 4.5s Undo Skip) ----
+            val activeSbManual = sbManualSeg
+            val activeSbUndo = if (activeSbManual == null) sbUndoSeg else null
+            AnimatedVisibility(
+                visible = !pipMode && !locked && (activeSbManual != null || activeSbUndo != null),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = PlayerEdge, bottom = if (barsVisible) 80.dp else 22.dp),
+                enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.90f),
+                exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.92f)
+            ) {
+                val seg = activeSbManual ?: activeSbUndo
+                if (seg != null) {
+                    val isManualPill = activeSbManual != null
+                    val dotC = Color(seg.colorArgb)
+                    Row(
+                        Modifier
+                            .clip(Capsule)
+                            .background(Color(0xD810131C), Capsule)
+                            .border(1.dp, dotC.copy(alpha = 0.65f), Capsule)
+                            .clickableHaptic(kind = Hx.TAP) {
+                                if (isManualPill) {
+                                    val savedSec = ((seg.endMs - player.currentPosition).coerceAtLeast(0L)) / 1000.0
+                                    player.seekTo(seg.endMs)
+                                    SponsorBlock.recordSkip(context, savedSec)
+                                    sbManualSeg = null
+                                    if (sbCfg.showToast) hud = "Skipped ${seg.label()}"
+                                } else {
+                                    player.seekTo(seg.startMs)
+                                    sbUndoSeg = null
+                                    hud = "Undo skip"
+                                }
                             }
-                        }
+                            .padding(horizontal = 13.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Box(Modifier.size(8.dp).background(dotC, CircleShape))
+                        Text(
+                            if (isManualPill) "Skip ${seg.label()}" else "Undo ${seg.label()}",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
                     }
                 }
             }
@@ -2983,7 +3296,7 @@ internal fun PlayerScreen(
             }
             val shownPanel = panel ?: lastPanel
             val panelOpen = panel != null
-            val fromTop = shownPanel == PlayerPanel.MORE || shownPanel == PlayerPanel.SLEEP || shownPanel == PlayerPanel.BOOST
+            val fromTop = shownPanel == PlayerPanel.MORE || shownPanel == PlayerPanel.SLEEP || shownPanel == PlayerPanel.SUBS
             val endMargin = if (screenLandscape) PlayerEdge else FloatingPopoverMargin
 
             if (shownPanel != null) {
@@ -3047,7 +3360,13 @@ internal fun PlayerScreen(
                                                                 tag = playerQualityTag(lbl),
                                                                 selected = isSel,
                                                                 modifier = Modifier.weight(1f)
-                                                            ) { applyTrack(player, C.TRACK_TYPE_VIDEO, o); panel = null }
+                                                            ) {
+                                                                if (!isLocal) {
+                                                                    SiteQualityPrefs.setForHost(context, pageUrl ?: playUrl, o?.sort ?: 0)
+                                                                }
+                                                                applyTrack(player, C.TRACK_TYPE_VIDEO, o)
+                                                                panel = null
+                                                            }
                                                         }
                                                         if (pair.size == 1) Spacer(Modifier.weight(1f))
                                                     }
@@ -3057,21 +3376,108 @@ internal fun PlayerScreen(
                                     }
                                 }
                                 PlayerPanel.SPEED -> {
-                                    PlayerSheetHeader("Playback speed", "Current · ${speedLabel(speed)}", AppleIcons.Speed, onClose = { panel = null })
+                                    val accent = LocalGlassStyle.current.accent
+                                    val canDec = speed > SPEED_MIN + 0.01f
+                                    fun applySpeed(target: Float, closeAfter: Boolean = false) {
+                                        val next = snapSpeed(target)
+                                        speed = next
+                                        runCatching { player.setPlaybackSpeed(next) }
+                                        touch()
+                                        if (closeAfter) panel = null
+                                    }
+                                    PlayerSheetHeader("Playback speed", "Step ±0.25x · ${speedLabel(speed)}", AppleIcons.Speed, onClose = { panel = null })
                                     Column(
-                                        Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                        Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
+                                        // Fine stepper row: [- 0.25x]  [ Current Speed (tap to reset 1x) ]  [+ 0.25x]
+                                        PlayerStaggerRow(0) {
+                                            Row(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .glassTile(RoundedCornerShape(14.dp), 0.13f)
+                                                    .padding(4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                GlowPress(
+                                                    onClick = {
+                                                        Haptics.fire(hostView, Hx.TICK)
+                                                        applySpeed(speed - SPEED_STEP)
+                                                    },
+                                                    enabled = canDec,
+                                                    haptic = false,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier
+                                                        .size(34.dp)
+                                                        .graphicsLayer { alpha = if (canDec) 1f else 0.34f }
+                                                        .glassTile(RoundedCornerShape(10.dp), 0.18f)
+                                                ) {
+                                                    Icon(AppleIcons.Remove, "Decrease speed by 0.25x", tint = Color.White, modifier = Modifier.size(16.dp))
+                                                }
+                                                GlowPress(
+                                                    onClick = {
+                                                        Haptics.fire(hostView, Hx.TAP)
+                                                        applySpeed(1f)
+                                                    },
+                                                    enabled = abs(speed - 1f) > 0.01f,
+                                                    haptic = false,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier.weight(1f).height(34.dp)
+                                                ) {
+                                                    AnimatedContent(
+                                                        targetState = speedLabel(speed),
+                                                        transitionSpec = {
+                                                            (fadeIn(tween(110)) + scaleIn(initialScale = 0.88f)) togetherWith
+                                                                (fadeOut(tween(80)) + scaleOut(targetScale = 0.90f))
+                                                        },
+                                                        label = "speedStepperVal"
+                                                    ) { lbl ->
+                                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                            Text(
+                                                                lbl,
+                                                                color = if (abs(speed - 1f) > 0.01f) accent else Color.White,
+                                                                fontSize = 14.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                maxLines = 1
+                                                            )
+                                                            if (abs(speed - 1f) > 0.01f) {
+                                                                Text(
+                                                                    "Tap for 1x",
+                                                                    color = TextSecondary,
+                                                                    fontSize = 8.5.sp,
+                                                                    maxLines = 1
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                GlowPress(
+                                                    onClick = {
+                                                        Haptics.fire(hostView, Hx.TICK)
+                                                        applySpeed(speed + SPEED_STEP)
+                                                    },
+                                                    haptic = false,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier
+                                                        .size(34.dp)
+                                                        .glassTile(RoundedCornerShape(10.dp), 0.18f)
+                                                ) {
+                                                    Icon(AppleIcons.Add, "Increase speed by 0.25x", tint = Color.White, modifier = Modifier.size(16.dp))
+                                                }
+                                            }
+                                        }
+                                        // Most usable presets (6 clean chips in 3 compact rows, zero scrolling)
                                         PLAYER_SPEEDS.chunked(2).forEachIndexed { rIdx, pair ->
-                                            PlayerStaggerRow(rIdx) {
+                                            PlayerStaggerRow(rIdx + 1) {
                                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                                     pair.forEach { v ->
                                                         PlayerOptionChip(
                                                             label = speedLabel(v),
                                                             tag = if (v == 1f) "Normal" else "",
-                                                            selected = speed == v,
+                                                            selected = abs(speed - v) < 0.01f,
                                                             modifier = Modifier.weight(1f)
-                                                        ) { speed = v; player.setPlaybackSpeed(v); panel = null }
+                                                        ) { applySpeed(v, closeAfter = true) }
                                                     }
                                                     if (pair.size == 1) Spacer(Modifier.weight(1f))
                                                 }
@@ -3093,17 +3499,116 @@ internal fun PlayerScreen(
                                     }
                                 }
                                 PlayerPanel.SUBS -> {
-                                    PlayerSheetHeader("Subtitles", if (subsOff) "Off" else "On", AppleIcons.ClosedCaption, onClose = { panel = null })
+                                    val subStatus = when {
+                                        extSubCues.isNotEmpty() -> extSubName.ifBlank { "External" }
+                                        !embeddedSubsOff -> "On"
+                                        else -> "Off"
+                                    }
+                                    PlayerSheetHeader("Subtitles", subStatus, AppleIcons.ClosedCaption, onClose = { panel = null }, onBack = { panel = PlayerPanel.MORE })
                                     Column(
-                                        Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        Modifier.fillMaxWidth().heightIn(max = 260.dp).verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
-                                        PlayerStaggerRow(0) {
-                                            PanelRow("Off", subsOff) { applyTrack(player, C.TRACK_TYPE_TEXT, null); panel = null }
+                                        if (onPickSubFile != null) {
+                                            PlayerStaggerRow(0) {
+                                                PanelRow(
+                                                    if (extSubCues.isNotEmpty()) "Change .srt / .vtt" else "Load .srt / .vtt",
+                                                    extSubCues.isNotEmpty(),
+                                                    if (extSubCues.isNotEmpty()) "${extSubCues.size}" else null,
+                                                    icon = AppleIcons.Article
+                                                ) { onPickSubFile(); panel = null }
+                                            }
+                                        }
+                                        PlayerStaggerRow(1) {
+                                            PanelRow("Off", subsOff) {
+                                                onClearExtSub?.invoke()
+                                                applyTrack(player, C.TRACK_TYPE_TEXT, null)
+                                                panel = null
+                                            }
                                         }
                                         textOpts.forEachIndexed { i, o ->
-                                            PlayerStaggerRow(i + 1) {
-                                                PanelRow(o.label, !subsOff && o.selected) { applyTrack(player, C.TRACK_TYPE_TEXT, o); panel = null }
+                                            PlayerStaggerRow(i + 2) {
+                                                PanelRow(o.label, extSubCues.isEmpty() && !embeddedSubsOff && o.selected) {
+                                                    onClearExtSub?.invoke()
+                                                    applyTrack(player, C.TRACK_TYPE_TEXT, o)
+                                                    panel = null
+                                                }
+                                            }
+                                        }
+                                        // Sync offset controls for external SRT/VTT files
+                                        if (extSubCues.isNotEmpty()) {
+                                            PanelDivider()
+                                            Row(
+                                                Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text("Sync", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                                Text(Subtitles.formatOffset(subOffsetMs), color = accent, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                listOf("-0.5s" to -500L, "-0.1s" to -100L, "0s" to 0L, "+0.1s" to 100L, "+0.5s" to 500L).forEach { (lbl, delta) ->
+                                                    GlowPress(
+                                                        onClick = {
+                                                            Haptics.fire(hostView, Hx.TICK)
+                                                            subOffsetMs = if (delta == 0L) 0L else (subOffsetMs + delta).coerceIn(-60_000L, 60_000L)
+                                                            touch()
+                                                        },
+                                                        haptic = false,
+                                                        shape = RoundedCornerShape(9.dp),
+                                                        modifier = Modifier.weight(1f).glassTile(RoundedCornerShape(9.dp), 0.14f)
+                                                    ) {
+                                                        Text(
+                                                            lbl,
+                                                            color = Color.White,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1,
+                                                            modifier = Modifier.padding(vertical = 6.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // Subtitle appearance customization (Size, Color, Background)
+                                        PanelDivider()
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            listOf("S", "M", "L", "XL").forEachIndexed { idx, lbl ->
+                                                PlayerOptionChip(
+                                                    label = lbl,
+                                                    selected = subSizeIdx == idx,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    subSizeIdx = idx
+                                                    Subtitles.setTextSizeIdx(context, idx)
+                                                    touch()
+                                                }
+                                            }
+                                        }
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            listOf("White", "Yellow", "Cyan").forEachIndexed { idx, lbl ->
+                                                PlayerOptionChip(
+                                                    label = lbl,
+                                                    selected = subColorIdx == idx,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    subColorIdx = idx
+                                                    Subtitles.setColorIdx(context, idx)
+                                                    touch()
+                                                }
+                                            }
+                                        }
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                            listOf("Dark", "Soft", "Clear").forEachIndexed { idx, lbl ->
+                                                PlayerOptionChip(
+                                                    label = lbl,
+                                                    selected = subBgIdx == idx,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    subBgIdx = idx
+                                                    Subtitles.setBgIdx(context, idx)
+                                                    touch()
+                                                }
                                             }
                                         }
                                     }
@@ -3137,52 +3642,19 @@ internal fun PlayerScreen(
                                         }
                                     }
                                 }
-                                PlayerPanel.BOOST -> {
-                                    PlayerSheetHeader(
-                                        "Audio boost",
-                                        if (audioBoostPct > 0) "Boost +$audioBoostPct%" else "Normal volume",
-                                        AppleIcons.Audiotrack,
-                                        onClose = { panel = null },
-                                        onBack = { panel = PlayerPanel.MORE }
-                                    )
-                                    Column(
-                                        Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
-                                        verticalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        BOOST_OPTIONS.chunked(2).forEachIndexed { rIdx, pair ->
-                                            PlayerStaggerRow(rIdx) {
-                                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                                    pair.forEach { pct ->
-                                                        PlayerOptionChip(
-                                                            label = if (pct == 0) "100%" else "+$pct%",
-                                                            tag = if (pct == 0) "Normal" else "Loud",
-                                                            selected = audioBoostPct == pct,
-                                                            modifier = Modifier.weight(1f)
-                                                        ) {
-                                                            audioBoostPct = pct
-                                                            hud = if (pct == 0) "Audio boost off" else "Audio boost +$pct%"
-                                                            panel = null
-                                                        }
-                                                    }
-                                                    if (pair.size == 1) Spacer(Modifier.weight(1f))
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
                                 PlayerPanel.MORE -> {
                                     Column(
                                         Modifier.fillMaxWidth().heightIn(max = 276.dp).verticalScroll(rememberScrollState()),
                                         verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         var idx = 0
-                                        if (!overlay) {
+                                        if (textOpts.isNotEmpty() || onPickSubFile != null) {
                                             PlayerStaggerRow(idx++) {
                                                 PanelRow(
-                                                    "Audio boost", audioBoostPct > 0,
-                                                    if (audioBoostPct > 0) "+$audioBoostPct%" else "Off",
-                                                    icon = AppleIcons.Audiotrack, chevron = true
-                                                ) { panel = PlayerPanel.BOOST }
+                                                    "Subtitles", !subsOff,
+                                                    if (subsOff) "Off" else "On",
+                                                    icon = AppleIcons.ClosedCaption, chevron = true
+                                                ) { panel = PlayerPanel.SUBS }
                                             }
                                         }
                                         PlayerStaggerRow(idx++) {
@@ -3362,5 +3834,5 @@ private fun formatDuration(ms: Long): String {
     val h = total / 3600
     val m = (total % 3600) / 60
     val s = total % 60
-    return if (h > 0) String.format("%d:%02d:%02d", h, m, s) else String.format("%02d:%02d", m, s)
+    return if (h > 0) String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s) else String.format(java.util.Locale.US, "%02d:%02d", m, s)
 }

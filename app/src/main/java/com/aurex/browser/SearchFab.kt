@@ -20,7 +20,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -103,6 +105,7 @@ fun ExpandingSearchFab(
     state: SearchFabState = rememberSearchFabState()
 ) {
     val style = LocalGlassStyle.current
+    val fabView = androidx.compose.ui.platform.LocalView.current
     var expanded by state::expanded
     var everOpened by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
@@ -130,10 +133,12 @@ fun ExpandingSearchFab(
     LaunchedEffect(expanded) {
         if (expanded) {
             everOpened = true
-            delay(90)                                   // let the field be composed before asking for focus
+            Haptics.fire(fabView, Hx.WINDOW_OPEN)
+            delay(24)                                   // instant focus once field composes
             runCatching { focus.requestFocus() }
             keyboard?.show()
         } else if (everOpened) {
+            Haptics.fire(fabView, Hx.WINDOW_CLOSE)
             focusManager.clearFocus()
             keyboard?.hide()
         }
@@ -146,7 +151,7 @@ fun ExpandingSearchFab(
         val fab = 54.dp
         val width by animateDpAsState(
             if (expanded) maxWidth else fab,
-            spring(dampingRatio = 0.84f, stiffness = 380f),
+            if (PerfTier.low) tween(105) else spring(dampingRatio = 0.84f, stiffness = 460f),
             label = "searchWidth"
         )
         val iconTint by animateColorAsState(
@@ -171,7 +176,7 @@ fun ExpandingSearchFab(
             Box(
                 Modifier
                     .size(fab)
-                    .then(if (!expanded) Modifier.clickableHaptic { expanded = true } else Modifier),
+                    .then(if (!expanded) Modifier.clickableHaptic(haptic = false) { expanded = true } else Modifier),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(AppleIcons.Search, "Search", tint = iconTint, modifier = Modifier.size(22.dp))
@@ -179,7 +184,7 @@ fun ExpandingSearchFab(
             AnimatedVisibility(
                 visible = expanded,
                 modifier = Modifier.weight(1f),
-                enter = fadeIn(tween(170, delayMillis = 90)),
+                enter = fadeIn(tween(110, delayMillis = 30)),
                 exit = fadeOut(tween(80))
             ) {
                 Row(Modifier.fillMaxWidth().height(fab), verticalAlignment = Alignment.CenterVertically) {
@@ -229,6 +234,8 @@ fun BoxScope.StandardSearchFab(
     placeholder: String,
     state: SearchFabState = rememberSearchFabState()
 ) {
+    val imeInsets = WindowInsets.ime
+    val navInsets = WindowInsets.navigationBars
     ExpandingSearchFab(
         query = query,
         onQuery = onQuery,
@@ -237,7 +244,11 @@ fun BoxScope.StandardSearchFab(
         modifier = Modifier
             .align(Alignment.BottomEnd)
             .navigationBarsPadding()
-            .imePadding()
+            .graphicsLayer {
+                val imePx = imeInsets.getBottom(this)
+                val navPx = navInsets.getBottom(this)
+                translationY = -(imePx - navPx).coerceAtLeast(0).toFloat()
+            }
             .padding(bottom = 14.dp)
     )
 }

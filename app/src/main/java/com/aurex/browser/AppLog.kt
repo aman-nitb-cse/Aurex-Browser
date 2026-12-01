@@ -21,6 +21,9 @@ object AppLog {
     private const val MAX_MSG = 3200
     private val lock = Any()
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "aurex-log").apply { isDaemon = true; priority = Thread.MIN_PRIORITY }
+    }
     @Volatile private var file: File? = null
 
     fun init(ctx: Context) {
@@ -29,8 +32,10 @@ object AppLog {
             file = File(ctx.applicationContext.filesDir, "aurex_log.txt")
         }
         val previous = Thread.getDefaultUncaughtExceptionHandler()
+        val appCtx = ctx.applicationContext
         Thread.setDefaultUncaughtExceptionHandler { t, ex ->
-            try { error("Crash", "uncaught exception in thread ${t.name}", ex) } catch (_: Throwable) {}
+            try { CrashVault.recordFatalCrash(appCtx, t.name, ex) } catch (_: Throwable) {}
+            try { addSync("E", "Crash", "uncaught exception in thread ${t.name}\n" + stack(ex)) } catch (_: Throwable) {}
             previous?.uncaughtException(t, ex)
         }
         info("App", "start · ${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (${Build.VERSION.SDK_INT})")
@@ -62,16 +67,24 @@ object AppLog {
     }
 
     private fun add(level: String, tag: String, msg: String) {
+        val clipped = msg.take(MAX_MSG)
+        if (level == "E") runCatching { android.util.Log.e("Aurex/$tag", clipped) }
+        val f = file ?: return
+        runCatching { writer.execute { writeLine(f, level, tag, clipped) } }
+    }
+
+    private fun addSync(level: String, tag: String, msg: String) {
+        val clipped = msg.take(MAX_MSG)
+        runCatching { android.util.Log.e("Aurex/$tag", clipped) }
+        val f = file ?: return
+        writeLine(f, level, tag, clipped)
+    }
+
+    private fun writeLine(f: File, level: String, tag: String, clipped: String) {
         try {
-            android.util.Log.println(
-                when (level) { "E" -> android.util.Log.ERROR; "W" -> android.util.Log.WARN; else -> android.util.Log.INFO },
-                "Aurex/$tag", msg.take(MAX_MSG)
-            )
-            val f = file ?: return
             synchronized(lock) {
-                f.appendText(fmt.format(Date()) + " " + level + "/" + tag + ": " + msg.take(MAX_MSG) + "\n")
+                f.appendText(fmt.format(Date()) + " " + level + "/" + tag + ": " + clipped + "\n")
                 if (f.length() > MAX_FILE_BYTES) {
-                    // keep the newer half, starting at a line boundary
                     val text = f.readText()
                     val cut = text.indexOf('\n', text.length / 2)
                     f.writeText(if (cut >= 0) text.substring(cut + 1) else "")
@@ -132,6 +145,8 @@ object AppLog {
         } catch (_: Throwable) {
         }
         line("Free storage", "${app.filesDir.usableSpace / 1048576} MB")
+        line("Perf tier", "${PerfTier.label()} · coldStart=${StartupTimer.firstFrameMs}ms · cache=${CacheManager.cacheSizeBytes(app) / 1048576} MB · net=${NetworkAdvisor.statusLabel(app)}")
+        if (CrashVault.rendererRecoveries > 0) line("Renderer recoveries", CrashVault.rendererRecoveries.toString())
         try {
             line("WebView", androidx.webkit.WebViewCompat.getCurrentWebViewPackage(app)?.let { "${it.packageName} ${it.versionName}" } ?: "?")
         } catch (_: Throwable) {
