@@ -170,6 +170,9 @@ internal object DownloadTools {
     private val REPR_DIGEST_SHA256_RE = Regex("""sha-256\s*=\s*:([A-Za-z0-9+/=]+):""", RegexOption.IGNORE_CASE)
     private val DIGEST_SHA256_RE = Regex("""sha-256\s*=\s*([A-Za-z0-9+/=]+)""", RegexOption.IGNORE_CASE)
     private val GH_RELEASE_DL_RE = Regex("""^https?://github\.com/([^/]+)/([^/]+)/releases/(?:download/([^/]+)|latest/download)/([^?#]+)""", RegexOption.IGNORE_CASE)
+    private val GH_RELEASE_PAGE_RE = Regex("""^https?://github\.com/([^/]+)/([^/]+)/releases(?:/tag/([^/?#]+))?""", RegexOption.IGNORE_CASE)
+    private val COPY_SUFFIX_RE = Regex("""\s*(?:\(\d+\)|_\d+)(?=\.[^.]+$)""")
+    private val RCD_FILENAME_RE = Regex("""filename\*?=(?:UTF-8''|")?([^";&\s]+)""", RegexOption.IGNORE_CASE)
 
     /** True when the device is plugged into AC, USB, or wireless power. */
     fun isCharging(ctx: Context): Boolean {
@@ -305,43 +308,107 @@ internal object DownloadTools {
         return null
     }
 
+    /** Strips local duplicate numbering (`file (1).apk` -> `file.apk`) so multi-download matching stays exact. */
+    fun cleanAssetName(name: String?): String =
+        name.orEmpty().trim().replace(COPY_SUFFIX_RE, "")
+
+    private fun extractRcdFilename(url: String): String {
+        return runCatching {
+            val q = url.substringAfter('?', "")
+            if (q.isEmpty()) return@runCatching ""
+            val decoded = java.net.URLDecoder.decode(q, "UTF-8")
+            RCD_FILENAME_RE.find(decoded)?.groupValues?.get(1)?.trim('"')?.trim().orEmpty()
+        }.getOrDefault("")
+    }
+
     /**
-     * For GitHub Release asset downloads ONLY, fetches the official `digest` ("sha256:...")
-     * published by GitHub's Releases API using a shared HTTP/2 client. Returns null immediately
-     * (0 network calls, 0 allocations) for all non-GitHub URLs.
+     * For GitHub Release asset downloads ONLY (both `github.com/.../releases/download/...` AND
+     * CDN-redirected `release-assets.githubusercontent.com` / `objects.githubusercontent.com` URLs),
+     * fetches the exact per-asset `digest` ("sha256:...") from GitHub's Releases API.
+     * Matches by exact asset filename (and byte size when searching across multiple releases).
      */
-    fun fetchGithubReleaseSha256(downloadUrl: String): String? {
-        val m = GH_RELEASE_DL_RE.find(downloadUrl.trim()) ?: return null
-        val owner = m.groupValues[1]
-        val repo = m.groupValues[2]
-        val tag = m.groupValues[3]
-        val rawAsset = m.groupValues[4]
-        val assetName = runCatching { java.net.URLDecoder.decode(rawAsset, "UTF-8") }.getOrDefault(rawAsset)
-        val apiUrl = if (tag.isNotBlank()) {
-            "https://api.github.com/repos/$owner/$repo/releases/tags/$tag"
+    fun fetchGithubReleaseSha256(
+        downloadUrl: String,
+        pageReferer: String? = null,
+        originalFileName: String? = null,
+        fileSizeBytes: Long = -1L
+    ): String? {
+        val dlUrl = downloadUrl.trim()
+        val refUrl = pageReferer.orEmpty().trim()
+        val mDl = GH_RELEASE_DL_RE.find(dlUrl)
+        val isGhCdn = dlUrl.contains("githubusercontent.com", ignoreCase = true)
+        val mRef = if (mDl == null && (isGhCdn || dlUrl.contains("github.com", true))) GH_RELEASE_PAGE_RE.find(refUrl) else null
+
+        val owner: String
+        val repo: String
+        val tag: String
+        val rawAsset: String
+        if (mDl != null) {
+            owner = mDl.groupValues[1]
+            repo = mDl.groupValues[2]
+            tag = mDl.groupValues[3]
+            rawAsset = runCatching { java.net.URLDecoder.decode(mDl.groupValues[4], "UTF-8") }.getOrDefault(mDl.groupValues[4])
+        } else if (mRef != null) {
+            owner = mRef.groupValues[1]
+            repo = mRef.groupValues[2]
+            tag = mRef.groupValues[3]
+            rawAsset = extractRcdFilename(dlUrl)
+                .ifBlank { cleanAssetName(originalFileName) }
         } else {
-            "https://api.github.com/repos/$owner/$repo/releases/latest"
+            return null
+        }
+
+        val assetName = cleanAssetName(rawAsset.ifBlank { originalFileName })
+        if (assetName.isBlank()) return null
+
+        fun matchAssets(assets: org.json.JSONArray?, requireSize: Boolean): String? {
+            if (assets == null) return null
+            for (i in 0 until assets.length()) {
+                val a = assets.optJSONObject(i) ?: continue
+                val n = a.optString("name")
+                val dl = a.optString("browser_download_url")
+                val sz = a.optLong("size", -1L)
+                val nameHit = n.equals(assetName, ignoreCase = true) || dl == dlUrl
+                if (!nameHit) continue
+                if (requireSize && fileSizeBytes > 0L && sz > 0L && sz != fileSizeBytes) continue
+                return decodeSha256Token(a.optString("digest"))
+            }
+            return null
+        }
+
+        val apiUrl = when {
+            tag.isNotBlank() -> "https://api.github.com/repos/$owner/$repo/releases/tags/$tag"
+            mDl != null -> "https://api.github.com/repos/$owner/$repo/releases/latest"
+            else -> "https://api.github.com/repos/$owner/$repo/releases?per_page=10"
         }
         return runCatching {
             val req = okhttp3.Request.Builder()
                 .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "AurexBrowser/3.0.0")
+                .header("User-Agent", "AurexBrowser/3.1.0")
                 .build()
             githubApiClient.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null
-                val body = r.body?.string().orEmpty()
+                val body = r.body?.string().orEmpty().trim()
                 if (body.isEmpty()) return@use null
-                val assets = org.json.JSONObject(body).optJSONArray("assets") ?: return@use null
-                for (i in 0 until assets.length()) {
-                    val a = assets.optJSONObject(i) ?: continue
-                    val n = a.optString("name")
-                    val dl = a.optString("browser_download_url")
-                    if (n.equals(assetName, ignoreCase = true) || dl == downloadUrl) {
-                        return@use decodeSha256Token(a.optString("digest"))
+                if (body.startsWith("[")) {
+                    val rels = org.json.JSONArray(body)
+                    // First pass: exact name + exact byte size (eliminates ambiguity across versions!)
+                    for (j in 0 until rels.length()) {
+                        val hit = matchAssets(rels.optJSONObject(j)?.optJSONArray("assets"), requireSize = true)
+                        if (hit != null) return@use hit
                     }
+                    // Second pass only if there's a unique single match by name across recent releases
+                    var uniqueHit: String? = null
+                    var hits = 0
+                    for (j in 0 until rels.length()) {
+                        val h = matchAssets(rels.optJSONObject(j)?.optJSONArray("assets"), requireSize = false)
+                        if (h != null) { uniqueHit = h; hits++ }
+                    }
+                    if (hits == 1) uniqueHit else null
+                } else {
+                    matchAssets(org.json.JSONObject(body).optJSONArray("assets"), requireSize = false)
                 }
-                null
             }
         }.getOrNull()
     }
@@ -368,9 +435,12 @@ internal object DownloadTools {
      *     candidates against both the local filename and URL filename while excluding signing certs.
      */
     fun pageSha256Script(fileName: String, urlFileName: String = ""): String {
-        val safeName = org.json.JSONObject.quote(fileName.trim())
-        val safeUrlName = org.json.JSONObject.quote(urlFileName.trim())
+        val safeName = org.json.JSONObject.quote(cleanAssetName(fileName))
+        val safeUrlName = org.json.JSONObject.quote(cleanAssetName(urlFileName))
         return """(function(){try{
+var host=(location.hostname||'').toLowerCase();
+// GitHub Releases is verified authoritatively via the GitHub Releases API (zero multi-file DOM guesswork).
+if(host==='github.com'||host.endsWith('.github.com'))return '';
 var b=document.body;if(!b)return '';
 var raw=b.textContent||'';
 if(raw.length<64)return '';
@@ -378,30 +448,83 @@ var probe=raw.length>300000?raw.slice(0,300000).toLowerCase():raw.toLowerCase();
 if(probe.indexOf('sha256')<0&&probe.indexOf('sha-256')<0&&probe.indexOf('sha 256')<0&&probe.indexOf('checksum')<0&&probe.indexOf('digest')<0)return '';
 var txt=b.innerText||raw;
 if(txt.length>250000)txt=txt.slice(0,250000);
-var low=txt.toLowerCase();
 var fn=($safeName||'').toLowerCase(),un=($safeUrlName||'').toLowerCase();
-var st1=fn.lastIndexOf('.')>0?fn.slice(0,fn.lastIndexOf('.')):fn;
-var st2=un.lastIndexOf('.')>0?un.slice(0,un.lastIndexOf('.')):un;
-var re=/\b[0-9a-fA-F]{64}\b/g,m,best='',bestScore=0;
-while((m=re.exec(txt))!==null){
- var h=m[0].toLowerCase();
- if(!/[0-9]/.test(h)||!/[a-f]/.test(h))continue;
- var idx=m.index;
- var before=low.slice(Math.max(0,idx-140),idx);
- var after=low.slice(idx+64,Math.min(low.length,idx+160));
- var near=before+' '+after;
- var sc=0;
- if((fn.length>=4&&(before.indexOf(fn)>=0||after.indexOf(fn)>=0))||(un.length>=4&&(before.indexOf(un)>=0||after.indexOf(un)>=0)))sc+=120;
- else if((st1.length>=6&&(before.indexOf(st1)>=0||after.indexOf(st1)>=0))||(st2.length>=6&&(before.indexOf(st2)>=0||after.indexOf(st2)>=0)))sc+=75;
- if(/sha[-_\s]?256/.test(before))sc+=55;
- else if(/sha[-_\s]?256/.test(after))sc+=35;
- else if(/(checksum|digest|file\s*hash)/.test(near))sc+=25;
- if(/(file|apk|package|download|archive|image|rom|zip|installer)/.test(before))sc+=20;
- if(/(certificate|signer|signing|signature|public\s*key|fingerprint)/.test(before.slice(-70)))sc-=90;
- if(/sha[-_\s]?(1|512|384)|md5/.test(before.slice(-30))&&!/sha[-_\s]?256/.test(before.slice(-30)))sc-=90;
- if(sc>bestScore){bestScore=sc;best=h;}
+var names=[];
+if(fn.length>=4)names.push(fn);
+if(un.length>=4&&un!==fn)names.push(un);
+function hasExactName(s){
+ for(var i=0;i<names.length;i++){
+  var nm=names[i],p=s.indexOf(nm);
+  while(p>=0){
+   var bef=p>0?s.charAt(p-1):' ',aft=(p+nm.length<s.length)?s.charAt(p+nm.length):' ';
+   if(!/[a-z0-9._-]/.test(bef)&&!/[a-z0-9._-]/.test(aft))return true;
+   p=s.indexOf(nm,p+1);
+  }
+ }
+ return false;
 }
-return bestScore>=25?best:'';
+var HEX=/\b[0-9a-fA-F]{64}\b/g;
+var CERT_RE=/(certificate|signer|signing|signature|public\s*key|fingerprint)/i;
+var OTHER_HASH_RE=/sha[-_\s]?(1|512|384)|md5/i;
+var lines=txt.split(/\r?\n/);
+var allHashes={},allCount=0,singleCandidate='';
+// Pass 1: Strict same-line match ("<sha256>  filename.apk" or "filename.apk: <sha256>") — 100% accurate on multi-file pages!
+var lineMatches=[];
+for(var li=0;li<lines.length;li++){
+ var ln=lines[li];
+ if(ln.length<64)continue;
+ var llow=ln.toLowerCase();
+ HEX.lastIndex=0;
+ var hs=[],m;
+ while((m=HEX.exec(ln))!==null){
+  var h=m[0].toLowerCase();
+  if(!/[0-9]/.test(h)||!/[a-f]/.test(h))continue;
+  if(CERT_RE.test(llow.slice(Math.max(0,m.index-60),m.index)))continue;
+  if(OTHER_HASH_RE.test(llow.slice(Math.max(0,m.index-24),m.index))&&!/sha[-_\s]?256/.test(llow.slice(Math.max(0,m.index-24),m.index)))continue;
+  hs.push(h);
+  if(!allHashes[h]){allHashes[h]=1;allCount++;singleCandidate=h;}
+ }
+ if(hs.length===1&&hasExactName(llow)){
+  lineMatches.push(hs[0]);
+ }
+}
+if(lineMatches.length===1)return lineMatches[0];
+if(lineMatches.length>1){
+ var first=lineMatches[0],same=true;
+ for(var j=1;j<lineMatches.length;j++){if(lineMatches[j]!==first){same=false;break;}}
+ if(same)return first;
+ return '';
+}
+// Pass 2: Same DOM row/card (<tr> or <li>) containing exact filename AND exactly 1 hash!
+if(names.length>0){
+ var rows=document.querySelectorAll('tr,li');
+ var rowMatches=[];
+ for(var ri=0;ri<rows.length&&ri<400;ri++){
+  var rt=(rows[ri].innerText||'');
+  if(rt.length<64||rt.length>600)continue;
+  var rlow=rt.toLowerCase();
+  if(!hasExactName(rlow))continue;
+  HEX.lastIndex=0;
+  var rhs=[],rm;
+  while((rm=HEX.exec(rt))!==null){
+   var rh=rm[0].toLowerCase();
+   if(!/[0-9]/.test(rh)||!/[a-f]/.test(rh))continue;
+   if(CERT_RE.test(rlow.slice(Math.max(0,rm.index-60),rm.index)))continue;
+   if(rhs.indexOf(rh)<0)rhs.push(rh);
+  }
+  if(rhs.length===1)rowMatches.push(rhs[0]);
+ }
+ if(rowMatches.length===1)return rowMatches[0];
+}
+// Pass 3: Multi-file pages (2+ distinct hashes) WITHOUT an exact same-line/same-row filename match -> NEVER guess!
+if(allCount!==1)return '';
+// Single-hash page only: accept if explicitly labelled SHA-256 near the sole hash
+var low=txt.toLowerCase();
+var idx=low.indexOf(singleCandidate);
+if(idx<0)return '';
+var near=low.slice(Math.max(0,idx-100),Math.min(low.length,idx+164));
+if(/sha[-_\s]?256/.test(near)&&!CERT_RE.test(low.slice(Math.max(0,idx-70),idx)))return singleCandidate;
+return '';
 }catch(e){return '';}})()"""
     }
 

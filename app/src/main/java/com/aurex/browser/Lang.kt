@@ -148,9 +148,67 @@ object AppLang {
     private const val P_WEB = "webLang"
     /** + language code = how many app strings the finished pack holds (absent = pack not complete). */
     private const val P_READY = "uiReady_"
+    /** + language code = translation engine schema version (auto-upgrades old buggy caches). */
+    private const val P_SCHEMA = "uiSchema_"
+    private const val PACK_SCHEMA = 4
     /** The language whose start-up setup page the person skipped (not shown again for it until they pick it). */
     private const val P_SKIP = "uiSetupSkip"
     private const val PH = '\u0001'
+    private val RTL_CODES = setOf("ar", "ur", "fa", "he")
+    private val MULTI_SPACE_RX = Regex("\\s{2,}")
+    /** Brand & technical tokens protected from ML Kit corruption across all 35 languages. */
+    private val PROTECTED_TERMS = listOf(
+        "Aurex Browser", "Aurex Audio Player", "Aurex Video Player", "Aurex Vault", "Aurex",
+        "DNS-over-HTTPS", "Dynamic Island", "SponsorBlock", "uBlock Origin", "StevenBlack",
+        "Peter Lowe", "AdGuard", "EasyList", "YouTube", "GitHub", "Telegram", "Android",
+        "Wi-Fi", "WebRTC", "WebGL", "ML Kit", "FFmpeg", "yt-dlp", "QuickJS", "OkHttp",
+        "Chromium", "GPLv3", "HTTPS", "HTTP", "DoH", "URL", "PDF", "APK", "MP3", "MP4",
+        "HLS", "DASH", "HDR", "PiP", "CSV"
+    )
+    /**
+     * Context-aware English disambiguation hints for ambiguous 1-2 word browser UI terms.
+     * Used when ML Kit translates a language without a curated glossary entry, eliminating
+     * homonym errors (e.g. Tabs->Pills, Back->Spine, General->Army General, Crop->Harvest,
+     * Paste->Toothpaste, Resume->CV, Cookies->Biscuits, Auto->Car, Pin->Safety Pin).
+     */
+    private val MLKIT_HINTS = mapOf(
+        "Tabs" to "Browser tabs",
+        "Tab" to "Browser tab",
+        "Back" to "Go back",
+        "Forward" to "Go forward",
+        "Home" to "Home page",
+        "Pin" to "Pin tab",
+        "Unpin" to "Unpin tab",
+        "Sleep" to "Sleep mode",
+        "General" to "General settings",
+        "About" to "About app",
+        "Appearance" to "Display theme",
+        "Privacy" to "Privacy settings",
+        "Desktop" to "Desktop site",
+        "Reader" to "Reading mode",
+        "Crop" to "Crop image",
+        "Paste" to "Paste text",
+        "Resume" to "Continue",
+        "Cookies" to "Browser cookies",
+        "Cache" to "Cached data",
+        "Auto" to "Automatic",
+        "Bottom" to "At bottom",
+        "Top" to "At top",
+        "Private" to "Incognito",
+        "Clear" to "Erase all",
+        "Close" to "Close it",
+        "Share" to "Share link",
+        "Save" to "Save changes",
+        "Apply" to "Apply changes",
+        "Light" to "Light theme",
+        "Dark" to "Dark theme",
+        "Normal" to "Standard",
+        "Off" to "Disabled",
+        "On" to "Enabled",
+        "Play" to "Play media",
+        "Manage" to "Manage items",
+        "Feel" to "Touch feedback"
+    )
 
     /** The value of the "Auto" choice (both settings). */
     const val AUTO = "auto"
@@ -197,6 +255,12 @@ object AppLang {
     @Volatile private var cache: Map<String, String> = emptyMap()   // source string (with \u0001 for values) -> translation
     /** Finished / loaded packs kept in memory so the switch itself never reads a file on the main thread. */
     private val warm = ConcurrentHashMap<String, Map<String, String>>()
+    /** Curated human-accurate browser UI glossary (loaded lazily per language from assets/lang_glossary.tsv). */
+    private val glossaries = ConcurrentHashMap<String, Map<String, String>>()
+    @Volatile private var activeGlossary: Map<String, String> = emptyMap()
+
+    /** True when the active app language is Right-to-Left (Arabic, Urdu, Persian, Hebrew). */
+    fun isRtl(code: String = ui): Boolean = code in RTL_CODES
     private var exact: Set<String> = emptySet()
     private var patterns: List<Pat> = emptyList()
     private var order: List<String> = emptyList()
@@ -242,12 +306,14 @@ object AppLang {
         val code = effectiveUi(uiChoice)
         if (code == "en" || isReady(code)) {
             ui = code
+            activeGlossary = if (code == "en") emptyMap() else loadGlossary(code)
             cache = if (code == "en") emptyMap() else loadCache(code)
             applyWebLocale()
-            // the app got new strings since the pack was made: top it up quietly, the screen keeps what it has
-            if (code != "en" && p.getInt(P_READY + code, 0) != order.size) {
+            // Upgrade pack quietly whenever new strings arrive OR the translation schema improved (e.g. v3.1.0 fixes!)
+            val schemaOutdated = p.getInt(P_SCHEMA + code, 0) < PACK_SCHEMA
+            if (code != "en" && (schemaOutdated || p.getInt(P_READY + code, 0) != order.size)) {
                 val run = newRun(code)
-                jobs[code] = scope.launch { runPack(code, run, silent = true) }
+                jobs[code] = scope.launch { runPack(code, run, silent = true, forceRebuild = schemaOutdated) }
             }
         } else {
             // The language is not on this phone yet: the app starts in English under a full-screen setup page,
@@ -354,11 +420,26 @@ object AppLang {
     /** The download button of a row: download only, the language on screen stays as it is. */
     fun download(code: String) = startDownload(code, null)
 
+    /** Forces a clean re-translation of [code] using the latest curated glossary & disambiguated engine. */
+    fun refreshPack(code: String) {
+        if (code == "en" || !::app.isInitialized) return
+        runs[code] = ++runSeq
+        jobs.remove(code)?.cancel()
+        warm.remove(code)
+        packs[code] = LangDl(LangPhase.QUEUED)
+        val run = newRun(code)
+        jobs[code] = scope.launch { runPack(code, run, silent = false, forceRebuild = true) }
+    }
+
     /** Stops a download / a waiting one (the row's cancel button). A model that was already being fetched just finishes in the background. */
     fun cancel(code: String) {
         runs[code] = ++runSeq
         jobs.remove(code)?.cancel()
-        packs.remove(code)
+        if (prefs().getInt(P_READY + code, 0) > 0 && cacheFile(code).exists()) {
+            packs[code] = READY_DL
+        } else {
+            packs.remove(code)
+        }
         if (pending?.let { effectiveUi(it) } == code) pending = null
     }
 
@@ -374,17 +455,22 @@ object AppLang {
         if (jobs[code]?.isActive == true && cur != null && cur.phase != LangPhase.FAILED) return   // already on its way
         packs[code] = LangDl(LangPhase.QUEUED)
         val run = newRun(code)
-        jobs[code] = scope.launch { runPack(code, run, silent = false) }
+        val needRebuild = prefs().getInt(P_SCHEMA + code, 0) < PACK_SCHEMA
+        jobs[code] = scope.launch { runPack(code, run, silent = false, forceRebuild = needRebuild) }
     }
 
     private fun setPack(code: String, run: Int, dl: LangDl) = onMain { if (runs[code] == run) packs[code] = dl }
 
-    /** Model download, then translating every app string; the result is published only when it is complete. */
-    private suspend fun CoroutineScope.runPack(code: String, run: Int, silent: Boolean) {
+    /** Model download, curated glossary merge, then context-aware translation of remaining app strings. */
+    private suspend fun CoroutineScope.runPack(code: String, run: Int, silent: Boolean, forceRebuild: Boolean = false) {
         val target = TranslateLanguage.fromLanguageTag(code)
         if (target == null) { if (!silent) setPack(code, run, LangDl(LangPhase.FAILED)); return }
-        val map = loadCache(code)       // this run's own map: a run of another language can never write into it
-        val todo = order.filter { !map.containsKey(it) }
+        val gloss = loadGlossary(code)
+        val map = if (forceRebuild) ConcurrentHashMap<String, String>() else loadCache(code)
+        // Always apply 100% native-quality curated glossary entries first!
+        gloss.forEach { (k, v) -> map[k] = v }
+        val todo = order.filter { !gloss.containsKey(it) && !map.containsKey(it) }
+        val targetLocale = Locale.forLanguageTag(Langs.byCode(code)?.web ?: code)
         gate.withLock {
             if (!silent) setPack(code, run, LangDl(LangPhase.DOWNLOADING))
             val translator = Translation.getClient(
@@ -400,15 +486,8 @@ object AppLang {
                 var lastPost = 0L
                 for (key in todo) {
                     ensureActive()
-                    // values (${...}) travel as numbers (9001, 9002 ...): a translator keeps those untouched
-                    var src = key
-                    var n = 0
-                    while (src.indexOf(PH) >= 0) { src = src.replaceFirst(PH.toString(), (9001 + n).toString()); n++ }
-                    val raw = try { translator.translate(src).await() }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { null }
-                    val out = raw?.let { restoreValues(digitsToAscii(it), n) }
-                    if (out != null && out.isNotBlank()) map[key] = out
+                    val translated = translateOneWithContext(translator, key, targetLocale)
+                    if (translated != null && translated.isNotBlank()) map[key] = translated
                     done++
                     val now = System.currentTimeMillis()
                     if (!silent && now - lastPost > 120) {
@@ -416,19 +495,70 @@ object AppLang {
                         setPack(code, run, LangDl(LangPhase.TRANSLATING, done.toFloat() / todo.size))
                     }
                 }
+                // Re-assert curated glossary overrides so ML Kit can never shadow a curated entry
+                gloss.forEach { (k, v) -> map[k] = v }
                 saveCache(code, map)
-                prefs().edit().putInt(P_READY + code, order.size).apply()
+                prefs().edit()
+                    .putInt(P_READY + code, order.size)
+                    .putInt(P_SCHEMA + code, PACK_SCHEMA)
+                    .apply()
                 onMain { if (runs[code] == run) finishPack(code, map, silent) }
             } catch (e: CancellationException) {
-                saveCache(code, map)       // what was translated so far is kept for the next try
+                if (!forceRebuild) saveCache(code, map)
                 throw e
             } catch (e: Exception) {
-                saveCache(code, map)
+                if (!forceRebuild) saveCache(code, map)
                 onMain { if (runs[code] == run) failPack(code, silent) }
             } finally {
                 translator.close()
             }
         }
+    }
+
+    /**
+     * Translates a single UI string through ML Kit with:
+     *  1) Context-aware English disambiguation hints for ambiguous short UI terms
+     *  2) Locale-safe 3-digit value placeholders (`701`, `702`...) that NEVER get thousands-separated
+     *  3) Brand & technical token protection (`801`, `802`...)
+     *  4) Output cleanup & hallucination sanity guard
+     */
+    private suspend fun translateOneWithContext(
+        translator: com.google.mlkit.nl.translate.Translator,
+        key: String,
+        targetLocale: Locale
+    ): String? {
+        var src = MLKIT_HINTS[key] ?: key
+        // Protect dynamic value placeholders (${...}) using 3-digit tokens (701..709) — never split by locale grouping!
+        var nVals = 0
+        while (src.indexOf(PH) >= 0) {
+            src = src.replaceFirst(PH.toString(), (701 + nVals).toString())
+            nVals++
+        }
+        // Protect brand / technical acronyms using 3-digit tokens (801..839)
+        val savedTerms = ArrayList<Pair<String, String>>()
+        for (term in PROTECTED_TERMS) {
+            if (src.contains(term)) {
+                val tok = (801 + savedTerms.size).toString()
+                src = src.replace(term, tok)
+                savedTerms.add(tok to term)
+            }
+        }
+        // If everything became protected tokens + punctuation, keep original string untouched
+        if (!src.any { it.isLetter() }) return key
+
+        val raw = try { translator.translate(src).await() }
+        catch (e: CancellationException) { throw e }
+        catch (_: Exception) { null }
+            ?: return null
+
+        var out = digitsToAscii(raw).trim()
+        // Restore protected brand/technical tokens first
+        for ((tok, term) in savedTerms) {
+            out = replaceNumericToken(out, tok, term) ?: return null
+        }
+        // Restore dynamic value placeholders
+        out = restoreValues(out, nVals) ?: return null
+        return cleanTranslation(key, out, targetLocale)
     }
 
     private fun finishPack(code: String, map: Map<String, String>, silent: Boolean) {
@@ -455,7 +585,12 @@ object AppLang {
     private fun failPack(code: String, silent: Boolean) {
         jobs.remove(code)
         if (silent) return
-        packs[code] = LangDl(LangPhase.FAILED)
+        // If refreshing an already-installed active pack fails offline, keep the pack usable instead of breaking UI state
+        if (code == ui && prefs().getInt(P_READY + code, 0) > 0 && cacheFile(code).exists()) {
+            packs[code] = READY_DL
+        } else {
+            packs[code] = LangDl(LangPhase.FAILED)
+        }
         if (pending?.let { effectiveUi(it) } == code) pending = null
         Haptics.fire(null, Hx.ERROR)
     }
@@ -527,8 +662,10 @@ object AppLang {
         val code = effectiveUi(choice)
         uiChoice = choice
         prefs().edit().putString(P_UI, choice).apply()
+        val g: Map<String, String> = if (code == "en") emptyMap() else loadGlossary(code)
         val m: Map<String, String> = if (code == "en") emptyMap() else warm[code] ?: loadCache(code)
         warm.keys.retainAll(setOf(code))
+        activeGlossary = g
         cache = m
         synchronized(memo) { memo.clear() }
         ui = code
@@ -620,12 +757,16 @@ object AppLang {
                     else {
                         val parts = line.split(PH)
                         val n = parts.size - 1
+                        val litLen = parts.sumOf { it.length }
+                        val anchored = parts.first().isNotEmpty() || parts.last().isNotEmpty()
                         if (n in 1..9 && parts.subList(1, parts.size - 1).none { it.isEmpty() } &&
-                            parts.sumOf { it.length } >= 4) pats.add(Pat(line, parts))
+                            (litLen >= 4 || (anchored && litLen >= 3))) pats.add(Pat(line, parts))
                     }
                 }
             }
         }
+        // Match the most specific patterns (longest literal text) first so short patterns never shadow longer ones!
+        pats.sortByDescending { p -> p.parts.sumOf { it.length } }
         exact = ex; patterns = pats; order = ord
     }
 
@@ -664,7 +805,7 @@ object AppLang {
     fun translate(text: String): String {
         if (ui == "en") return text
         val hit = resolve(text) ?: return text
-        val tr = cache[hit.key] ?: return text
+        val tr = activeGlossary[hit.key] ?: cache[hit.key] ?: return text
         val g = hit.groups ?: return tr
         val sb = StringBuilder(tr.length + 16)
         var i = 0
@@ -709,13 +850,71 @@ object AppLang {
         return sb.toString()
     }
 
-    /** Turns 9001 / 9002 back into value markers; null when the translator lost one. */
+    private fun loadGlossary(code: String): Map<String, String> {
+        glossaries[code]?.let { return it }
+        val m = HashMap<String, String>()
+        runCatching {
+            app.assets.open("lang_glossary.tsv").bufferedReader(Charsets.UTF_8).use { br ->
+                val header = br.readLine() ?: return@use
+                val keys = header.split('\t').map { unescape(it) }
+                val targetTag = "@$code"
+                var inTarget = false
+                while (true) {
+                    val line = br.readLine() ?: break
+                    if (line.startsWith('@')) {
+                        if (inTarget) break
+                        inTarget = (line == targetTag)
+                        continue
+                    }
+                    if (!inTarget) continue
+                    val tabIdx = line.indexOf('\t')
+                    if (tabIdx <= 0) continue
+                    val ki = line.substring(0, tabIdx).toIntOrNull() ?: continue
+                    val k = keys.getOrNull(ki) ?: continue
+                    val v = unescape(line.substring(tabIdx + 1))
+                    if (v.isNotBlank()) m[k] = v
+                }
+            }
+        }
+        glossaries[code] = m
+        return m
+    }
+
+    /** Replaces a 3-digit token even if a translator inserted spaces/commas inside it; null if lost. */
+    private fun replaceNumericToken(text: String, tok: String, replacement: String): String? {
+        if (text.contains(tok)) return text.replace(tok, replacement)
+        val rx = Regex(tok.toCharArray().joinToString("[\\s\\u00A0,.]?") { Regex.escape(it.toString()) })
+        if (!rx.containsMatchIn(text)) return null
+        return rx.replace(text, Regex.escapeReplacement(replacement))
+    }
+
+    /** Turns 701 / 702 back into value markers; null when the translator lost one. */
     private fun restoreValues(t: String, n: Int): String? {
         var out = t
         for (i in 0 until n) {
-            val tok = (9001 + i).toString()
-            if (!out.contains(tok)) return null
-            out = out.replace(tok, PH.toString() + ('0' + i))
+            val tok = (701 + i).toString()
+            out = replaceNumericToken(out, tok, PH.toString() + ('0' + i)) ?: return null
+        }
+        return out
+    }
+
+    /** Cleans minor ML Kit punctuation/case quirks and rejects garbled hallucinations. */
+    private fun cleanTranslation(srcKey: String, rawOut: String, locale: Locale): String? {
+        var out = rawOut.replace(MULTI_SPACE_RX, " ").trim()
+        if (out.isEmpty()) return null
+        // Strip spurious trailing period/full-stop added by ML Kit when source UI label has none
+        val srcTrim = srcKey.trim()
+        if (!srcTrim.endsWith('.') && !srcTrim.endsWith('?') && !srcTrim.endsWith('!') && !srcTrim.endsWith('…')) {
+            if (out.endsWith('.') || out.endsWith('。') || out.endsWith('।')) {
+                out = out.dropLast(1).trimEnd()
+            }
+        }
+        if (out.isEmpty()) return null
+        // Reject absurdly bloated hallucinated output on short labels (e.g. > 5x length + 18 chars)
+        if (srcTrim.length <= 24 && out.length > srcTrim.length * 5 + 18) return null
+        // Preserve leading capital letter when English source starts with uppercase
+        if (srcTrim.firstOrNull()?.isUpperCase() == true && out.firstOrNull()?.isLowerCase() == true) {
+            out = out.replaceFirstChar { it.titlecase(locale) }
         }
         return out
     }

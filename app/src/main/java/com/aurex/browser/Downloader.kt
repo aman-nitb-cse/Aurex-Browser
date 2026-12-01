@@ -139,8 +139,12 @@ class DlItem(
     internal var job: Job? = null
     /** True when the user manually tapped Resume to start a scheduled item immediately. */
     @Volatile internal var bypassSchedule: Boolean = false
-    /** Official SHA-256 advertised by server headers or GitHub Releases (null when unavailable). */
+    /** Original server/URL filename before unique-file `(1)` renaming (for exact multi-file SHA-256 matching). */
+    @Volatile internal var originalFileName: String? = null
+    /** Authoritative SHA-256 advertised by server HTTP headers or GitHub Releases API (highest priority). */
     @Volatile internal var expectedSha256: String? = null
+    /** Secondary SHA-256 matched strictly on the same line/row of the source webpage. */
+    @Volatile internal var pageSha256: String? = null
     /** Computed local SHA-256 hex digest (auto-filled when an official hash exists, or on manual tap). */
     var verifiedSha256 by mutableStateOf<String?>(null)
     /** Result of hash check: true = Verified match, false = Mismatch/corrupt, null = not verified. */
@@ -319,12 +323,12 @@ class DownloadManager(private val ctx: Context) {
      * (from HTTP `Repr-Digest`/`Digest`/`x-amz-checksum-sha256` headers OR GitHub Releases API).
      * Normal videos & files without an official hash do 0 disk reads and 0 CPU work!
      */
-    /** Attaches an official SHA-256 found on the downloading webpage and triggers verification if already finished. */
+    /** Attaches a strictly matched webpage SHA-256 (lower priority than HTTP headers & GitHub Releases API). */
     fun attachExpectedSha256(d: DlItem?, rawHash: String?) {
         if (d == null || d.kind != DlKind.FILE) return
         val clean = rawHash?.trim()?.removePrefix("sha256:")?.removePrefix("SHA256:")?.trim()?.lowercase()
         if (!DownloadTools.isSha256Hex(clean)) return
-        if (d.expectedSha256 == null) d.expectedSha256 = clean
+        d.pageSha256 = clean
         if (d.status == DlStatus.DONE && d.shaVerified == null) {
             autoVerifyHashAsync(d)
         }
@@ -333,6 +337,8 @@ class DownloadManager(private val ctx: Context) {
     private fun autoVerifyHashAsync(d: DlItem) {
         val fileSnap = d.file
         val urlSnap = d.url
+        val refSnap = d.referer
+        val origName = d.originalFileName ?: fileSnap.name
         if (d.shaVerified != null) return
         if (!DownloadTools.isHashableFile(fileSnap.name)) return
         val size = fileSnap.length()
@@ -341,7 +347,11 @@ class DownloadManager(private val ctx: Context) {
         scope.launch(Dispatchers.IO) {
             var completed = false
             try {
-                val expected = d.expectedSha256 ?: DownloadTools.fetchGithubReleaseSha256(urlSnap) ?: return@launch
+                // Authoritative order: 1. HTTP Digest header -> 2. GitHub Releases API -> 3. Strict same-line/row page SHA-256
+                val expected = d.expectedSha256
+                    ?: DownloadTools.fetchGithubReleaseSha256(urlSnap, refSnap, origName, size)
+                    ?: d.pageSha256
+                    ?: return@launch
                 d.expectedSha256 = expected
                 if (d.status != DlStatus.DONE || !fileSnap.isFile) return@launch
                 val actual = DownloadTools.sha256(fileSnap) {
@@ -513,6 +523,7 @@ class DownloadManager(private val ctx: Context) {
             if (estBytesHint > 0L) this.estTotal = estBytesHint
             this.qualityLabel = qualityLabel?.takeIf { it.isNotBlank() }
                 ?: guessLabelFromUrl(url)
+            originalFileName = guessed
             pageTitle = cleanTitle(title).ifBlank { null }
             this.frameReferer = frameReferer?.takeIf { it.startsWith("http", true) }
         }

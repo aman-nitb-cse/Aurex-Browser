@@ -30,8 +30,8 @@ android {
         applicationId = "com.aurex.browser"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "3.0.0"
+        versionCode = 7
+        versionName = "3.1.0"
         // Strip ~70 unused library locales (Aurex translates all 36 app languages on-device via MLKit).
         resourceConfigurations += listOf("en")
         // Lean 64-bit ARM64-only build (drops 32-bit armeabi-v7a & x86 native libs for maximum size reduction).
@@ -198,7 +198,17 @@ android {
             "META-INF/CHANGES*",
             "META-INF/MANIFEST.MF.old",
             "**/*.kotlin_builtins",
-            "META-INF/androidx.*.version"
+            "META-INF/com/google/android/gms/**",
+            "META-INF/services/com.google.crypto.**",
+            "assets/dexopt/**",
+            "kotlin/annotation/**",
+            "kotlin/collections/**",
+            "kotlin/coroutines/**",
+            "kotlin/internal/**",
+            "kotlin/jvm/**",
+            "kotlin/ranges/**",
+            "META-INF/eclipse.inf",
+            "META-INF/spring.*"
         )
         // Compress DEX inside APK (cuts ~2-4 MB off aurex-browser.apk with zero runtime penalty).
         dex {

@@ -199,7 +199,7 @@ class AdBlocker(private val ctx: Context) {
                     LISTS.forEach { url ->
                         runCatching {
                             val req = Request.Builder().url(url)
-                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/3.0.0")
+                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/3.1.0")
                                 .build()
                             http.newCall(req).execute().use { r ->
                                 if (r.isSuccessful) r.body?.string()?.let { out.append(it).append('\n') }
@@ -237,7 +237,7 @@ class AdBlocker(private val ctx: Context) {
     /** Downloads one list to disk (streamed, 304-aware). Returns true when new content was stored. */
     private fun download(url: String, f: File): Boolean {
         return try {
-            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/3.0.0")
+            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/3.1.0")
             if (f.exists() && f.length() > 2000) rb.header("If-Modified-Since", httpDate(f.lastModified()))
             http.newCall(rb.build()).execute().use { r ->
                 if (r.code == 304) {
@@ -409,7 +409,7 @@ class AdBlocker(private val ctx: Context) {
      * so a site the lists whitelist is not broken by them); then the host list / URL patterns.
      */
     fun shouldBlockRequest(url: String, reqHost: String, pageHost: String, type: Int): Boolean {
-        if (isEssential(reqHost) || isSpotifyEssential(url, reqHost, pageHost)) return false
+        if (isEssential(reqHost) || isSpotifyEssential(url, reqHost, pageHost) || isYoutubeEssential(url, reqHost, pageHost)) return false
         val r = engine.check(url, reqHost, pageHost, type, false)
         if (r == 1) return true
         if (r == 2) return false
@@ -440,6 +440,41 @@ class AdBlocker(private val ctx: Context) {
         if (onSpotify && (h == "spotify.com" || h.endsWith(".spotify.com") || h.endsWith(".akamaized.net") || h.endsWith(".fastly.net"))) {
             val low = url.lowercase()
             if (!low.contains("/ad-logic/") && !low.contains("/ads/")) return true
+        }
+        return false
+    }
+
+    /**
+     * Core YouTube / Shorts playback, API, attestation & connectivity endpoints must never be blocked
+     * by generic privacy/heuristic rules (blocking them triggers false "Check your internet connection" toasts),
+     * while all YouTube ad endpoints (`/pagead/`, `/api/stats/ads`, `/get_midroll_info`, `/ptracking`, etc.)
+     * remain strictly blocked.
+     */
+    internal fun isYoutubeEssential(url: String, reqHost: String, pageHost: String): Boolean {
+        val h = reqHost.lowercase()
+        val p = pageHost.lowercase()
+        val onYt = p == "youtube.com" || p.endsWith(".youtube.com") || p == "youtu.be" || p.endsWith(".youtube-nocookie.com")
+        if (h == "ytimg.com" || h.endsWith(".ytimg.com") ||
+            h == "ggpht.com" || h.endsWith(".ggpht.com") ||
+            h == "gstatic.com" || h.endsWith(".gstatic.com") ||
+            h == "googlevideo.com" || h.endsWith(".googlevideo.com")
+        ) return true
+        if (onYt && (h == "jnn-pa.googleapis.com" || h == "youtubei.googleapis.com" || h == "clients1.google.com" || h == "suggestqueries-clients6.youtube.com")) {
+            return true
+        }
+        val lowPath = url.substringAfter("://", "").substringAfter('/', "").substringBefore('?').substringBefore('#').lowercase()
+        if (onYt && (h == "google.com" || h.endsWith(".google.com")) && lowPath == "generate_204") return true
+        if (h == "youtube.com" || h.endsWith(".youtube.com") || h.endsWith(".youtube-nocookie.com")) {
+            if (h == "ads.youtube.com") return false
+            if (lowPath.startsWith("pagead/") || lowPath.startsWith("get_midroll") ||
+                lowPath.startsWith("api/stats/ads") || lowPath.startsWith("api/stats/atr") ||
+                lowPath.startsWith("pcs/activeview") || lowPath.startsWith("ptracking")
+            ) return false
+            return lowPath.startsWith("s/") ||
+                lowPath == "generate_204" ||
+                lowPath == "sw.js" ||
+                lowPath.startsWith("api/timedtext") ||
+                (lowPath.startsWith("youtubei/v1/") && !lowPath.startsWith("youtubei/v1/log_event"))
         }
         return false
     }
@@ -1184,6 +1219,7 @@ try{
     configurable:true
   });
 }catch(e){}
+var AD_HINT=/adPlacements|adSlots|playerAds|adBreak|adSlotRenderer|promotedSparkles|promotedVideo|PromotedVideo|WatchAds|displayAdRenderer|inFeedAdLayout|adClientParams/;
 var F=window.fetch;
 if(typeof F==='function'){
   window.fetch=function(a){
@@ -1191,14 +1227,23 @@ if(typeof F==='function'){
     try{
       var u=(typeof a==='string')?a:((a&&a.url)||'');
       if(u.indexOf('/youtubei/v1/player')<0&&u.indexOf('/youtubei/v1/next')<0&&
-         u.indexOf('/youtubei/v1/get_watch')<0&&u.indexOf('/youtubei/v1/reel/')<0&&
-         u.indexOf('/youtubei/v1/browse')<0&&u.indexOf('/youtubei/v1/search')<0)return p;
+         u.indexOf('/youtubei/v1/reel/')<0&&u.indexOf('/youtubei/v1/browse')<0&&
+         u.indexOf('/youtubei/v1/search')<0)return p;
       return p.then(function(res){
         try{
+          if(!res||!res.ok||res.status===204)return res;
+          var ct=(res.headers&&res.headers.get('content-type'))||'';
+          if(ct.indexOf('json')<0)return res;
           return res.clone().text().then(function(t){
             try{
+              if(!t||!AD_HINT.test(t))return res;
               var j=cleanBig(clean(JP.call(JSON,t)));
-              return new Response(JSON.stringify(j),{status:res.status,statusText:res.statusText,headers:res.headers});
+              var hdrs=new Headers(res.headers);
+              hdrs.delete('content-length');
+              hdrs.delete('content-encoding');
+              var nr=new Response(JSON.stringify(j),{status:res.status,statusText:res.statusText,headers:hdrs});
+              try{Object.defineProperty(nr,'url',{value:res.url,configurable:true});}catch(e2){}
+              return nr;
             }catch(e){return res;}
           },function(){return res;});
         }catch(e){return res;}

@@ -105,3 +105,28 @@
     public static void check(boolean);
     public static void require(boolean);
 }
+
+# Strip AndroidX & platform Trace section strings from release DEX cleanly.
+-assumenosideeffects class android.os.Trace {
+    public static void beginSection(...);
+    public static void endSection();
+    public static void beginAsyncSection(...);
+    public static void endAsyncSection(...);
+}
+-assumenosideeffects class androidx.tracing.Trace {
+    public static void beginSection(...);
+    public static void endSection();
+    public static void beginAsyncSection(...);
+    public static void endAsyncSection(...);
+}
+
+# Strip OkHttp & GMS/MLKit verbose debug logging calls from release DEX.
+-assumenosideeffects class okhttp3.internal.platform.Platform {
+    public void log(...);
+}
+-assumenosideeffects class com.google.android.gms.common.internal.GmsLogger {
+    public void d(...);
+    public void v(...);
+    public void i(...);
+    public void w(...);
+}

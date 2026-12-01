@@ -361,10 +361,16 @@ fun AurexTheme(
     val baseTextStyle = remember(dark) {
         TextStyle(color = palette.textPrimary, fontSize = 15.sp, letterSpacing = (-0.24).sp)
     }
+    val layoutDir = if (AppLang.isRtl(AppLang.ui)) {
+        androidx.compose.ui.unit.LayoutDirection.Rtl
+    } else {
+        androidx.compose.ui.unit.LayoutDirection.Ltr
+    }
     CompositionLocalProvider(
         LocalGlassStyle provides GlassStyle(ink, glass, haptics, glow, dark),
         LocalPalette provides palette,
-        LocalTextStyle provides baseTextStyle
+        LocalTextStyle provides baseTextStyle,
+        androidx.compose.ui.platform.LocalLayoutDirection provides layoutDir
     ) {
         ApplySystemBars(dark)
         content()

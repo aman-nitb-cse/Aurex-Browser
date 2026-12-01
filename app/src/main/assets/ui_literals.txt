@@ -1,30 +1,21 @@
-User-Agent
 If-Modified-Since
 EEE, dd MMM yyyy HH:mm:ss 'GMT'
 Mozilla/5.0 AurexBrowser
 MM-dd HH:mm:ss.SSS
-Crash
 App
 Device
 Android
-ROM build
-ABIs
- · 64-bit:  · 32-bit: 
-Page size
 Free storage
 Locale
 Video download
 Engine version
 Engine problem
 none recorded
-Native lib dir
 Engine executables
-Engine folder
 TIMEOUT: no answer from the engine within 20 s
 skipped (video download is off)
 \n--- Engine test ---\n
 \n--- Events (newest last) ---\n
-Aurex log
 Download
 Refresh
 Shield
@@ -34,29 +25,17 @@ Search
 Delete
 Copy
 Pause
-Pip
-Ellipsis
 Close
-Bolt
 Share
-Speaker
 Add
-Gear
 History
 Info
-Exclaim
 Desktop
-Moon
 Sleep
 Check
 Article
-Gauge
-Palette
-Globe
-House
 Repeat
 Lock
-Quality4K
 Fullscreen
 Folder
 Caption
@@ -66,27 +45,15 @@ Cookie
 Screenshot
 Tabs
 Swipe
-Disc
 Crop
-Package
 Video
-Doc
-Sheet
-Slides
 Archive
 Code
 Book
-Referer
-Accept
 Accept-Encoding
-Range
-Content-Type
-Content-Range
-Content-Length
 Media Playback
 Shown while Aurex Browser is playing media in the background
  - YouTube Music
-Aurex Browser
 Playing
 Paused
 Live
@@ -209,8 +176,6 @@ Empty response
 Connection ended early
 The server refused this link ()
 Fast
-lookup failed : 
-fast path failed :  
 Server ignored byte ranges
 Server limits parallel connections
 web page
@@ -309,7 +274,6 @@ Private  
 No normal tabs
 No private tabs
 Close tab
-Aurex
 Private
 Start page
 Close all tabs?
@@ -466,7 +430,6 @@ Dark websites
 Always
 Transparency
 Text size
-Favorites
 Recent sites
 Haptic feedback
 Medium
@@ -725,7 +688,6 @@ Swipe address bar
 Switch tabs
 Delete latest
 Press & hold
-Hold Tabs for new tab
 Hold menu for Settings
 Navigation
 Lists
@@ -932,8 +894,6 @@ SHA-256 verified · Match
 SHA-256 mismatch!
 Read aloud
 Stop reading
-Save offline
-Saved offline
 Print / PDF
 Page zoom
 Custom search engines
@@ -942,11 +902,6 @@ Search engine added
 Link you copied
 Export bookmarks (.html)
 Import bookmarks (.html)
-Clear offline pages
-Bookmark folder
-No offline pages
-Saved to offline reading list
-Offline reading list cleared
 Bookmarks exported (.html)
 Reader mode closed
 Read aloud stopped
@@ -977,7 +932,6 @@ Not now
 Add login
 Edit login
 Strong
-Offline pages
 Offline
 Vault
 Fill from Vault
@@ -1047,3 +1001,291 @@ Blocked background popup download
 Blocked drive-by ad download
 Confirm app package download
 APK download cancelled
+Add to home screen
+Hold Bookmark for list
+Keep previous page on Back
+Avoid reloading pages when going back
+Tabs position
+Wallpaper
+Start page wallpaper
+Crop for portrait & landscape
+Portrait crop
+Landscape crop
+Portrait zoom
+Landscape zoom
+Darken overlay
+Apply wallpaper
+Wallpaper removed
+Start page wallpaper applied
+Saved to Private bookmarks
+Private bookmark removed
+Drag box or corners · pinch to zoom
+Choose from gallery or image URL
+Pick a wallpaper
+Choose from Gallery
+Image URL
+Hide URL
+Default video & audio player
+Android settings
+System integration
+Rotate
+URL
+Last hour
+Last 24 hours
+Last 7 days
+Last 30 days
+All time
+Clear all history?
+Clear all
+History is already empty
+Reopen
+Reopened page
+Already bookmarked
+Shortcut name
+Enter app name
+Icon image
+Paste icon URL (https://…)
+Could not load selected icon image
+Could not load image from URL
+Crop icon (1:1)
+Add to home
+Reset toolbar
+Toolbar reset
+Find
+Hold + for Private tab
+Opens incognito with keyboard ready
+Aurex header
+Recent history
+Private bookmarks
+Manage
+Edit bookmark
+Add private bookmark
+Website link
+Site name (optional)
+Add to bookmarks
+Delete from history
+Removed from history
+Bookmark added
+Bookmark updated
+Added to Private bookmarks
+Enter a valid website link
+Frequently visited
+Remove from history
+Hold Tabs for full manager
+Tap opens quick tray · hold opens full screen
+Full tab manager
+Close quick tabs
+Close private tabs
+Private home
+New
+New private
+Switch to compact list
+Switch to card strip
+No private tabs open · tap + New
+No tabs open
+Reopen closed tab
+Private start page
+Drag icons to reposition · tap Done or empty space to finish
+Hold empty space on the home screen to shake and reposition bookmarks. Hold any item to edit or delete it.
+Switch to vertical list
+Switch to square cards
+No private tabs open
+Close other private tabs
+Close all private tabs
+  · tap to reopen
+ active
+ active rules
+ allowed
+ blocked
+ blocked hosts · Updated 
+ copied · clears in 30s
+ on
+ private saved
+ removed
+ saved
+ selected
+ site(s) excluded from save prompts
+ tabs · 
+ total
+ visited
+s left
++ Add
++ Add login
++ New
+API server updated
+AUTO
+Active
+Active ·  categories enabled
+Added '' to Home screen
+All
+All  login(s) will be permanently removed from this device. Export a backup first if needed.
+All categories, behavior toggles, whitelist and server will return to defaults.
+All checked passwords look safe
+All credentials stay encrypted locally in Android Keystore (AES-256-GCM) and are never uploaded or synced.
+All site permissions reset
+Allow rewinding back into skipped segments
+Apply
+Apply SponsorBlock on /shorts/ videos
+Audio track
+Aurex Audio Player
+BEST
+Best selects the highest resolution available (up to 4K). Per-website rules override default.
+Blocked suspicious download from 
+Bookmarked  pages
+Bookmarked 1 page
+Browse websites to see blocked domains here.
+Built-in
+Cache
+Chrome, Firefox, Edge & Bitwarden CSV format
+Cleared  from 
+Close other tabs
+Configure
+Connection is secure ·  blocked
+Cookies
+Cookies cleared for 
+Copy full configuration to clipboard
+Copy pass
+Copy user
+Could not export bookmarks
+Could not export passwords
+Could not export settings
+Could not pin shortcut
+Credentials are encrypted locally with Android Keystore AES-256-GCM.
+Credits
+Current page
+Current · 
+Custom DoH saved
+Custom for 
+Default: 
+Deleted  history items
+Deleted 1 history item
+Disabled
+Disabled on YouTube & Player
+DoH endpoint must start with https://
+Drag ≡ to reorder instantly, or swipe right to hide.
+Edit
+Enable
+Enabled
+Enter a YouTube @handle or channel name.
+Enter a valid http(s) filter list URL
+Enter a valid name and search URL
+Enter a valid website and password
+Enter or generate a strong password
+Export
+Fetch freshly submitted segments immediately
+File picker unavailable
+Filter list added · updating
+Finding best qualities…
+Freed  cache
+Gallery
+Generator
+Glass tint
+Group  
+Hide generator
+Highlight colored segments on video timeline
+History, cookies, cache and form data. Bookmarks, downloads and your Instagram / Facebook login stay (a fresh login on a "new device" can lock the account).
+IN MENU
+Ignore segments shorter than this
+Import
+Imported  bookmarks
+Imported  passwords
+LIVE
+Landscape
+Launcher does not support pinned shortcuts
+Length
+Load
+Local
+Login removed
+Login saved
+Login updated
+Low storage · only  free
+Merge  dupes
+Mobile
+Name
+Name (e.g. Kagi, Perplexity)
+Never skip sponsors on favorite creators
+Never-saved sites cleared
+No app installed for  links
+No blocked requests recorded this session.
+No closed tabs
+No history in 
+No matching logins
+No matching logins.
+No new bookmarks found in file
+No passwords to export
+No saved logins yet.
+No saved passwords to check
+No username
+No valid passwords found in CSV
+Normal
+Notifications allowed for 
+Notifications blocked for 
+Notify when a segment is skipped
+OK
+On
+Open Android Settings → Passwords & Autofill
+Open Files → Downloads/AurexBrowser
+Open a webpage first
+Open an article first
+Open in new tab
+Pages stay docked cleanly next to the toolbar with zero overlap.
+Passwords exported (.csv)
+Paste Aurex, ReVanced or official SponsorBlock JSON.
+Paste image URL (https://…)
+Permanently wipe the local encrypted vault
+Permissions reset
+Portrait
+Private Browsing
+Protected by phone lock ·  adult blocked
+Put  idle  to sleep
+Quality
+Queued downloads pause on mobile data and resume automatically on Wi-Fi.
+Re-translate using improved glossary & offline engine
+Reading page
+Recovered from a previous crash · Copy log in Settings → General
+Refresh language pack
+Refresh translations
+Remove  ?
+Removed  from history
+Reopen ()
+Reopened  tabs
+Restore configuration from clipboard text
+Restore default categories, behavior & server
+Restored "" ( tabs)
+SHA-256 hash prefix lookup (private)
+SITES ()
+Save aurex-sponsorblock.json backup
+Saves unencrypted CSV — keep file private
+Scan
+Search Bookmarks
+Search Downloads
+Search History
+Select a photo from your Gallery or load an image URL above, then crop it like your Gallery app.
+Select all
+Select quality
+Set Aurex as your default Video or Music player in Android Settings, or share any video/audio to play in Aurex.
+Show
+Sign in on any website or tap + Add login to store credentials encrypted locally.
+Skip 
+Skipped 
+Slow connection, switched to 
+Speed
+Start
+Subtitles
+Supports Aurex, ReVanced & SponsorBlock JSON
+Supports EasyList, uBlock Origin & Hosts formats.
+Tab
+Tab tools
+Toolbar floats over pages and auto-hides smoothly on scroll.
+Undo 
+Unpinned tabs will close (pinned tabs stay safe and closed tabs can be reopened).
+Updating
+Use %s where the search query goes (e.g. https://kagi.com/search?q=%s).
+Use Aurex Vault across Android apps & Passkeys
+Using default (%)
+Wallpaper applied
+Wants to use 
+Web App
+Whitelisted 
+Zero out skipped segments & saved time
+· Sleeping

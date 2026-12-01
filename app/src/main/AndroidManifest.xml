@@ -122,6 +122,23 @@
             android:resizeableActivity="true"
             android:theme="@style/Theme.Aurex.Player"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|fontScale|uiMode">
+            <!-- Scheme-less VIEW filter: required by Android / HyperOS / MIUI / One UI Settings -> Default Apps -> Play video -->
+            <intent-filter android:label="Aurex Video Player">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="video/mp4" />
+                <data android:mimeType="video/x-matroska" />
+                <data android:mimeType="video/webm" />
+                <data android:mimeType="video/3gpp" />
+                <data android:mimeType="video/quicktime" />
+                <data android:mimeType="video/avi" />
+                <data android:mimeType="video/x-msvideo" />
+                <data android:mimeType="video/mpeg" />
+                <data android:mimeType="video/mp2t" />
+                <data android:mimeType="application/mp4" />
+                <data android:mimeType="application/x-matroska" />
+            </intent-filter>
             <!-- Open external videos (Files, Gallery, Telegram, WhatsApp, URLs) & set as Default video player -->
             <intent-filter android:label="Aurex Video Player">
                 <action android:name="android.intent.action.VIEW" />
@@ -132,26 +149,21 @@
                 <data android:scheme="http" />
                 <data android:scheme="https" />
                 <data android:mimeType="video/*" />
-            </intent-filter>
-            <intent-filter android:label="Aurex Video Player">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" />
-                <data android:scheme="file" />
-                <data android:scheme="http" />
-                <data android:scheme="https" />
                 <data android:mimeType="application/vnd.apple.mpegurl" />
                 <data android:mimeType="application/x-mpegurl" />
                 <data android:mimeType="application/dash+xml" />
                 <data android:mimeType="application/mp4" />
                 <data android:mimeType="application/x-matroska" />
             </intent-filter>
-            <!-- Appear in Android's Video Share menu ("Play in Aurex") -->
-            <intent-filter android:label="Play in Aurex">
+            <!-- Appear in Android's Video Share sheet ("Play video in Aurex") -->
+            <intent-filter android:label="Play video in Aurex">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="video/*" />
+                <data android:mimeType="application/mp4" />
+                <data android:mimeType="application/x-matroska" />
+                <data android:mimeType="application/vnd.apple.mpegurl" />
+                <data android:mimeType="application/x-mpegurl" />
             </intent-filter>
         </activity>
 
@@ -162,6 +174,22 @@
             android:label="Aurex Audio Player"
             android:theme="@style/Theme.Aurex.Player"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|fontScale|uiMode">
+            <!-- Default Music App eligibility in Android / HyperOS / One UI Settings -> Default Apps -> Music -->
+            <intent-filter android:label="Aurex Audio Player">
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.APP_MUSIC" />
+            </intent-filter>
+            <!-- Scheme-less VIEW filter: required by Android / HyperOS / MIUI Default Audio Player & File Managers -->
+            <intent-filter android:label="Aurex Audio Player">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/x-ogg" />
+                <data android:mimeType="application/itunes" />
+                <data android:mimeType="application/flac" />
+            </intent-filter>
             <intent-filter android:label="Aurex Audio Player">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -171,11 +199,26 @@
                 <data android:scheme="http" />
                 <data android:scheme="https" />
                 <data android:mimeType="audio/*" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/x-ogg" />
+                <data android:mimeType="application/itunes" />
+                <data android:mimeType="application/flac" />
             </intent-filter>
+            <!-- Appear in Android's Audio Share sheet (single & multiple audio files) -->
             <intent-filter android:label="Play audio in Aurex">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="audio/*" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/x-ogg" />
+                <data android:mimeType="application/flac" />
+            </intent-filter>
+            <intent-filter android:label="Play audio in Aurex">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/x-ogg" />
             </intent-filter>
         </activity>
 
