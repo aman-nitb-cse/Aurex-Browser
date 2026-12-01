@@ -51,6 +51,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 // Compiled once; building a Regex on every call is wasted work on hot paths.
+private val MARKDOWN_STRIP_RE = Regex("[#*`>]")
 private val VERSION_DIGITS_RE = Regex("\\d+")
 
 /**
@@ -185,7 +186,7 @@ object Updater {
             }
             pick
         }
-        val notes = latest.o.optString("body").replace(Regex("[#*`>]"), "").trim().take(700)
+        val notes = latest.o.optString("body").replace(MARKDOWN_STRIP_RE, "").trim().take(700)
         val info = Info(
             version = latest.ver,
             notes = notes,

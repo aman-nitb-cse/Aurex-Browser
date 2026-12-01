@@ -233,17 +233,21 @@ fun SwipeActionRow(
 }
 
 /**
- * Bidirectional Apple Safari iOS 27 120 FPS swipe-to-close wrapper for Tab Grid cards.
- * Zero coroutine churn during active finger drag + strict directional slop locking.
+ * Dual-action 120 FPS swipe wrapper for Tab Grid cards & Tab List rows:
+ *  - Swipe RIGHT -> Red delete panel; closes the tab smoothly off-screen.
+ *  - Swipe LEFT  -> Accent menu panel; opens the tab quick-action options (Pin, Split, Sleep, Group, Close)
+ *                   and springs back cleanly.
  */
 @Composable
 fun SwipeTabCard(
     enabled: Boolean,
     onClose: () -> Unit,
+    onMenu: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
     cornerDp: Dp = 26.dp,
     content: @Composable () -> Unit
 ) {
+    val style = LocalGlassStyle.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val offset = remember { Animatable(0f) }
@@ -252,6 +256,17 @@ fun SwipeTabCard(
     var widthPx by remember { mutableFloatStateOf(1f) }
     var armed by remember { mutableStateOf(false) }
     val onCloseNow by rememberUpdatedState(onClose)
+    val onMenuNow by rememberUpdatedState(onMenu)
+    val hasMenu = onMenu != null
+
+    LaunchedEffect(enabled) {
+        if (!enabled && (isDragging || offset.value != 0f)) {
+            isDragging = false
+            liveX = 0f
+            armed = false
+            offset.animateTo(0f, spring(dampingRatio = 0.8f, stiffness = 500f))
+        }
+    }
 
     val dir by remember {
         derivedStateOf {
@@ -268,7 +283,7 @@ fun SwipeTabCard(
     Box(
         modifier
             .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
-            .pointerInput(enabled) {
+            .pointerInput(enabled, hasMenu) {
                 if (!enabled) return@pointerInput
                 val slop = viewConfiguration.touchSlop * 1.30f
                 val tracker = VelocityTracker()
@@ -280,7 +295,9 @@ fun SwipeTabCard(
                     var accY = 0f
                     var dragging = false
                     armed = false
-                    val threshold = (size.width * 0.36f).coerceAtLeast(1f)
+                    val rightThreshold = (size.width * 0.34f).coerceAtLeast(1f)
+                    val leftThreshold = minOf(size.width * 0.30f, 88.dp.toPx()).coerceAtLeast(1f)
+                    val maxLeft = if (hasMenu) minOf(size.width * 0.52f, 148.dp.toPx()) else size.width * 1.3f
 
                     while (true) {
                         val ev = awaitPointerEvent(PointerEventPass.Main)
@@ -299,12 +316,12 @@ fun SwipeTabCard(
                                 isDragging = true
                                 ch.consume()
                                 scope.launch { offset.stop() }
-                                liveX = accX
+                                liveX = accX.coerceIn(-maxLeft, size.width * 1.3f)
                             }
                         } else {
                             ch.consume()
-                            val next = (liveX + delta.x).coerceIn(-size.width * 1.3f, size.width * 1.3f)
-                            val nowArmed = abs(next) >= threshold
+                            val next = (liveX + delta.x).coerceIn(-maxLeft, size.width * 1.3f)
+                            val nowArmed = if (next >= 0f) next >= rightThreshold else abs(next) >= leftThreshold
                             if (nowArmed && !armed) Haptics.fire(view, Hx.THRESHOLD)
                             armed = nowArmed
                             liveX = next
@@ -314,19 +331,32 @@ fun SwipeTabCard(
                     if (dragging) {
                         val x = liveX
                         val vx = tracker.calculateVelocity().x
-                        val direction = if (x >= 0f) 1f else -1f
-                        val flick = abs(x) > threshold * 0.42f && vx * direction > 600f
                         armed = false
+                        val closeRight = x >= rightThreshold || (x > rightThreshold * 0.42f && vx > 600f)
+                        val triggerLeft = x <= -leftThreshold || (x < -leftThreshold * 0.42f && vx < -600f)
                         scope.launch {
                             offset.snapTo(x)
                             isDragging = false
                             liveX = 0f
-                            if (abs(x) >= threshold || flick) {
-                                Haptics.fire(view, Hx.WARN)
-                                offset.animateTo(direction * size.width * 1.25f, tween(170, easing = FastOutLinearInEasing))
-                                onCloseNow()
-                            } else {
-                                offset.animateTo(0f, spring(dampingRatio = 0.68f, stiffness = 480f))
+                            when {
+                                closeRight -> {
+                                    Haptics.fire(view, Hx.WARN)
+                                    offset.animateTo(size.width * 1.25f, tween(170, easing = FastOutLinearInEasing))
+                                    onCloseNow()
+                                }
+                                triggerLeft && hasMenu -> {
+                                    Haptics.fire(view, Hx.TAP)
+                                    onMenuNow?.invoke()
+                                    offset.animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 540f))
+                                }
+                                triggerLeft && !hasMenu -> {
+                                    Haptics.fire(view, Hx.WARN)
+                                    offset.animateTo(-size.width * 1.25f, tween(170, easing = FastOutLinearInEasing))
+                                    onCloseNow()
+                                }
+                                else -> {
+                                    offset.animateTo(0f, spring(dampingRatio = 0.68f, stiffness = 480f))
+                                }
                             }
                         }
                     }
@@ -334,30 +364,32 @@ fun SwipeTabCard(
             }
     ) {
         if (dir != 0) {
-            val closeBg = Bad
+            val isMenuDir = dir < 0 && hasMenu
+            val panelBg = if (isMenuDir) style.accent else Bad
             Box(
                 Modifier
                     .matchParentSize()
                     .drawBehind {
                         val x = if (isDragging) liveX else offset.value
-                        val p = (abs(x) / widthPx).coerceIn(0f, 1f)
+                        val denom = if (isMenuDir) minOf(widthPx * 0.45f, 130.dp.toPx()).coerceAtLeast(1f) else widthPx
+                        val p = (abs(x) / denom).coerceIn(0f, 1f)
                         drawRoundRect(
-                            color = closeBg.copy(alpha = (0.28f + 0.64f * p).coerceIn(0f, 0.92f)),
+                            color = panelBg.copy(alpha = (0.28f + 0.64f * p).coerceIn(0f, 0.92f)),
                             cornerRadius = CornerRadius(cornerDp.toPx())
                         )
                     }
             ) {
                 Icon(
-                    AppleIcons.Delete,
-                    "Close tab",
+                    if (isMenuDir) AppleIcons.MoreVert else AppleIcons.Delete,
+                    if (isMenuDir) "Tab options" else "Close tab",
                     tint = Color.White,
                     modifier = Modifier
                         .align(if (dir > 0) Alignment.CenterStart else Alignment.CenterEnd)
-                        .padding(horizontal = 22.dp)
-                        .size(26.dp)
+                        .padding(horizontal = 20.dp)
+                        .size(24.dp)
                         .graphicsLayer {
                             val x = if (isDragging) liveX else offset.value
-                            val a = ((abs(x) - 14.dp.toPx()) / 42.dp.toPx()).coerceIn(0f, 1f)
+                            val a = ((abs(x) - 12.dp.toPx()) / 38.dp.toPx()).coerceIn(0f, 1f)
                             alpha = a
                             val sc = (0.65f + 0.35f * a) * popState.value
                             scaleX = sc; scaleY = sc
@@ -369,13 +401,14 @@ fun SwipeTabCard(
             Modifier.graphicsLayer {
                 val x = if (isDragging) liveX else offset.value
                 if (x != 0f) {
+                    val isMenuDir = x < 0f && hasMenu
                     val frac = (abs(x) / widthPx).coerceIn(0f, 1f)
                     translationX = x
-                    rotationZ = (x / widthPx).coerceIn(-1.2f, 1.2f) * 6.5f
-                    val sc = 1f - 0.045f * frac
+                    rotationZ = (x / widthPx).coerceIn(-1.2f, 1.2f) * (if (isMenuDir) 2.5f else 6.5f)
+                    val sc = 1f - (if (isMenuDir) 0.02f else 0.045f) * frac
                     scaleX = sc
                     scaleY = sc
-                    alpha = (1f - 0.58f * frac).coerceIn(0.25f, 1f)
+                    alpha = if (isMenuDir) 1f else (1f - 0.58f * frac).coerceIn(0.25f, 1f)
                 }
             }
         ) { content() }
@@ -455,11 +488,12 @@ fun Modifier.edgeSwipeBack(
                         isDragging = false
                         liveX = 0f
                         if (commit) {
-                            dragX.animateTo(size.width.toFloat(), tween(160, easing = FastOutLinearInEasing))
+                            Haptics.fire(view, Hx.WINDOW_CLOSE)
+                            dragX.animateTo(size.width.toFloat(), tween(165, easing = AurexMotion.EaseApple))
                             currentBack()
                             dragX.snapTo(0f)
                         } else {
-                            dragX.animateTo(0f, spring(dampingRatio = 0.74f, stiffness = 500f))
+                            dragX.animateTo(0f, AurexMotion.SpringFluid)
                         }
                     }
                 }
@@ -470,7 +504,10 @@ fun Modifier.edgeSwipeBack(
             if (x > 0f) {
                 translationX = x
                 val f = (x / size.width.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                alpha = (1f - 0.18f * f).coerceIn(0.6f, 1f)
+                val sc = 1f - 0.022f * f
+                scaleX = sc
+                scaleY = sc
+                alpha = (1f - 0.16f * f).coerceIn(0.65f, 1f)
             }
         }
 }

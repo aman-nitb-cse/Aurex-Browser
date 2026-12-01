@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
@@ -13,6 +14,7 @@ import kotlinx.coroutines.launch
 import okhttp3.Request
 import android.os.Handler
 import android.os.Looper
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -30,6 +32,21 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - cosmetic CSS (hides empty ad slots)
  *  - YouTube network + DOM rules that skip and hide pre/mid-roll ads
  */
+data class BuiltinFilterList(
+    val id: String,
+    val name: String,
+    val category: String,
+    val source: String,
+    val url: String
+)
+
+data class CustomFilterList(
+    val id: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true
+)
+
 class AdBlocker(private val ctx: Context) {
     private val hosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val cache = File(ctx.filesDir, "ab_hosts.txt")
@@ -59,10 +76,97 @@ class AdBlocker(private val ctx: Context) {
     @Volatile var onEngineReady: (() -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
     private val busy = AtomicBoolean(false)
+    private val prefs = ctx.getSharedPreferences("liquid", Context.MODE_PRIVATE)
 
-    private fun listFile(l: FilterList) = File(ctx.filesDir, "fl_${l.id}.txt")
+    /** Built-in filter list ids toggled off by the user. */
+    var disabledLists by mutableStateOf(prefs.getStringSet("ab_disabled_lists", emptySet()).orEmpty().toSet())
+        private set
+
+    /** User-added custom EasyList / uBO / Hosts filter URLs. */
+    val customLists = mutableStateListOf<CustomFilterList>()
+
+    /** Automatic filter list update interval in days (1, 2, or 7). */
+    var updateDays by mutableIntStateOf(prefs.getInt("ab_update_days", 2).coerceIn(1, 7))
+        private set
+
+    /** Dedicated badware/phishing host set parsed from uBO Badware list for proactive main-frame warnings. */
+    private val badwareHosts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun listFile(id: String) = File(ctx.filesDir, "fl_${id}.txt")
+
+    fun isBuiltinEnabled(id: String): Boolean = id !in disabledLists
+
+    fun setUpdateIntervalDays(days: Int) {
+        val d = days.coerceIn(1, 7)
+        updateDays = d
+        prefs.edit().putInt("ab_update_days", d).apply()
+    }
+
+    fun toggleBuiltinList(id: String, enabled: Boolean) {
+        val next = if (enabled) disabledLists - id else disabledLists + id
+        if (next == disabledLists) return
+        disabledLists = next
+        prefs.edit().putStringSet("ab_disabled_lists", next).apply()
+        scope.launch {
+            rebuildEngine()
+            if (enabled && !listFile(id).exists()) refresh(true)
+        }
+    }
+
+    fun addCustomList(name: String, url: String): Boolean {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("https://", true) && !cleanUrl.startsWith("http://", true)) return false
+        if (customLists.any { it.url.equals(cleanUrl, ignoreCase = true) }) return false
+        val cleanName = name.trim().ifBlank { hostOf(cleanUrl).ifBlank { "Custom list" } }.take(32)
+        val id = "custom_${System.currentTimeMillis()}"
+        customLists.add(CustomFilterList(id, cleanName, cleanUrl, true))
+        saveCustomLists()
+        refresh(true)
+        return true
+    }
+
+    fun toggleCustomList(id: String, enabled: Boolean) {
+        val idx = customLists.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        customLists[idx] = customLists[idx].copy(enabled = enabled)
+        saveCustomLists()
+        scope.launch { rebuildEngine() }
+    }
+
+    fun removeCustomList(id: String) {
+        customLists.removeAll { it.id == id }
+        saveCustomLists()
+        runCatching { listFile(id).delete() }
+        scope.launch { rebuildEngine() }
+    }
+
+    fun listFileBytes(id: String): Long = runCatching { listFile(id).takeIf { it.exists() }?.length() ?: 0L }.getOrDefault(0L)
+
+    private fun loadCustomLists() {
+        runCatching {
+            val raw = prefs.getString("ab_custom_lists_v1", null) ?: return
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id")
+                val url = o.optString("url")
+                if (id.isNotBlank() && url.startsWith("http", true)) {
+                    customLists.add(CustomFilterList(id, o.optString("name").ifBlank { hostOf(url) }, url, o.optBoolean("en", true)))
+                }
+            }
+        }
+    }
+
+    private fun saveCustomLists() {
+        val arr = JSONArray()
+        customLists.forEach { c ->
+            arr.put(JSONObject().put("id", c.id).put("name", c.name).put("url", c.url).put("en", c.enabled))
+        }
+        prefs.edit().putString("ab_custom_lists_v1", arr.toString()).apply()
+    }
 
     init {
+        loadCustomLists()
         BUILTIN.split('|').forEach { addHost(it) }
         hostCount = hosts.size
         // Parse bundled + cached filter lists off the UI thread so Frame 1 launches instantaneously.
@@ -87,14 +191,15 @@ class AdBlocker(private val ctx: Context) {
         scope.launch {
             if (!busy.compareAndSet(false, true)) return@launch
             try {
-                updating = true
+                main.post { updating = true }
                 val now = System.currentTimeMillis()
-                if (force || !cache.exists() || now - cache.lastModified() >= 7L * 86400_000L) {
+                val intervalMs = updateDays.coerceIn(1, 7).toLong() * 86_400_000L
+                if (force || !cache.exists() || now - cache.lastModified() >= maxOf(intervalMs, 3L * 86_400_000L)) {
                     val out = StringBuilder()
                     LISTS.forEach { url ->
                         runCatching {
                             val req = Request.Builder().url(url)
-                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/2.0")
+                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/3.0.0")
                                 .build()
                             http.newCall(req).execute().use { r ->
                                 if (r.isSuccessful) r.body?.string()?.let { out.append(it).append('\n') }
@@ -104,18 +209,26 @@ class AdBlocker(private val ctx: Context) {
                     if (out.isNotEmpty()) {
                         cache.writeText(out.toString())
                         out.lineSequence().forEach { parseHostsLine(it) }
-                        hostCount = hosts.size
+                        val hc = hosts.size
+                        main.post { hostCount = hc }
                     }
                 }
                 var changed = false
-                for (l in FILTER_LISTS) {
-                    val f = listFile(l)
-                    if (!force && f.exists() && now - f.lastModified() < 2L * 86400_000L) continue
+                for (l in BUILTIN_LISTS) {
+                    if (!isBuiltinEnabled(l.id)) continue
+                    val f = listFile(l.id)
+                    if (!force && f.exists() && now - f.lastModified() < intervalMs) continue
                     if (download(l.url, f)) changed = true
+                }
+                for (c in customLists.toList()) {
+                    if (!c.enabled) continue
+                    val f = listFile(c.id)
+                    if (!force && f.exists() && now - f.lastModified() < intervalMs) continue
+                    if (download(c.url, f)) changed = true
                 }
                 if (changed) rebuildEngine()
             } finally {
-                updating = false
+                main.post { updating = false }
                 busy.set(false)
             }
         }
@@ -124,7 +237,7 @@ class AdBlocker(private val ctx: Context) {
     /** Downloads one list to disk (streamed, 304-aware). Returns true when new content was stored. */
     private fun download(url: String, f: File): Boolean {
         return try {
-            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/2.0")
+            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/3.0.0")
             if (f.exists() && f.length() > 2000) rb.header("If-Modified-Since", httpDate(f.lastModified()))
             http.newCall(rb.build()).execute().use { r ->
                 if (r.code == 304) {
@@ -177,18 +290,71 @@ class AdBlocker(private val ctx: Context) {
         val inputs = ArrayList<() -> java.io.InputStream?>()
         inputs.add { ctx.assets.open("filters_builtin.txt") }
         var newest = 0L
-        for (l in FILTER_LISTS) {
-            val f = listFile(l)
+        badwareHosts.clear()
+        for (l in BUILTIN_LISTS) {
+            if (!isBuiltinEnabled(l.id)) continue
+            val f = listFile(l.id)
+            if (f.exists()) {
+                inputs.add { f.inputStream() }
+                if (f.lastModified() > newest) newest = f.lastModified()
+                if (l.id == "ubo_badware") indexBadwareFile(f)
+            }
+        }
+        for (c in customLists.toList()) {
+            if (!c.enabled) continue
+            val f = listFile(c.id)
             if (f.exists()) {
                 inputs.add { f.inputStream() }
                 if (f.lastModified() > newest) newest = f.lastModified()
             }
         }
         engine.rebuild(inputs)
-        ruleCount = engine.ruleCount
-        lastUpdate = newest
+        val rc = engine.ruleCount
         val cb = onEngineReady
-        if (cb != null) main.post { cb() }
+        main.post {
+            ruleCount = rc
+            lastUpdate = newest
+            cb?.invoke()
+        }
+    }
+
+    private fun indexBadwareFile(f: File) {
+        runCatching {
+            f.bufferedReader().useLines { lines ->
+                lines.forEach { raw ->
+                    val s = raw.trim()
+                    if (s.startsWith("||") && !s.contains('$') && !s.contains('/') && !s.contains('*')) {
+                        val dom = s.removePrefix("||").removeSuffix("^").lowercase().removePrefix("www.").trim('.')
+                        if (dom.length in 4..100 && '.' in dom && !dom.startsWith("!")) {
+                            badwareHosts.add(dom)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** True when [host] is listed on the uBlock Badware / phishing malware list. */
+    fun isBadwareHost(host: String): Boolean {
+        if (!isBuiltinEnabled("ubo_badware") || badwareHosts.isEmpty()) return false
+        var h = host.lowercase().removePrefix("www.").trim('.')
+        if (h.isEmpty() || isEssential(h)) return false
+        while (h.contains('.')) {
+            if (h in badwareHosts) return true
+            h = h.substringAfter('.')
+        }
+        return false
+    }
+
+    /** Categorizes a blocked request for the Privacy Dashboard (Ad vs Tracker vs Badware). */
+    fun classifyBlock(url: String, reqHost: String): BlockCategory {
+        if (isBadwareHost(reqHost)) return BlockCategory.BADWARE
+        val lowHost = reqHost.lowercase()
+        val lowUrl = url.lowercase()
+        if (TRACKER_HINT_RE.containsMatchIn(lowHost) || TRACKER_HINT_RE.containsMatchIn(lowUrl)) {
+            return BlockCategory.TRACKER
+        }
+        return BlockCategory.AD
     }
 
     private fun parseHostsLine(raw: String) {
@@ -243,7 +409,7 @@ class AdBlocker(private val ctx: Context) {
      * so a site the lists whitelist is not broken by them); then the host list / URL patterns.
      */
     fun shouldBlockRequest(url: String, reqHost: String, pageHost: String, type: Int): Boolean {
-        if (isEssential(reqHost)) return false
+        if (isEssential(reqHost) || isSpotifyEssential(url, reqHost, pageHost)) return false
         val r = engine.check(url, reqHost, pageHost, type, false)
         if (r == 1) return true
         if (r == 2) return false
@@ -254,6 +420,28 @@ class AdBlocker(private val ctx: Context) {
     private fun isEssential(host: String): Boolean {
         val h = host.lowercase()
         return ESSENTIAL.any { h == it || h.endsWith(".$it") }
+    }
+
+    /** Spotify Web Player DRM (Widevine), auth, API & audio CDN requests must never be blocked. */
+    private fun isSpotifyEssential(url: String, reqHost: String, pageHost: String): Boolean {
+        val h = reqHost.lowercase()
+        val p = pageHost.lowercase()
+        val onSpotify = p == "spotify.com" || p.endsWith(".spotify.com")
+        if (h == "scdn.co" || h.endsWith(".scdn.co") ||
+            h == "spotifycdn.com" || h.endsWith(".spotifycdn.com") ||
+            h == "spotifycdn.net" || h.endsWith(".spotifycdn.net") ||
+            h == "accounts.spotify.com" || h == "apresolve.spotify.com" ||
+            h == "open.spotify.com" || h == "api.spotify.com" ||
+            h.contains("spclient.spotify.com") || h.endsWith(".wg.spotify.com") ||
+            h.contains("audio-ak-spotify") || h.contains("audio4-ak-spotify")
+        ) {
+            return true
+        }
+        if (onSpotify && (h == "spotify.com" || h.endsWith(".spotify.com") || h.endsWith(".akamaized.net") || h.endsWith(".fastly.net"))) {
+            val low = url.lowercase()
+            if (!low.contains("/ad-logic/") && !low.contains("/ads/")) return true
+        }
+        return false
     }
 
     /** Best guess of the resource type from the file extension / Accept header (0 = unknown). */
@@ -286,9 +474,11 @@ class AdBlocker(private val ctx: Context) {
             ";(document.head||document.documentElement).appendChild(s);}catch(e){}})();"
     }
 
-    private class FilterList(val id: String, val url: String)
-
     companion object {
+        private val TRACKER_HINT_RE = Regex(
+            """(analytics|telemetry|metric|pixel|beacon|track|tagmanager|googletagmanager|hotjar|mixpanel|amplitude|segment|fullstory|clarity\.ms|scorecardresearch|quantserve|newrelic|sentry|datadog|bugsnag|matomo|plausible|statcounter|chartbeat|branch\.io|appsflyer|adjust\.com|kochava|braze|clevertap|moengage|onesignal|omtrdc|demdex|krxd|bluekai|rlcdn|tapad|liveramp|crwdcntrl|connect\.facebook\.net|tr\.snapchat|analytics\.tiktok)""",
+            RegexOption.IGNORE_CASE
+        )
         /** Tracking query parameters stripped from top-level links (never touches auth/payment/Meta URLs). */
         private val TRACKING_PARAMS = setOf(
             "fbclid", "gclid", "gbraid", "wbraid", "dclid", "msclkid", "yclid", "twclid",
@@ -332,17 +522,17 @@ class AdBlocker(private val ctx: Context) {
         )
         private const val MAX_LIST_BYTES = 40L * 1024 * 1024
 
-        /** Real-world filter lists (Adblock-Plus syntax). EasyList already contains the adult-site ad sections. */
-        private val FILTER_LISTS = listOf(
-            FilterList("easylist", "https://easylist.to/easylist/easylist.txt"),
-            FilterList("easyprivacy", "https://easylist.to/easylist/easyprivacy.txt"),
-            FilterList("ubo_filters", "https://ublockorigin.github.io/uAssets/filters/filters.txt"),
-            FilterList("ubo_badware", "https://ublockorigin.github.io/uAssets/filters/badware.txt"),
-            FilterList("ubo_unbreak", "https://ublockorigin.github.io/uAssets/filters/unbreak.txt"),
-            FilterList("adg_base", "https://filters.adtidy.org/extension/ublock/filters/2.txt"),
-            FilterList("adg_mobile", "https://filters.adtidy.org/extension/ublock/filters/11.txt"),
-            FilterList("ubo_privacy", "https://ublockorigin.github.io/uAssets/filters/privacy.txt"),
-            FilterList("ubo_quickfixes", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt")
+        /** Transparent, toggleable built-in Adblock-Plus / uBlock filter lists. */
+        val BUILTIN_LISTS = listOf(
+            BuiltinFilterList("easylist", "EasyList", "Ads", "easylist.to", "https://easylist.to/easylist/easylist.txt"),
+            BuiltinFilterList("easyprivacy", "EasyPrivacy", "Trackers", "easylist.to", "https://easylist.to/easylist/easyprivacy.txt"),
+            BuiltinFilterList("ubo_filters", "uBlock Filters", "Ads", "uBlockOrigin/uAssets", "https://ublockorigin.github.io/uAssets/filters/filters.txt"),
+            BuiltinFilterList("ubo_privacy", "uBlock Privacy", "Trackers", "uBlockOrigin/uAssets", "https://ublockorigin.github.io/uAssets/filters/privacy.txt"),
+            BuiltinFilterList("ubo_badware", "uBlock Badware Risks", "Security", "uBlockOrigin/uAssets", "https://ublockorigin.github.io/uAssets/filters/badware.txt"),
+            BuiltinFilterList("ubo_unbreak", "uBlock Unbreak", "Fixes", "uBlockOrigin/uAssets", "https://ublockorigin.github.io/uAssets/filters/unbreak.txt"),
+            BuiltinFilterList("ubo_quickfixes", "uBlock Quick Fixes", "Fixes", "uBlockOrigin/uAssets", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt"),
+            BuiltinFilterList("adg_base", "AdGuard Base", "Ads", "AdguardTeam", "https://filters.adtidy.org/extension/ublock/filters/2.txt"),
+            BuiltinFilterList("adg_mobile", "AdGuard Mobile Ads", "Mobile Ads", "AdguardTeam", "https://filters.adtidy.org/extension/ublock/filters/11.txt")
         )
 
         private val LISTS = listOf(
@@ -353,7 +543,7 @@ class AdBlocker(private val ctx: Context) {
         private val URL_RULES = listOf(
             Regex("""/pagead/|/adsbygoogle|/adserver|/adservice|/get_midroll|/api/stats/ads""", RegexOption.IGNORE_CASE),
             Regex("""[-_./](ad|ads|adv|advert|advertisement|sponsor|sponsored)[-_./=]""", RegexOption.IGNORE_CASE),
-            Regex("""[-_./](track|tracker|tracking|pixel|beacon|telemetry|analytics|collect|metrics)[-_./=]""", RegexOption.IGNORE_CASE),
+            Regex("""[-_./](tracker|tracking|pixel|beacon|telemetry|analytics|collect|metrics)[-_./=]""", RegexOption.IGNORE_CASE),
             Regex("""[-_./](popunder|popup|interstitial|prebid|bidder|rtb|impression|clicktrack|clickid|affiliate)[-_./=]""", RegexOption.IGNORE_CASE),
             Regex("""\.(gif|png|jpg)(\?|#)?.*(utm_|ad_|adid|click|impression|track)""", RegexOption.IGNORE_CASE),
             Regex("""(doubleclick|googlesyndication|googleadservices|googleads|adnxs|taboola|outbrain|popads|propellerads|exoclick|adsterra|amazon-adsystem|adsrvr|rubiconproject|pubmatic|openx|criteo|moatads|teads|adform|yieldmo|smartadserver)\.(net|com|org|io)""", RegexOption.IGNORE_CASE),
@@ -729,17 +919,27 @@ try{
  };
 }catch(e){}
 
-/* Block fake push-notification spam prompts ("Allow notifications to prove you're human / play video"). */
+/* Per-site Notification permission + spam prompt guard. */
 try{
  if(window.Notification&&typeof Notification.requestPermission==='function'){
   var origNP=Notification.requestPermission.bind(Notification);
   Notification.requestPermission=function(cb){
    try{
+    var st=(B&&typeof B.notifPerm==='function')?B.notifPerm():0;
+    if(st===2){
+     if(typeof cb==='function')try{cb('denied');}catch(e){}
+     return Promise.resolve('denied');
+    }
+    if(st===1){
+     if(typeof cb==='function')try{cb('granted');}catch(e){}
+     return Promise.resolve('granted');
+    }
     var recent=(T()-tap.t)<2500;
     if(!recent||B.popup(location.href,0)===true){
      if(typeof cb==='function')try{cb('denied');}catch(e){}
      return Promise.resolve('denied');
     }
+    if(B&&typeof B.askNotif==='function'){B.askNotif();}
    }catch(e){}
    return origNP(cb);
   };

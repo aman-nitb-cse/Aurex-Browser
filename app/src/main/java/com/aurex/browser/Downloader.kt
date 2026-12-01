@@ -66,9 +66,15 @@ private val HLS_BANDWIDTH_RE = Regex("""[:,]BANDWIDTH=(\d+)""")
 private val HLS_AVG_BANDWIDTH_RE = Regex("""AVERAGE-BANDWIDTH=(\d+)""")
 private val HLS_RESOLUTION_RE = Regex("""RESOLUTION=(\d+)x(\d+)""")
 private val HLS_ATTR_RE = Regex("""([A-Z0-9-]+)=("[^"]*"|[^,]*)""")
+private val CD_FILENAME_STAR_RE = Regex("""filename\*\s*=\s*[^']*'[^']*'([^;]+)""", RegexOption.IGNORE_CASE)
+private val CD_FILENAME_PLAIN_RE = Regex("""filename\s*=\s*"?([^";]+)"?""", RegexOption.IGNORE_CASE)
+private val URL_HEIGHT_RE = Regex("""(?<![0-9])(2160|1440|1080|720|540|480|360|240)p?(?![0-9a-z])""", RegexOption.IGNORE_CASE)
+private val YTDLP_PROGRESS_RE = Regex("""(\d+(?:\.\d+)?)%\s+of\s+~?\s*(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)""")
+private val YTDLP_DEST_RE = Regex("""(?:Destination:|Merging formats into)\s*"?([^"\n]+?)"?\s*$""")
 
 enum class DlStatus { QUEUED, RUNNING, PAUSED, DONE, FAILED }
 enum class DlKind { FILE, HLS, YTDLP }
+enum class DlPhase { INITIALIZING, DOWNLOADING, MERGING, FINISHING }
 
 class DlItem(
     val id: Int,
@@ -111,8 +117,9 @@ class DlItem(
     var speed by mutableLongStateOf(0L)
     var eta by mutableLongStateOf(-1L)
     var status by mutableStateOf(DlStatus.QUEUED)
+    var phase by mutableStateOf(DlPhase.INITIALIZING)
     var error by mutableStateOf<String?>(null)
-    var partsUsed by mutableStateOf(1)
+    var partsUsed by mutableIntStateOf(1)
     var kind by mutableStateOf(DlKind.FILE)
     var segmentDone by mutableIntStateOf(0)
     var segmentTotal by mutableIntStateOf(0)
@@ -130,6 +137,15 @@ class DlItem(
     /** Live connection count of every stream the smart engine runs (keyed by the stream's first part). */
     internal val streamConn = java.util.concurrent.ConcurrentHashMap<Int, Int>()
     internal var job: Job? = null
+    /** True when the user manually tapped Resume to start a scheduled item immediately. */
+    @Volatile internal var bypassSchedule: Boolean = false
+    /** Official SHA-256 advertised by server headers or GitHub Releases (null when unavailable). */
+    @Volatile internal var expectedSha256: String? = null
+    /** Computed local SHA-256 hex digest (auto-filled when an official hash exists, or on manual tap). */
+    var verifiedSha256 by mutableStateOf<String?>(null)
+    /** Result of hash check: true = Verified match, false = Mismatch/corrupt, null = not verified. */
+    var shaVerified by mutableStateOf<Boolean?>(null)
+    internal val autoVerifyStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     val name: String get() = displayName ?: file.name
     /** Total size to show next to the received size: the real one, else an estimate, else -1. */
     val shownTotal: Long
@@ -164,6 +180,11 @@ class DlItem(
 class DownloadManager(private val ctx: Context) {
     val items = mutableStateListOf<DlItem>()
     private val nextId = AtomicInteger(1)
+    private val limiter = BandwidthLimiter()
+    @Volatile var onNotice: ((String) -> Unit)? = null
+    @Volatile private var wifiCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    @Volatile private var powerReceiver: android.content.BroadcastReceiver? = null
+    @Volatile private var scheduleWakeJob: Job? = null
     @Volatile private var metaLoaded = false
     @Volatile private var pendingPersist = false
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -180,9 +201,8 @@ class DownloadManager(private val ctx: Context) {
             maxRequestsPerHost = maxReq
         })
         .connectionPool(dlPool)
-        // Parallel byte ranges get their own TCP connections. HTTP/2 multiplexing
-        // funnels every part through one flow-controlled stream, which is slower
-        // than true parallel HTTP/1.1 connections on most CDNs.
+        // True parallel TCP sockets: HTTP/2 coalesces all byte ranges onto 1 flow-controlled socket,
+        // throttling multi-part speed; HTTP/1.1 gives every part its own full-speed TCP window.
         .protocols(listOf(Protocol.HTTP_1_1))
         .followRedirects(true)
         .followSslRedirects(true)
@@ -234,6 +254,12 @@ class DownloadManager(private val ctx: Context) {
                                         partsUsed = 1
                                         probed = true
                                         publicUri = p.getOrNull(8)?.takeIf { it.isNotBlank() }
+                                        verifiedSha256 = p.getOrNull(9)?.takeIf { DownloadTools.isSha256Hex(it) }
+                                        shaVerified = when (p.getOrNull(10)) {
+                                            "1" -> true
+                                            "0" -> false
+                                            else -> null
+                                        }
                                         partProgress.add(1f)
                                     }
                                 )
@@ -287,6 +313,56 @@ class DownloadManager(private val ctx: Context) {
         }
     }
 
+    /**
+     * Zero-load automatic SHA-256 verification:
+     * Runs strictly AFTER completion on Dispatchers.IO, and ONLY when an official SHA-256 exists
+     * (from HTTP `Repr-Digest`/`Digest`/`x-amz-checksum-sha256` headers OR GitHub Releases API).
+     * Normal videos & files without an official hash do 0 disk reads and 0 CPU work!
+     */
+    /** Attaches an official SHA-256 found on the downloading webpage and triggers verification if already finished. */
+    fun attachExpectedSha256(d: DlItem?, rawHash: String?) {
+        if (d == null || d.kind != DlKind.FILE) return
+        val clean = rawHash?.trim()?.removePrefix("sha256:")?.removePrefix("SHA256:")?.trim()?.lowercase()
+        if (!DownloadTools.isSha256Hex(clean)) return
+        if (d.expectedSha256 == null) d.expectedSha256 = clean
+        if (d.status == DlStatus.DONE && d.shaVerified == null) {
+            autoVerifyHashAsync(d)
+        }
+    }
+
+    private fun autoVerifyHashAsync(d: DlItem) {
+        val fileSnap = d.file
+        val urlSnap = d.url
+        if (d.shaVerified != null) return
+        if (!DownloadTools.isHashableFile(fileSnap.name)) return
+        val size = fileSnap.length()
+        if (size <= 0L || size > DownloadTools.AUTO_HASH_MAX_BYTES) return
+        if (!d.autoVerifyStarted.compareAndSet(false, true)) return
+        scope.launch(Dispatchers.IO) {
+            var completed = false
+            try {
+                val expected = d.expectedSha256 ?: DownloadTools.fetchGithubReleaseSha256(urlSnap) ?: return@launch
+                d.expectedSha256 = expected
+                if (d.status != DlStatus.DONE || !fileSnap.isFile) return@launch
+                val actual = DownloadTools.sha256(fileSnap) {
+                    d.status != DlStatus.DONE || !fileSnap.isFile
+                } ?: return@launch
+                val matched = actual.equals(expected, ignoreCase = true)
+                completed = true
+                withContext(Dispatchers.Main.immediate) {
+                    d.verifiedSha256 = actual
+                    d.shaVerified = matched
+                    persist()
+                    if (!matched) {
+                        onNotice?.invoke("SHA-256 mismatch · ${d.name} may be corrupt")
+                    }
+                }
+            } finally {
+                if (!completed) d.autoVerifyStarted.set(false)
+            }
+        }
+    }
+
     private fun persist() {
         if (!metaLoaded) {
             pendingPersist = true
@@ -309,7 +385,9 @@ class DownloadManager(private val ctx: Context) {
                         it.total.toString(),
                         it.done.toString(),
                         it.referer ?: "",
-                        it.publicUri ?: ""
+                        it.publicUri ?: "",
+                        it.verifiedSha256 ?: "",
+                        when (it.shaVerified) { true -> "1"; false -> "0"; null -> "" }
                     ).joinToString("\t")
                 }
             )
@@ -372,8 +450,9 @@ class DownloadManager(private val ctx: Context) {
         title: String? = null,
         qualityLabel: String? = null,
         frameReferer: String? = null,
-        targetHeight: Int = 0
-    ) {
+        targetHeight: Int = 0,
+        estBytesHint: Long = 0L
+    ): DlItem? {
         val agent = ua?.takeIf { it.isNotBlank() } ?: DEFAULT_UA
 
         if (url.startsWith("blob:", true)) {
@@ -387,12 +466,12 @@ class DownloadManager(private val ctx: Context) {
                     title
                 )
             }
-            return
+            return null
         }
         if (isDashUrl(url, mime)) {
             if (VideoDl.enabled) startUniversal(url, YtQuality.BEST, agent, true, title, cookieOverride)
             else addFailed(url, agent, VideoDl.OFF_HINT, title)
-            return
+            return null
         }
 
         val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.apply { mkdirs() }
@@ -431,14 +510,24 @@ class DownloadManager(private val ctx: Context) {
                 probed = true
             }
             if (targetHeight > 0) this.ytHeight = targetHeight
+            if (estBytesHint > 0L) this.estTotal = estBytesHint
             this.qualityLabel = qualityLabel?.takeIf { it.isNotBlank() }
                 ?: guessLabelFromUrl(url)
             pageTitle = cleanTitle(title).ifBlank { null }
             this.frameReferer = frameReferer?.takeIf { it.startsWith("http", true) }
         }
+        val existing = findActiveDuplicate(url)
+        if (existing != null) {
+            onNotice?.invoke("Already downloading ${existing.name}")
+            return null
+        }
+        val dupDone = findCompletedDuplicate(url)
+        if (dupDone != null) {
+            onNotice?.invoke("Already downloaded · saving copy")
+        }
         items.add(0, item)
-        startService()
-        run(item)
+        enqueue(item)
+        return item
     }
 
     // ── File extension: never leave a video as ".bin" ──────────────────────────────
@@ -552,8 +641,8 @@ class DownloadManager(private val ctx: Context) {
     /** File name from a Content-Disposition header (filename*=UTF-8''x.mkv or filename="x.mkv"), null when absent. */
     private fun nameFromDisposition(header: String?): String? {
         if (header.isNullOrBlank()) return null
-        val star = Regex("""filename\*\s*=\s*[^']*'[^']*'([^;]+)""", RegexOption.IGNORE_CASE).find(header)?.groupValues?.get(1)
-        val plain = Regex("""filename\s*=\s*"?([^";]+)"?""", RegexOption.IGNORE_CASE).find(header)?.groupValues?.get(1)
+        val star = CD_FILENAME_STAR_RE.find(header)?.groupValues?.get(1)
+        val plain = CD_FILENAME_PLAIN_RE.find(header)?.groupValues?.get(1)
         val raw = (star ?: plain)?.trim() ?: return null
         return runCatching { java.net.URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrDefault(raw)
             .substringAfterLast('/').substringAfterLast('\\').trim().takeIf { it.isNotBlank() }
@@ -575,7 +664,7 @@ class DownloadManager(private val ctx: Context) {
 
     /** "…_1080p.mp4", "/720/…" and similar hints in a media link. */
     private fun guessLabelFromUrl(url: String): String {
-        val m = Regex("""(?<![0-9])(2160|1440|1080|720|480|360|240)p?(?![0-9a-z])""", RegexOption.IGNORE_CASE)
+        val m = URL_HEIGHT_RE
             .find(url.substringBefore('?').substringAfterLast("//"))
             ?: return ""
         return MediaTools.labelForHeight(m.groupValues[1].toInt())
@@ -648,8 +737,14 @@ class DownloadManager(private val ctx: Context) {
                     val avg = HLS_AVG_BANDWIDTH_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                     val res = HLS_RESOLUTION_RE.find(line)
                     val w = res?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                    val h = res?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                    var h = res?.groupValues?.get(2)?.toIntOrNull() ?: 0
                     val next = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.trim().startsWith("#") }
+                    if (h <= 0 && next != null) {
+                        val nameAttr = parseAttrs(line.substringAfter(':'))["NAME"].orEmpty()
+                        val hint = "$nameAttr ${next.trim()}"
+                        val hm = URL_HEIGHT_RE.find(hint)
+                        h = hm?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    }
                     // 8K and above are never offered (no phone decodes them)
                     if (next != null && h > 0 && !MediaTools.tooSharp(w, h) && DeviceCaps.supportsHeight(h)) out.add(HlsVariant(resolve(url, next.trim()), w, h, bw, avg))
                 }
@@ -683,7 +778,8 @@ class DownloadManager(private val ctx: Context) {
         cookieOverride: String? = null,
         altUrls: List<String> = emptyList(),
         height: Int = 0,
-        altRefs: Map<String, String> = emptyMap()
+        altRefs: Map<String, String> = emptyMap(),
+        estBytesHint: Long = 0L
     ): Boolean {
         // "Video download" is off: the engine must not be started (no memory, no background work).
         if (!VideoDl.enabled) return false
@@ -725,11 +821,20 @@ class DownloadManager(private val ctx: Context) {
             }
             displayName = shown
             pageTitle = cleanTitle(title).ifBlank { null }
+            if (estBytesHint > 0L) estTotal = estBytesHint
             pct = 0f
         }
+        val existing = findActiveDuplicate(pageUrl)
+        if (existing != null) {
+            onNotice?.invoke("Already downloading ${existing.name}")
+            return false
+        }
+        val dupDone = findCompletedDuplicate(pageUrl)
+        if (dupDone != null) {
+            onNotice?.invoke("Already downloaded · saving copy")
+        }
         items.add(0, item)
-        startService()
-        run(item)
+        enqueue(item)
         return true
     }
 
@@ -799,11 +904,181 @@ class DownloadManager(private val ctx: Context) {
         return if (generic) "$clean.$ext" else guessed
     }
 
+    private fun canonicalUrl(u: String): String = u.trim().substringBefore('#')
+
+    fun findActiveDuplicate(url: String): DlItem? {
+        val key = canonicalUrl(url)
+        return items.firstOrNull {
+            (it.status == DlStatus.RUNNING || it.status == DlStatus.QUEUED) && canonicalUrl(it.url) == key
+        }
+    }
+
+    fun findCompletedDuplicate(url: String): DlItem? {
+        val key = canonicalUrl(url)
+        return items.firstOrNull {
+            it.status == DlStatus.DONE && it.file.exists() && canonicalUrl(it.url) == key
+        }
+    }
+
+    private fun scheduleHoldNote(d: DlItem): String? {
+        if (DlPrefs.wifiOnly(ctx) && !DownloadTools.isWifiOrUnmetered(ctx)) return "Waiting for Wi-Fi…"
+        if (d.bypassSchedule) return null
+        return when (DlPrefs.scheduleMode(ctx)) {
+            DlPrefs.SCHED_NIGHT -> if (!DownloadTools.isInNightWindow()) "Scheduled · 12:00 AM" else null
+            DlPrefs.SCHED_CHARGING -> if (!DownloadTools.isCharging(ctx)) "Waiting for charger…" else null
+            else -> null
+        }
+    }
+
+    private fun ensurePowerWatcher() {
+        if (powerReceiver != null) return
+        runCatching {
+            val rx = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) {
+                    scope.launch(Dispatchers.Main.immediate) { onSettingsChanged() }
+                }
+            }
+            val filter = android.content.IntentFilter().apply {
+                addAction(Intent.ACTION_POWER_CONNECTED)
+                addAction(Intent.ACTION_POWER_DISCONNECTED)
+            }
+            androidx.core.content.ContextCompat.registerReceiver(
+                ctx.applicationContext, rx, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            powerReceiver = rx
+        }
+    }
+
+    private fun releasePowerWatcherIfIdle() {
+        val need = DlPrefs.scheduleMode(ctx) == DlPrefs.SCHED_CHARGING &&
+            items.any { it.status == DlStatus.QUEUED || it.status == DlStatus.RUNNING }
+        if (need) return
+        val rx = powerReceiver ?: return
+        powerReceiver = null
+        runCatching { ctx.applicationContext.unregisterReceiver(rx) }
+    }
+
+    private fun ensureNightWakeTimer() {
+        if (scheduleWakeJob?.isActive == true) return
+        val waitMs = DownloadTools.msUntilNightWindow()
+        if (waitMs <= 0L) return
+        scheduleWakeJob = scope.launch {
+            delay(waitMs)
+            withContext(Dispatchers.Main.immediate) { pumpQueue() }
+        }
+    }
+
+    private fun enqueue(d: DlItem) {
+        d.status = DlStatus.QUEUED
+        d.error = null
+        d.statusNote = scheduleHoldNote(d) ?: "Queued…"
+        persist()
+        pumpQueue()
+    }
+
+    private fun ensureWifiWatcher() {
+        if (wifiCallback != null) return
+        runCatching {
+            val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java) ?: return
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    scope.launch(Dispatchers.Main.immediate) { pumpQueue() }
+                }
+                override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
+                    scope.launch(Dispatchers.Main.immediate) { onNetworkChanged() }
+                }
+                override fun onLost(network: android.net.Network) {
+                    scope.launch(Dispatchers.Main.immediate) { onNetworkChanged() }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            wifiCallback = cb
+        }
+    }
+
+    private fun releaseWifiWatcherIfIdle() {
+        val needWatch = items.any { it.status == DlStatus.QUEUED || (it.status == DlStatus.RUNNING && DlPrefs.wifiOnly(ctx)) }
+        if (needWatch) return
+        val cb = wifiCallback ?: return
+        wifiCallback = null
+        runCatching { ctx.getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+    }
+
+    fun onSettingsChanged() {
+        onNetworkChanged()
+        pumpQueue()
+    }
+
+    private fun onNetworkChanged() {
+        val holdAllWifi = DlPrefs.wifiOnly(ctx) && !DownloadTools.isWifiOrUnmetered(ctx)
+        val holdAllPower = DlPrefs.scheduleMode(ctx) == DlPrefs.SCHED_CHARGING && !DownloadTools.isCharging(ctx)
+        if (holdAllWifi || holdAllPower) {
+            var deferred = 0
+            items.toList().forEach { d ->
+                if (d.status == DlStatus.RUNNING && (holdAllWifi || !d.bypassSchedule)) {
+                    if (d.kind == DlKind.YTDLP) YtDlpEngine.cancel(d.id)
+                    d.job?.cancel()
+                    d.job = null
+                    d.status = DlStatus.QUEUED
+                    d.statusNote = if (holdAllWifi) "Waiting for Wi-Fi…" else "Waiting for charger…"
+                    d.speed = 0
+                    d.eta = -1
+                    deferred++
+                }
+            }
+            if (deferred > 0) {
+                ensureWifiWatcher()
+                persist()
+                updateNotification()
+                stopServiceIfIdle()
+            }
+        } else {
+            pumpQueue()
+        }
+    }
+
+    @Synchronized
+    fun pumpQueue() {
+        val wifiOnly = DlPrefs.wifiOnly(ctx)
+        val schedMode = DlPrefs.scheduleMode(ctx)
+        val limit = DlPrefs.maxConcurrent(ctx)
+        var running = items.count { it.status == DlStatus.RUNNING }
+        var waitingWifi = false
+        var waitingPower = false
+        var waitingNight = false
+        // FIFO: oldest queued items sit at the tail of `items` (newest inserted at index 0)
+        val queued = items.asReversed().filter { it.status == DlStatus.QUEUED && it.job?.isActive != true }
+        for (d in queued) {
+            val hold = scheduleHoldNote(d)
+            if (hold != null) {
+                d.statusNote = hold
+                when {
+                    hold.contains("Wi-Fi") -> waitingWifi = true
+                    hold.contains("charger") -> waitingPower = true
+                    hold.contains("Scheduled") -> waitingNight = true
+                }
+                continue
+            }
+            if (running >= limit) {
+                d.statusNote = "Queued…"
+                continue
+            }
+            d.statusNote = null
+            running++
+            run(d)
+        }
+        if (waitingWifi || (wifiOnly && running > 0)) ensureWifiWatcher() else releaseWifiWatcherIfIdle()
+        if (waitingPower || (schedMode == DlPrefs.SCHED_CHARGING && running > 0)) ensurePowerWatcher() else releasePowerWatcherIfIdle()
+        if (waitingNight) ensureNightWakeTimer() else { scheduleWakeJob?.cancel(); scheduleWakeJob = null }
+    }
+
     fun pause(d: DlItem) {
-        if (d.status == DlStatus.RUNNING) {
-            if (d.kind == DlKind.YTDLP) YtDlpEngine.cancel(d.id)
+        if (d.status == DlStatus.RUNNING || d.status == DlStatus.QUEUED) {
+            if (d.kind == DlKind.YTDLP && d.status == DlStatus.RUNNING) YtDlpEngine.cancel(d.id)
             d.job?.cancel()
+            d.job = null
             d.status = DlStatus.PAUSED
+            d.statusNote = null
             d.speed = 0
             d.eta = -1
             if (d.kind == DlKind.FILE && d.chunkTotal > 0L) {
@@ -811,13 +1086,32 @@ class DownloadManager(private val ctx: Context) {
             }
             persist()
             updateNotification()
+            pumpQueue()
+            stopServiceIfIdle()
         }
     }
 
     fun resume(d: DlItem) {
         if (d.status == DlStatus.DONE) return
         if (d.job?.isActive == true) return
-        run(d)
+        d.bypassSchedule = true
+        enqueue(d)
+    }
+
+    fun resumeAll() {
+        var changed = false
+        items.asReversed().forEach { d ->
+            if (d.status == DlStatus.PAUSED || d.status == DlStatus.FAILED) {
+                d.status = DlStatus.QUEUED
+                d.error = null
+                d.statusNote = if (DlPrefs.wifiOnly(ctx) && !DownloadTools.isWifiOrUnmetered(ctx)) "Waiting for Wi-Fi…" else "Queued…"
+                changed = true
+            }
+        }
+        if (changed) {
+            persist()
+            pumpQueue()
+        }
     }
 
     fun cancel(d: DlItem) {
@@ -831,6 +1125,7 @@ class DownloadManager(private val ctx: Context) {
         items.remove(d)
         persist()
         updateNotification()
+        pumpQueue()
         stopServiceIfIdle()
         if (job != null) {
             scope.launch {
@@ -841,34 +1136,47 @@ class DownloadManager(private val ctx: Context) {
         }
     }
 
+    /** Reads the user's preference: whether deleting from Downloads should also remove local device files. */
+    fun deleteLocalFilesEnabled(): Boolean =
+        ctx.getSharedPreferences("liquid", Context.MODE_PRIVATE).getBoolean("dlDeleteLocalFile", true)
+
     /**
-     * Delete button: stops the download if it is still running, takes the item off the list AND
-     * permanently deletes the file from private app storage AND public local storage.
+     * Delete button: stops the download if it is still running, removes the item from the list,
+     * and deletes local device storage copies only when [deleteFile] is true (incomplete/partial files
+     * are always cleaned up on cancellation).
      */
-    fun deleteWithFile(d: DlItem) {
-        deleteMany(listOf(d))
+    fun deleteWithFile(d: DlItem, deleteFile: Boolean = deleteLocalFilesEnabled()) {
+        deleteMany(listOf(d), deleteFile = deleteFile)
     }
 
-    /** Batched permanent deletion (single haptic, single metadata write, zero UI jank). */
-    fun deleteMany(targets: List<DlItem>) {
+    /** Batched removal/deletion (single haptic, single metadata write, zero UI jank). */
+    fun deleteMany(targets: List<DlItem>, deleteFile: Boolean = deleteLocalFilesEnabled()) {
         if (targets.isEmpty()) return
         Haptics.fire(null, Hx.WARN)
         val nm = runCatching { ctx.getSystemService(NotificationManager::class.java) }.getOrNull()
         val runningJobs = ArrayList<Pair<DlItem, Job>>()
         for (d in targets) {
+            val isCompleted = d.status == DlStatus.DONE
+            val wipeLocal = deleteFile || !isCompleted
             if (d.kind == DlKind.YTDLP && d.status == DlStatus.RUNNING) YtDlpEngine.cancel(d.id)
             val job = d.job
             d.job = null
             job?.cancel()
             if (job != null) runningJobs.add(d to job)
-            // Mark deleted BEFORE removing private file so any in-flight MediaStore copy aborts cleanly!
-            MediaVisibility.onDeleted(ctx, d.file, d.publicUri)
-            wipeFiles(d)
+            if (wipeLocal) {
+                // Mark deleted BEFORE removing private file so any in-flight MediaStore copy aborts cleanly!
+                MediaVisibility.onDeleted(ctx, d.file, d.publicUri)
+                wipeFiles(d)
+            } else {
+                // Keep saved local file & public Downloads/AurexBrowser copy intact; clean temp metadata only.
+                wipeTempMetaOnly(d)
+            }
             runCatching { nm?.cancel(DownloadService.doneNotifId(d.id)) }
         }
         items.removeAll(targets.toSet())
         persist()
         updateNotification()
+        pumpQueue()
         stopServiceIfIdle()
         if (runningJobs.isNotEmpty()) {
             scope.launch {
@@ -884,22 +1192,26 @@ class DownloadManager(private val ctx: Context) {
     private fun wipeFiles(d: DlItem) {
         if (d.ytTag.isNotBlank()) YtDlpEngine.deleteLeftovers(d.file.parentFile, d.ytTag)
         runCatching { if (d.file.exists()) d.file.delete() }
+        wipeTempMetaOnly(d)
+    }
+
+    private fun wipeTempMetaOnly(d: DlItem) {
         runCatching { File(d.file.parentFile, ".${d.file.name}.parts").deleteRecursively() }
         runCatching { ckptFile(d.file).delete() }
     }
 
-    fun remove(d: DlItem) {
-        if (d.status != DlStatus.RUNNING) deleteWithFile(d)
+    fun remove(d: DlItem, deleteFile: Boolean = deleteLocalFilesEnabled()) {
+        if (d.status != DlStatus.RUNNING) deleteWithFile(d, deleteFile = deleteFile)
     }
 
-    /** Permanently deletes all completed and failed downloads from the app list AND local device storage. */
-    fun clearFinished() {
+    /** Clears all completed and failed downloads from the list (and local storage when [deleteFile] is true). */
+    fun clearFinished(deleteFile: Boolean = deleteLocalFilesEnabled()) {
         val finished = items.filter { it.status == DlStatus.DONE || it.status == DlStatus.FAILED }
-        deleteMany(finished)
+        deleteMany(finished, deleteFile = deleteFile)
     }
 
     fun pauseAll() {
-        items.forEach { if (it.status == DlStatus.RUNNING) pause(it) }
+        items.toList().forEach { if (it.status == DlStatus.RUNNING || it.status == DlStatus.QUEUED) pause(it) }
     }
 
     /** Pauses the running video downloads (engine / HLS). Plain file downloads keep going. */
@@ -940,10 +1252,12 @@ class DownloadManager(private val ctx: Context) {
                 }
                 (d.frameReferer ?: d.referer)?.let { ref ->
                     header("Referer", ref)
-                    runCatching {
-                        val u = URI(ref)
-                        if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) {
-                            header("Origin", "${u.scheme}://${u.host}")
+                    if (d.frameReferer != null) {
+                        runCatching {
+                            val u = URI(ref)
+                            if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) {
+                                header("Origin", "${u.scheme}://${u.host}")
+                            }
                         }
                     }
                 }
@@ -958,6 +1272,8 @@ class DownloadManager(private val ctx: Context) {
 
     private fun run(d: DlItem) {
         d.status = DlStatus.RUNNING
+        d.phase = DlPhase.INITIALIZING
+        d.statusNote = null
         d.error = null
         d.speed = 0
         d.eta = -1
@@ -970,11 +1286,16 @@ class DownloadManager(private val ctx: Context) {
                 if (!VideoDl.enabled && (d.kind == DlKind.YTDLP || d.kind == DlKind.HLS)) {
                     throw IllegalStateException(VideoDl.OFF_HINT)
                 }
+                DownloadTools.ensureStorageSpace(ctx)
                 persist()
                 var netRetry = 0
                 while (true) {
                     try {
-                        if (!d.probed) probe(d)
+                        if (!d.probed) {
+                            d.phase = DlPhase.INITIALIZING
+                            probe(d)
+                        }
+                        if (d.total > 0L) DownloadTools.ensureStorageSpace(ctx, (d.total - d.done).coerceAtLeast(0L))
                         if (d.kind == DlKind.YTDLP) {
                             ytdlpDownload(d)
                         } else if (d.kind == DlKind.HLS) {
@@ -998,10 +1319,11 @@ class DownloadManager(private val ctx: Context) {
                             e.message?.contains("reset", true) == true ||
                             e.message?.contains("ended early", true) == true
                         )
-                        if (transient && netRetry < 2) {
+                        val maxNetRetries = if (DlPrefs.autoRetry(ctx)) 3 else 0
+                        if (transient && netRetry < maxNetRetries) {
                             netRetry++
                             d.resolvedUrl = null
-                            d.statusNote = "Reconnecting ($netRetry/2)…"
+                            d.statusNote = "Reconnecting ($netRetry/$maxNetRetries)…"
                             delay(1_100L * netRetry)
                             d.statusNote = null
                             continue
@@ -1009,9 +1331,11 @@ class DownloadManager(private val ctx: Context) {
                         throw e
                     }
                 }
-                runCatching { ckptFile(d.file).delete() }
+                d.phase = DlPhase.FINISHING
+                d.statusNote = null
                 d.speed = 0
                 d.eta = -1
+                runCatching { ckptFile(d.file).delete() }
                 d.done = if (d.total > 0) d.total else d.done
                 if (d.segmentTotal > 0) d.segmentDone = d.segmentTotal
                 d.partProgress.indices.forEach { d.partProgress[it] = 1f }
@@ -1026,18 +1350,22 @@ class DownloadManager(private val ctx: Context) {
                 }
                 runCatching { DownloadService.notifyFinished(ctx, d) }
                 if (d.qualityLabel.isBlank() || d.kind == DlKind.YTDLP) {
-                    MediaTools.qualityOf(d.file).takeIf { it.isNotBlank() }?.let { d.qualityLabel = it }
+                    val finishedFile = d.file
+                    scope.launch(Dispatchers.IO) {
+                        MediaTools.qualityOf(finishedFile).takeIf { it.isNotBlank() }?.let { d.qualityLabel = it }
+                    }
                 }
+                if (d.kind == DlKind.FILE) autoVerifyHashAsync(d)
             } catch (e: CancellationException) {
                 d.speed = 0
                 d.eta = -1
-                d.status = DlStatus.PAUSED
+                if (d.status == DlStatus.RUNNING) d.status = DlStatus.PAUSED
             } catch (e: Exception) {
                 d.speed = 0
                 d.eta = -1
                 d.status = DlStatus.FAILED
                 Haptics.fire(null, Hx.ERROR)
-                d.error = e.message ?: "Download failed"
+                d.error = DownloadTools.diagnoseFailure(e)
                 AppLog.warn("Download", "FAILED id=${d.id} kind=${d.kind} ${AppLog.url(d.url)}: ${d.error}")
                 val willAutoFallback = VideoDl.enabled && d.kind != DlKind.YTDLP && !d.universalTried &&
                     isPermanentError(d.error) && d.referer?.startsWith("http", true) == true && YtDlpEngine.canTry(d.referer)
@@ -1056,19 +1384,25 @@ class DownloadManager(private val ctx: Context) {
                     !(YtDlpEngine.isYoutubeUrl(page) && !YtDlpEngine.isItemUrl(page))
                 ) {
                     d.universalTried = true
-                    items.remove(d)
-                    startUniversal(
-                        page, YtQuality.BEST, d.ua, true, d.pageTitle ?: d.displayName, d.cookie,
-                        altUrls = listOf(d.url),
-                        altRefs = d.frameReferer?.takeIf { it.isNotBlank() }?.let { mapOf(d.url to it) } ?: emptyMap()
-                    )
+                    withContext(Dispatchers.Main.immediate) {
+                        items.remove(d)
+                        startUniversal(
+                            page, YtQuality.BEST, d.ua, true, d.pageTitle ?: d.displayName, d.cookie,
+                            altUrls = listOf(d.url),
+                            altRefs = d.frameReferer?.takeIf { it.isNotBlank() }?.let { mapOf(d.url to it) } ?: emptyMap()
+                        )
+                    }
                 }
                 // Keep temporary HLS segments / completed range chunks on disk
                 // so a retry can continue instead of starting a huge file again.
             } finally {
                 ticker.cancel()
+                d.job = null
                 updateNotification()
-                stopServiceIfIdle()
+                scope.launch(Dispatchers.Main.immediate) {
+                    pumpQueue()
+                    stopServiceIfIdle()
+                }
             }
         }
     }
@@ -1076,9 +1410,12 @@ class DownloadManager(private val ctx: Context) {
     /** yt-dlp download: one process, progress parsed from its output, file renamed when done. */
     private suspend fun ytdlpDownload(d: DlItem) = withContext(Dispatchers.IO) {
         val dir = d.file.parentFile ?: ctx.filesDir
+        d.partsUsed = when (PerfTier.tier) { PerfTier.TIER_LOW -> 4; PerfTier.TIER_BALANCED -> 8; else -> 8 }
 
         // YouTube changes faster than anything else: the start-up check for a newer yt-dlp gets a
         // bounded chance to finish first, so the very first download does not run on a stale engine.
+        d.phase = DlPhase.INITIALIZING
+        d.statusNote = null
         AppLog.info("Download", "video start id=${d.id} ${AppLog.url(d.url)} quality=${d.ytQuality} height=${d.ytHeight}")
         if (YtDlpEngine.isYoutubeUrl(d.url)) YtDlpEngine.awaitWarm(2_500L)
 
@@ -1088,6 +1425,8 @@ class DownloadManager(private val ctx: Context) {
             if (fastDownload(d, dir)) return@withContext
         }
 
+        d.phase = DlPhase.INITIALIZING
+        d.statusNote = null
         YtDlpEngine.ensureReady(ctx)
 
         val streams = if (d.ytQuality.audio) 1 else 2
@@ -1095,13 +1434,26 @@ class DownloadManager(private val ctx: Context) {
         var stream = 0
         var carry = 0L
         var curTotal = 0L
-        val progressRx = Regex(
-            """(\d+(?:\.\d+)?)%\s+of\s+~?\s*(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)"""
-        )
-        val destRx = Regex("""(?:Destination:|Merging formats into)\s*"?([^"\n]+?)"?\s*$""")
+        val progressRx = YTDLP_PROGRESS_RE
+        val destRx = YTDLP_DEST_RE
 
         fun onLine(p: Float, eta: Long, line: String) {
-            destRx.find(line.trim())?.let { m ->
+            val trimmed = line.trim()
+            when {
+                trimmed.contains("[Merger]") || trimmed.contains("Merging formats into") || trimmed.contains("[ExtractAudio]") -> {
+                    d.phase = DlPhase.MERGING
+                    d.speed = 0
+                    d.eta = -1
+                    d.statusNote = null
+                }
+                trimmed.contains("[Fixup") || trimmed.contains("[ModifyChapters]") || trimmed.contains("[EmbedThumbnail]") -> {
+                    d.phase = DlPhase.FINISHING
+                    d.speed = 0
+                    d.eta = -1
+                    d.statusNote = null
+                }
+            }
+            destRx.find(trimmed)?.let { m ->
                 val shown = File(m.groupValues[1]).name.replace(d.ytTag, "")
                 // the website's own title stays on the card; yt-dlp's file name is only a fallback
                 if (shown.isNotBlank() && d.pageTitle.isNullOrBlank()) d.displayName = stripMediaExt(shown)
@@ -1113,6 +1465,8 @@ class DownloadManager(private val ctx: Context) {
             }
             var pct = p
             progressRx.find(line)?.let { m ->
+                if (d.phase == DlPhase.INITIALIZING) d.phase = DlPhase.DOWNLOADING
+                d.statusNote = null
                 val frac = m.groupValues[1].toFloatOrNull() ?: p
                 val size = m.groupValues[2].toDoubleOrNull() ?: 0.0
                 val mult = when (m.groupValues[3]) {
@@ -1163,8 +1517,12 @@ class DownloadManager(private val ctx: Context) {
         // yt-dlp prints no usable progress while it merges, or for some big (4K / 8K) streams. Then the size of the
         // files it is writing is the progress: bytes (-> speed) and, with the predicted size, the percentage.
         val predicted: Long = YtDlpEngine.peekCached(d.url)?.let { m ->
-            val h = MediaTools.plainHeight(d.ytHeight)
-            if (h > 0) (m.sizeByHeight[h] ?: 0L) else (m.sizeByHeight.maxByOrNull { it.key }?.value ?: 0L)
+            if (d.ytQuality.audio) {
+                YtDlpEngine.predictAudioBytes(m, d.ytQuality)
+            } else {
+                val h = MediaTools.plainHeight(d.ytHeight)
+                if (h > 0) (m.sizeByHeight[h] ?: 0L) else (m.sizeByHeight.maxByOrNull { it.key }?.value ?: 0L)
+            }
         } ?: 0L
         val sizeWatcher = launch {
             while (isActive) {
@@ -1183,7 +1541,8 @@ class DownloadManager(private val ctx: Context) {
         }
 
         var retried = false
-        d.statusNote = null   // status texts ("Trying another source...") have their own line; the title stays
+        d.phase = DlPhase.INITIALIZING
+        d.statusNote = null
         var primaryError: String? = null   // why the PAGE itself failed: this is what the user sees
         var lastError: String? = null
         var out: File? = null
@@ -1199,9 +1558,12 @@ class DownloadManager(private val ctx: Context) {
                 d.estTotal = -1L
                 d.pct = 0f
                 try {
+                    val effConn = when (PerfTier.tier) { PerfTier.TIER_LOW -> 4; PerfTier.TIER_BALANCED -> 8; else -> 12 }
                     val req = YtDlpEngine.buildRequest(
                         a.url, dir, d.ytTag, d.ytQuality, cookieFile, d.ua,
-                        if (a.backup) (d.altRefs[a.url] ?: d.url) else null, a.profile, d.ytHeight
+                        if (a.backup) (d.altRefs[a.url] ?: d.url) else null, a.profile, d.ytHeight,
+                        maxConn = effConn,
+                        limitRateKbps = DlPrefs.speedLimitKbps(ctx)
                     )
                     YtDlpEngine.execute(req, YtDlpEngine.processId(d.id), ::onLine)
                     // Exit code 0 is not enough: the file must really exist and be more than a stub.
@@ -1250,6 +1612,7 @@ class DownloadManager(private val ctx: Context) {
         }
 
         currentCoroutineContext().ensureActive()
+        d.phase = DlPhase.FINISHING; d.speed = 0; d.eta = -1
         val produced: File = out ?: throw IllegalStateException("The download finished but no file was produced")
         // Strip the marker, keep the title; never overwrite an existing file.
         val rawExt = produced.extension
@@ -1287,13 +1650,34 @@ class DownloadManager(private val ctx: Context) {
             .header("Range", range)
             .build()
 
-    /** Exact size of a stream through a 1-byte range request (-1 when the server won't say). */
-    private fun probeSize(url: String, headers: Map<String, String>, ua: String): Long = try {
-        http.newCall(rangeRequest(url, headers, ua, "bytes=0-0")).execute().use { r ->
-            if (r.code == 206) r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
-            else -1L
-        }
-    } catch (_: Exception) { -1L }
+    /** Exact size of a stream through a range/HEAD probe (-1 when the server won't say). */
+    private fun probeSize(url: String, headers: Map<String, String>, ua: String): Long {
+        try {
+            http.newCall(rangeRequest(url, headers, ua, "bytes=0-1")).execute().use { r ->
+                if (r.code == 206) {
+                    val cr = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
+                    if (cr > 0L) return cr
+                }
+                if (r.code == 200 && r.header("Accept-Ranges").equals("bytes", ignoreCase = true)) {
+                    val cl = r.header("Content-Length")?.toLongOrNull() ?: -1L
+                    if (cl > 0L) return cl
+                }
+            }
+        } catch (_: Exception) { }
+        return try {
+            val headReq = Request.Builder().url(url).head()
+                .header("User-Agent", ua)
+                .header("Accept", "*/*")
+                .header("Accept-Encoding", "identity")
+                .apply { headers.forEach { (k, v) -> header(k, v) } }
+                .build()
+            http.newCall(headReq).execute().use { r ->
+                if (r.isSuccessful && r.header("Accept-Ranges").equals("bytes", ignoreCase = true)) {
+                    r.header("Content-Length")?.toLongOrNull() ?: -1L
+                } else -1L
+            }
+        } catch (_: Exception) { -1L }
+    }
 
     // ── Smart range engine ──────────────────────────────────────────────────────────
     private class RPlan(val index: Int, val start: Long, val end: Long)
@@ -1317,8 +1701,17 @@ class DownloadManager(private val ctx: Context) {
         retries: Int
     ) = withContext(Dispatchers.IO) {
         if (resume != null) loadCheckpoint(dest, total, d.etag, resume)
+        // Queue-rich part sizing: keep ~2x-3x more parts than connections so fast warm HTTP keep-alive
+        // sockets keep pulling parts back-to-back without ever exiting early or starving!
+        val targetParts = when {
+            total >= 1L * 1024L * 1024L * 1024L -> 48
+            total >= 250L * 1024L * 1024L -> 32
+            total >= 40L * 1024L * 1024L -> 24
+            total >= 12L * 1024L * 1024L -> 12
+            else -> 6
+        }
         val maxPartsTier = when (PerfTier.tier) { PerfTier.TIER_LOW -> 16; PerfTier.TIER_BALANCED -> 32; else -> MAX_PARTS }
-        val wanted = (total / PART_TARGET_BYTES).toInt().coerceIn(MIN_PARTS, maxPartsTier)
+        val wanted = targetParts.coerceIn(MIN_PARTS, maxPartsTier)
         val size = ((total + wanted - 1) / wanted).coerceIn(MIN_PART_BYTES, maxPart)
         val plan = ArrayList<RPlan>()
         var c = 0L
@@ -1328,7 +1721,7 @@ class DownloadManager(private val ctx: Context) {
         }
         val n = plan.size
         val partDone = java.util.concurrent.atomic.AtomicLongArray(n)
-        val base = synchronized(d.partProgress) {
+        val base = withContext(Dispatchers.Main.immediate) {
             val b = d.partProgress.size
             repeat(n) { d.partProgress.add(0f) }
             b
@@ -1341,29 +1734,28 @@ class DownloadManager(private val ctx: Context) {
         }
         counter.addAndGet(already)
         d.done = counter.get().coerceAtMost(d.total)
-        // ZERO-DELAY START: never call setLength(total) upfront (on Android FUSE that zero-fills 1-5 GB files
-        // and stalls download start for 3-8s!). FileChannel positional pwrite grows the file sparsely at 0ms!
+        // Clean any stale/oversized file from a previous failed run so trailing bytes never corrupt MP4 moov atoms!
+        if (already == 0L && dest.exists()) runCatching { dest.delete() }
         if (!dest.exists()) runCatching { dest.createNewFile() }
 
         val pending = AtomicInteger(queue.size)
-        // Hands-off hosts (Instagram/Meta): max 2 connections; all other hosts hit full speed immediately!
-        val tierConn = when (PerfTier.tier) { PerfTier.TIER_LOW -> 4; PerfTier.TIER_BALANCED -> 10; else -> SMART_MAX_CONN }
-        val bigFile = total >= 25L * 1024L * 1024L
-        val startConn = when (PerfTier.tier) {
-            PerfTier.TIER_LOW -> 2
-            PerfTier.TIER_BALANCED -> if (bigFile) 6 else 4
-            else -> if (bigFile) 8 else 6
-        }
-        val connCap = if (isHandsOffHost(d.url)) 2 else tierConn
-        val maxConn = min(connCap, (queue.size + 4).coerceAtLeast(1))
-        val target = AtomicInteger(min(startConn, maxConn))
+        // Congestion-free adaptive concurrency: start at 4 staggered warm connections (zero SYN-flood / CDN tarpit!)
+        // and climb smoothly to 6 -> 8 (-> 10 on high-tier) ONLY when extra sockets genuinely raise throughput.
+        val tierMaxConn = when (PerfTier.tier) { PerfTier.TIER_LOW -> 4; PerfTier.TIER_BALANCED -> 8; else -> 10 }
+        val connCap = if (isHandsOffHost(d.url)) 2 else tierMaxConn
+        val maxConn = min(connCap, queue.size.coerceAtLeast(1)).coerceAtLeast(1)
+        val startConn = min(if (isHandsOffHost(d.url)) 2 else 4, maxConn).coerceAtLeast(1)
+        val target = AtomicInteger(startConn)
         val ceiling = AtomicInteger(maxConn)
         val throttled = java.util.concurrent.atomic.AtomicBoolean(false)
         val active = ConcurrentHashMap.newKeySet<Int>()
         val lastCkptAt = AtomicLong(System.currentTimeMillis())
-        fun publish() { d.streamConn[base] = target.get(); d.partsUsed = d.streamConn.values.sum().coerceAtLeast(1) }
+        fun publish() {
+            val live = active.size.takeIf { it > 0 } ?: target.get()
+            d.streamConn[base] = live
+            d.partsUsed = d.streamConn.values.sum().coerceAtLeast(1)
+        }
 
-        // Ghost-Downloader-3 live chunk: tracks dynamic tail bounds, active socket, stall timer & worker speed (for ETA-weighted splitting!)
         class LiveChunk(
             val index: Int,
             val start: Long,
@@ -1372,26 +1764,26 @@ class DownloadManager(private val ctx: Context) {
             val isStolen: Boolean = false
         ) {
             @Volatile var activeCall: Call? = null
+            @Volatile var stalledByWatchdog: Boolean = false
             val startedAt = System.currentTimeMillis()
             val lastByteAt = AtomicLong(startedAt)
             val bytesRead = AtomicLong(0L)
             fun speedBps(now: Long): Long {
-                val dt = (now - startedAt).coerceAtLeast(350L)
+                val dt = (now - startedAt).coerceAtLeast(450L)
                 return (bytesRead.get() * 1000L / dt).coerceAtLeast(64L * 1024L)
             }
         }
         val inflight = ConcurrentHashMap<Int, LiveChunk>()
-        val splitMinBytes = 384L * 1024L
+        val splitMinBytes = 512L * 1024L
 
         fun tryStealTail(): LiveChunk? {
             if (isHandsOffHost(d.url) || throttled.get()) return null
             val now = System.currentTimeMillis()
             var best: LiveChunk? = null
-            var bestEtaMs = -1L
+            var bestEtaMs = 2_500L // Never chop a healthy fast worker that is <2.5s from finishing!
             for (lc in inflight.values) {
                 val rem = lc.end.get() - lc.cursor.get() + 1L
-                if (rem >= splitMinBytes * 2L) {
-                    // Ghost-Downloader-3 core heuristic: always split the chunk with the LONGEST remaining ETA!
+                if (lc.bytesRead.get() >= 256L * 1024L && rem >= splitMinBytes * 2L) {
                     val etaMs = rem * 1000L / lc.speedBps(now)
                     if (etaMs > bestEtaMs) {
                         bestEtaMs = etaMs
@@ -1421,10 +1813,12 @@ class DownloadManager(private val ctx: Context) {
             }
             val buf = ByteArray(bufBytes)
             var attempt = 0
+            var stallCount = 0
             while (true) {
                 val reqStart = lc.cursor.get()
                 val reqEnd = lc.end.get()
                 if (reqStart > reqEnd) return
+                lc.stalledByWatchdog = false
                 lc.lastByteAt.set(System.currentTimeMillis())
                 val call = http.newCall(makeRequest("bytes=$reqStart-$reqEnd"))
                 lc.activeCall = call
@@ -1439,7 +1833,7 @@ class DownloadManager(private val ctx: Context) {
                                 val curPos = lc.cursor.get()
                                 val dynamicEnd = lc.end.get()
                                 val remaining = dynamicEnd - curPos + 1L
-                                if (remaining <= 0L) break
+                                if (remaining <= 0L) { call.cancel(); break }
                                 val toRead = min(buf.size.toLong(), remaining).toInt()
                                 val k = input.read(buf, 0, toRead)
                                 if (k < 0) {
@@ -1447,9 +1841,10 @@ class DownloadManager(private val ctx: Context) {
                                     throw IllegalStateException("Connection ended early")
                                 }
                                 lc.lastByteAt.set(System.currentTimeMillis())
+                                stallCount = 0
+                                if (d.phase != DlPhase.DOWNLOADING) d.phase = DlPhase.DOWNLOADING
                                 val allowed = min(k.toLong(), (lc.end.get() - lc.cursor.get() + 1L).coerceAtLeast(0L)).toInt()
-                                if (allowed <= 0) break
-                                // Positional FileChannel write (atomic pwrite: zero extra lseek syscall!)
+                                if (allowed <= 0) { call.cancel(); break }
                                 val bb = ByteBuffer.wrap(buf, 0, allowed)
                                 var writeOff = curPos
                                 while (bb.hasRemaining()) {
@@ -1461,7 +1856,8 @@ class DownloadManager(private val ctx: Context) {
                                 lc.bytesRead.addAndGet(allowed.toLong())
                                 partDone.addAndGet(lc.index, allowed.toLong())
                                 d.done = counter.addAndGet(allowed.toLong()).coerceAtMost(d.total)
-                                if (allowed < k) break
+                                limiter.consume(allowed, DlPrefs.speedLimitKbps(ctx))
+                                if (allowed < k) { call.cancel(); break }
                             }
                         }
                     }
@@ -1472,9 +1868,10 @@ class DownloadManager(private val ctx: Context) {
                 } catch (e: RangeUnsupportedException) {
                     throw e
                 } catch (e: Exception) {
+                    val wasStall = lc.stalledByWatchdog
                     val msg = e.message.orEmpty()
-                    // If a cached redirect edge URL expired (403/410), clear it so retries use the original URL!
-                    if ((msg.contains("(403") || msg.contains("(410")) && d.resolvedUrl != null) {
+                    // Expired signed redirect URL (403/410) or repeated stall: re-resolve fresh CDN edge URL!
+                    if ((msg.contains("(403") || msg.contains("(410") || wasStall) && d.resolvedUrl != null) {
                         d.resolvedUrl = null
                     }
                     val limited = msg.contains("(429") || msg.contains("(503")
@@ -1485,24 +1882,38 @@ class DownloadManager(private val ctx: Context) {
                         if (id > 0 && code != "404" && code != "410") throw ConnLimitException()
                         throw IllegalStateException("The server refused this link ($code)")
                     }
+                    if (wasStall) {
+                        stallCount++
+                        // If this extra socket is being tarpitted by the server/ISP, immediately return its part
+                        // to the queue so healthy warm sockets finish it at full speed instead of freezing!
+                        if (id > 0 && (stallCount >= 2 || lc.bytesRead.get() == 0L)) {
+                            throw ConnLimitException()
+                        }
+                    }
                     attempt++
                     if (attempt > retries) {
                         if (id > 0) throw ConnLimitException()
                         throw e
                     }
-                    val backoff = min(2_500L, 260L * (1L shl (attempt - 1).coerceAtMost(4)))
-                    delay(backoff + (id * 37L % 150L))
+                    val backoff = min(2_200L, 280L * (1L shl (attempt - 1).coerceAtMost(3)))
+                    delay(backoff + (id * 53L % 200L))
                 } finally {
                     lc.activeCall = null
                 }
             }
         }
 
+        val sfCancel = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) inflight.values.forEach { runCatching { it.activeCall?.cancel() } }
+        }
+        try {
         coroutineScope {
-            fun spawn(id: Int) {
+            fun spawn(id: Int, staggerMs: Long = 0L) {
                 if (!active.add(id)) return
                 launch {
                     try {
+                        if (staggerMs > 0L) delay(staggerMs)
+                        publish()
                         RandomAccessFile(dest, "rw").use { raf ->
                             while (true) {
                                 currentCoroutineContext().ensureActive()
@@ -1525,9 +1936,10 @@ class DownloadManager(private val ctx: Context) {
                                     } else {
                                         pending.decrementAndGet()
                                     }
-                                    ceiling.updateAndGet { v -> min(v, id) }
-                                    target.updateAndGet { v -> min(v, id) }
+                                    ceiling.updateAndGet { v -> min(v, id).coerceAtLeast(1) }
+                                    target.updateAndGet { v -> min(v, id).coerceAtLeast(1) }
                                     publish()
+                                    if (queue.isNotEmpty() && 0 !in active) spawn(0)
                                     break
                                 } finally {
                                     inflight.remove(id)
@@ -1543,27 +1955,35 @@ class DownloadManager(private val ctx: Context) {
                                 pending.decrementAndGet()
                             }
                         }
-                    } finally { active.remove(id) }
+                    } finally {
+                        active.remove(id)
+                        publish()
+                    }
                 }
             }
-            publish()
-            for (id in 0 until target.get()) spawn(id)
+            // Stagger initial 4 connections by 60ms each: prevents SYN/TLS burst throttling & keeps all sockets healthy!
+            for (id in 0 until target.get()) spawn(id, staggerMs = id * 60L)
 
-            // Adaptive hill-climbing connection tuner + Stall-Watchdog (kills >4.5s hung sockets immediately!)
+            // Smooth adaptive connection tuner + anti-stall watchdog (recycles tarpitted sockets & keeps speed flat!)
             launch {
                 var prevBytes = counter.get()
                 var prevSpeed = 0L
                 var climbing = true
                 var lastAdded = 0
+                var zeroTicks = 0
                 var tick = 0
                 while (pending.get() > 0) {
-                    delay(650)
+                    delay(750)
                     tick++
+                    // Always keep at least worker 0 alive while queued parts remain
+                    if (queue.isNotEmpty() && active.isEmpty()) spawn(0)
                     val nowMs = System.currentTimeMillis()
-                    // Recycle any stalled socket (>4.5s with zero bytes) so a dead CDN edge never hangs a download!
                     for (lc in inflight.values) {
                         val rem = lc.end.get() - lc.cursor.get() + 1L
-                        if (rem > 0L && nowMs - lc.lastByteAt.get() > 3_500L) {
+                        val idleMs = nowMs - lc.lastByteAt.get()
+                        val limitMs = if (lc.bytesRead.get() == 0L) 4_500L else 6_500L
+                        if (rem > 0L && idleMs > limitMs) {
+                            lc.stalledByWatchdog = true
                             lc.lastByteAt.set(nowMs)
                             runCatching { lc.activeCall?.cancel() }
                         }
@@ -1571,6 +1991,35 @@ class DownloadManager(private val ctx: Context) {
                     val nowBytes = counter.get()
                     val speed = (nowBytes - prevBytes).coerceAtLeast(0)
                     prevBytes = nowBytes
+                    if (speed == 0L) {
+                        zeroTicks++
+                        // Global stall guard: clear cached redirect edge URL & ensure healthy workers are running
+                        if (zeroTicks >= 4 && d.resolvedUrl != null) d.resolvedUrl = null
+                        if (zeroTicks >= 6 && queue.isNotEmpty()) {
+                            val capNow = min(ceiling.get(), target.get()).coerceAtLeast(1)
+                            for (wid in 0 until capNow) {
+                                if (wid !in active) spawn(wid, staggerMs = wid * 40L)
+                            }
+                        }
+                    } else {
+                        zeroTicks = 0
+                    }
+                    // Respawn idle workers if queued parts exist OR a genuinely slow tail (>2.5s ETA, >=1MB) can be split
+                    if (!throttled.get()) {
+                        val capNow = min(ceiling.get(), target.get())
+                        if (active.size < capNow) {
+                            val needHelper = queue.isNotEmpty() || inflight.values.any {
+                                val rem = it.end.get() - it.cursor.get() + 1L
+                                it.bytesRead.get() >= 256L * 1024L && rem >= splitMinBytes * 2L &&
+                                    (rem * 1000L / it.speedBps(nowMs)) > 2_500L
+                            }
+                            if (needHelper) {
+                                for (wid in 0 until capNow) {
+                                    if (wid !in active) { spawn(wid); break }
+                                }
+                            }
+                        }
+                    }
                     val t = target.get()
                     if (throttled.getAndSet(false)) {
                         val nt = (t - 2).coerceAtLeast(1)
@@ -1579,28 +2028,29 @@ class DownloadManager(private val ctx: Context) {
                     }
                     if (queue.isEmpty() && inflight.size < 2) { prevSpeed = speed; continue }
                     val cap = min(ceiling.get(), maxConn)
-                    if (climbing) {
-                        if (prevSpeed == 0L || speed >= prevSpeed * 1.06) {
-                            if (t < cap) {
-                                val nt = min(cap, t + if (t < 8) 2 else 1)
+                    // Climb only every 2nd tick (~1.5s) once initial 4 connections have warmed up
+                    if (climbing && tick >= 2 && tick % 2 == 0) {
+                        if (prevSpeed == 0L || speed >= prevSpeed * 1.10) {
+                            if (t < cap && speed > 0L) {
+                                val nt = min(cap, t + 2)
                                 lastAdded = nt - t
                                 target.set(nt)
-                                for (id in t until nt) spawn(id)
+                                for (id in t until nt) spawn(id, staggerMs = (id - t) * 70L)
                                 publish()
-                            } else climbing = false
+                            } else if (t >= cap) climbing = false
                         } else {
-                            if (lastAdded > 0 && speed < prevSpeed * 0.90) target.set((t - lastAdded).coerceAtLeast(1))
+                            if (lastAdded > 0 && speed < prevSpeed * 0.88) target.set((t - lastAdded).coerceAtLeast(2))
                             climbing = false; lastAdded = 0; publish()
                         }
-                    } else if (tick % 6 == 0 && t < cap) {
+                    } else if (!climbing && tick % 10 == 0 && t < cap && zeroTicks == 0) {
                         climbing = true
                     }
                     prevSpeed = speed
                 }
             }
 
-            // Live progress of every single part.
-            launch {
+            // Live progress of every single part (dispatched on Main for 100% Compose SnapshotStateList safety).
+            launch(Dispatchers.Main.immediate) {
                 fun sync() {
                     for (i in 0 until n) {
                         val len = (plan[i].end - plan[i].start + 1).toFloat()
@@ -1609,13 +2059,19 @@ class DownloadManager(private val ctx: Context) {
                         if (idx < d.partProgress.size && kotlin.math.abs(d.partProgress[idx] - f) >= 0.01f) d.partProgress[idx] = f
                     }
                 }
-                while (pending.get() > 0) { sync(); delay(350) }
+                while (pending.get() > 0) { sync(); delay(300) }
                 sync()
             }
         }
-        for (i in 0 until n) if (base + i < d.partProgress.size) d.partProgress[base + i] = 1f
+        } finally {
+            sfCancel?.dispose()
+            inflight.values.forEach { runCatching { it.activeCall?.cancel() } }
+        }
+        if (!dest.isFile || dest.length() != total) {
+            throw IllegalStateException("Download incomplete (${dest.length()} of $total bytes)")
+        }
+        withContext(Dispatchers.Main.immediate) { for (i in 0 until n) if (base + i < d.partProgress.size) d.partProgress[base + i] = 1f }
     }
-
     /**
      * Returns true when the file was fully produced. Returns false (without side effects) when
      * the fast path does not apply, so the caller runs the normal engine.
@@ -1648,9 +2104,11 @@ class DownloadManager(private val ctx: Context) {
             val out = uniqueFile(dir, "$title.m4a")
             val tmp = File(dir, ".${out.name}.a.tmp")
             return try {
+                d.phase = DlPhase.DOWNLOADING
                 d.displayName = title
                 d.qualityLabel = "M4A"
                 d.total = aTotal
+                d.estTotal = aTotal
                 d.done = 0
                 d.pct = -1f
                 d.partProgress.clear(); d.streamConn.clear(); d.partsUsed = 1
@@ -1711,24 +2169,53 @@ class DownloadManager(private val ctx: Context) {
                 val prevFile = d.file
                 val prevKind = d.kind
                 return try {
+                    val hintBytes = hlsChoice.sizeBytes.takeIf { it > 0L }
+                        ?: media.sizeByHeight[DeviceCaps.tier(hlsChoice)]?.takeIf { it > 0L }
+                        ?: d.estTotal.takeIf { it > 0L }
+                        ?: -1L
                     val proxy = DlItem(d.id, hlsChoice.video, hlsUa, d.cookie, hlsRef, "video/mp2t", outTs).apply {
                         pageTitle = title
                         ytHeight = d.ytHeight
+                        if (hintBytes > 0L) estTotal = hintBytes
                         qualityLabel = if (hlsChoice.height > 0) MediaTools.labelForHeight(DeviceCaps.tier(hlsChoice)) else d.qualityLabel
                     }
                     d.displayName = title
+                    if (hintBytes > 0L && d.estTotal <= 0L) d.estTotal = hintBytes
                     if (proxy.qualityLabel.isNotBlank()) d.qualityLabel = proxy.qualityLabel
                     // Mirror live HLS progress straight onto the user's visible Download card
                     coroutineScope {
-                        val syncer = launch {
+                        val syncer = launch(Dispatchers.Main.immediate) {
                             while (isActive) {
+                                d.phase = proxy.phase
                                 d.done = proxy.done
+                                if (proxy.estTotal > 0L) d.estTotal = proxy.estTotal
                                 d.segmentDone = proxy.segmentDone
                                 d.segmentTotal = proxy.segmentTotal
                                 d.partsUsed = proxy.partsUsed
                                 d.statusNote = proxy.statusNote
-                                if (proxy.segmentTotal > 0) d.pct = (proxy.segmentDone.toFloat() / proxy.segmentTotal).coerceIn(0f, 0.99f)
-                                delay(220)
+                                if (proxy.phase != DlPhase.DOWNLOADING) {
+                                    d.speed = 0
+                                    d.eta = -1
+                                }
+                                val bucketN = proxy.partProgress.size
+                                if (bucketN > 1) {
+                                    if (d.partProgress.size != bucketN) {
+                                        d.partProgress.clear()
+                                        repeat(bucketN) { d.partProgress.add(0f) }
+                                    }
+                                    for (bi in 0 until bucketN) {
+                                        val bp = proxy.hlsWorkers[bi] ?: proxy.partProgress[bi]
+                                        if (kotlin.math.abs(d.partProgress[bi] - bp) >= 0.01f) {
+                                            d.partProgress[bi] = bp
+                                        }
+                                    }
+                                }
+                                if (proxy.pct >= 0f) {
+                                    d.pct = proxy.pct
+                                } else if (proxy.segmentTotal > 0) {
+                                    d.pct = (proxy.segmentDone.toFloat() / proxy.segmentTotal).coerceIn(0f, 0.99f)
+                                }
+                                delay(200)
                             }
                         }
                         try {
@@ -1769,6 +2256,8 @@ class DownloadManager(private val ctx: Context) {
         val vTmp = File(dir, ".${out.name}.v.tmp")
         val aTmp = File(dir, ".${out.name}.a.tmp")
         try {
+            d.phase = DlPhase.INITIALIZING
+            d.statusNote = null
             val (vTotal, aTotal) = coroutineScope {
                 val v = async(Dispatchers.IO) {
                     if (choice.vExactBytes > 0L) choice.vExactBytes else probeSize(choice.video, choice.vHeaders, ua)
@@ -1784,6 +2273,8 @@ class DownloadManager(private val ctx: Context) {
             }
             if (vTotal <= 0 || (choice.audio != null && aTotal <= 0)) return false
 
+            d.phase = DlPhase.DOWNLOADING
+            d.statusNote = null
             d.displayName = title
             d.qualityLabel = MediaTools.labelForHeight(DeviceCaps.tier(choice))
             d.total = vTotal + aTotal
@@ -1811,6 +2302,10 @@ class DownloadManager(private val ctx: Context) {
             currentCoroutineContext().ensureActive()
 
             if (choice.audio != null) {
+                d.phase = DlPhase.MERGING
+                d.statusNote = null
+                d.speed = 0
+                d.eta = -1
                 d.pct = 0.9f
                 try {
                     withContext(Dispatchers.IO) {
@@ -1820,9 +2315,15 @@ class DownloadManager(private val ctx: Context) {
                     if (webm && e !is CancellationException) webmMuxBroken = true
                     throw e
                 }
-            } else if (!vTmp.renameTo(out)) {
-                vTmp.copyTo(out, overwrite = false)
+            } else {
+                d.phase = DlPhase.FINISHING
+                d.statusNote = null
+                d.speed = 0
+                d.eta = -1
+                if (!vTmp.renameTo(out)) vTmp.copyTo(out, overwrite = false)
             }
+            d.phase = DlPhase.FINISHING
+            d.statusNote = null
             d.file = out
             d.displayName = null
             d.mime = if (webm) "video/webm" else "video/mp4"
@@ -1854,8 +2355,10 @@ class DownloadManager(private val ctx: Context) {
     /** True when retrying the same link can never work. */
     private fun isPermanentError(message: String?): Boolean {
         val m = message?.lowercase() ?: return false
-        return m.contains("refused") || m.contains("web page") ||
-            m.contains("only sent") || m.contains("http 4") || m.contains("protected")
+        return m.contains("refused") || m.contains("web page") || m.contains("error page") ||
+            m.contains("only sent") || m.contains("http 4") || m.contains("protected") ||
+            m.contains("access denied") || m.contains("not found") || m.contains("expired") ||
+            m.contains("empty response") || m.contains("playlist http")
     }
 
     private suspend fun probe(d: DlItem) = withContext(Dispatchers.IO) {
@@ -1878,6 +2381,15 @@ class DownloadManager(private val ctx: Context) {
                         }
                     }
                     val headText = if (headN >= 7) String(head, 0, min(headN, 256), Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n') else ""
+                    val expectsMedia = d.mime?.startsWith("video/", true) == true ||
+                        d.mime?.startsWith("audio/", true) == true ||
+                        d.mime?.contains("mpegurl", true) == true ||
+                        isMediaUrl(d.url)
+                    if (expectsMedia && (type.contains("text/html") ||
+                            headText.startsWith("<!doctype", true) || headText.startsWith("<html", true))
+                    ) {
+                        throw IllegalStateException("Server returned a web page instead of media")
+                    }
                     if (type.contains("mpegurl") || headText.startsWith("#EXTM3U")) {
                         d.kind = DlKind.HLS
                         d.mime = "video/mp2t"
@@ -1905,6 +2417,7 @@ class DownloadManager(private val ctx: Context) {
                             d.file = uniqueFile(d.file.parentFile, titled)
                         }
                     }
+                    if (d.expectedSha256 == null) DownloadTools.extractHeaderSha256(r.headers)?.let { d.expectedSha256 = it }
                     val tag = r.header("ETag")?.takeIf { it.isNotBlank() } ?: r.header("Last-Modified")?.takeIf { it.isNotBlank() }
                     if (tag != null) {
                         if (d.etag != null && d.etag != tag) {
@@ -1922,7 +2435,7 @@ class DownloadManager(private val ctx: Context) {
                         d.ranged = true
                         d.total = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
                     } else if (r.code == 200) {
-                        d.ranged = false
+                        d.ranged = r.header("Accept-Ranges").equals("bytes", ignoreCase = true)
                         d.total = r.header("Content-Length")?.toLongOrNull() ?: -1L
                     } else {
                         d.ranged = false
@@ -1963,13 +2476,22 @@ class DownloadManager(private val ctx: Context) {
         try {
             if (d.total <= 0) {
                 d.total = http.newCall(request(d).newBuilder().head().build()).execute().use { r ->
-                    if (r.isSuccessful) r.header("Content-Length")?.toLongOrNull() ?: -1L else -1L
+                    if (r.isSuccessful) {
+                        if (r.header("Accept-Ranges").equals("bytes", ignoreCase = true)) d.ranged = true
+                        r.header("Content-Length")?.toLongOrNull() ?: -1L
+                    } else -1L
                 }
             }
             if (!d.ranged && d.total >= MIN_CHUNKED_BYTES) {
-                // a plain 200 to "bytes=0-1023": some servers skip only ranges that start at 0
-                val ok = http.newCall(request(d, "bytes=1-1024")).execute().use { r -> r.code == 206 }
-                if (ok) d.ranged = true
+                // Some CDNs skip ranges starting at 0 or require a real slice: test bytes=1-1024
+                http.newCall(request(d, "bytes=1-1024")).execute().use { r ->
+                    if (r.code == 206) {
+                        d.ranged = true
+                        if (d.total <= 0) {
+                            d.total = r.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
+                        }
+                    }
+                }
             }
             if (d.ranged && d.total <= 0) d.ranged = false   // parallel parts need a known size
         } catch (_: Exception) {
@@ -1997,11 +2519,24 @@ class DownloadManager(private val ctx: Context) {
         d.completedChunks.clear()
         d.chunkTotal = -1L
         d.done = 0
-        http.newCall(request(d)).execute().use { r ->
+        var switchToChunked = false
+        var switchToHls = false
+        val ssCall = http.newCall(request(d))
+        val ssCancel = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { ssCall.cancel() }
+        }
+        try {
+        ssCall.execute().use { r ->
             if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
             val body = r.body ?: throw IllegalStateException("Empty response")
             val type = r.header("Content-Type").orEmpty().lowercase()
             if (d.total <= 0) d.total = body.contentLength()
+            val acceptRanges = r.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+            if (!d.ranged && acceptRanges && d.total >= MIN_CHUNKED_BYTES && !type.contains("mpegurl")) {
+                d.ranged = true
+                switchToChunked = true
+                return@use
+            }
             val head = ByteArray(4096)
             var headLen = 0
             body.byteStream().use { input ->
@@ -2020,7 +2555,8 @@ class DownloadManager(private val ctx: Context) {
                     }
                     d.file = uniqueFile(d.file.parentFile, "$baseName.ts")
                     d.probed = true
-                    return@withContext hlsDownload(d)
+                    switchToHls = true
+                    return@use
                 }
                 // the real name is known from the first bytes, before the file is created
                 if (!isRealExt(d.file.name.substringAfterLast('.', "").lowercase())) {
@@ -2030,6 +2566,7 @@ class DownloadManager(private val ctx: Context) {
                         ?: sniffBytes(head, headLen)
                     if (e != null) d.file = uniqueFile(d.file.parentFile, withExt(d.file.name, e))
                 }
+                d.phase = DlPhase.DOWNLOADING
                 val ioBuf = if (PerfTier.low) 64 * 1024 else 128 * 1024
                 d.file.outputStream().buffered(ioBuf).use { out ->
                     out.write(head, 0, headLen)
@@ -2041,13 +2578,23 @@ class DownloadManager(private val ctx: Context) {
                         if (n < 0) break
                         out.write(buf, 0, n)
                         d.done = d.done + n
+                        limiter.consume(n, DlPrefs.speedLimitKbps(ctx))
                     }
                 }
             }
             val snippet = String(head, 0, headLen, Charsets.ISO_8859_1)
             val reason = errorStubReason(snippet, type, d.total, d.done)
             if (reason != null) throw IllegalStateException(reason)
+            if (switchToHls) return@use
             if (d.total > 0 && d.done < d.total) throw IllegalStateException("Connection ended early")
+        }
+        } finally {
+            ssCancel?.dispose()
+        }
+        if (switchToHls) {
+            hlsDownload(d)
+        } else if (switchToChunked) {
+            chunkedDownload(d)
         }
     }
 
@@ -2098,15 +2645,21 @@ class DownloadManager(private val ctx: Context) {
         val range: String?,
         val keyUri: String?,
         val keyIv: String?,
-        val seq: Long
+        val seq: Long,
+        val durMs: Long = 0L
     )
 
     private suspend fun hlsDownload(d: DlItem) = withContext(Dispatchers.IO) {
+        d.phase = DlPhase.INITIALIZING
+        d.statusNote = null
+        d.speed = 0
+        d.eta = -1
         var playlistUrl = d.url
         var text = fetchText(d, playlistUrl).trimStart('\uFEFF', ' ', '\t', '\r', '\n')
 
         // Master playlist (supports up to 2 nested hops): pick target/highest variant + separate #EXT-X-MEDIA:TYPE=AUDIO!
         var audioPlaylistUrl: String? = null
+        var masterEstBps = 0L
         var masterHops = 0
         while (text.contains("#EXT-X-STREAM-INF") && masterHops < 2) {
             masterHops++
@@ -2131,17 +2684,18 @@ class DownloadManager(private val ctx: Context) {
                 }
             }
             val wantH = MediaTools.plainHeight(d.ytHeight)
-            class MasterVar(val url: String, val bw: Long, val w: Int, val h: Int, val audioGroup: String?)
+            class MasterVar(val url: String, val bw: Long, val avgBw: Long, val w: Int, val h: Int, val audioGroup: String?)
             val vars = ArrayList<MasterVar>()
             lines.forEachIndexed { i, line ->
                 if (line.trim().startsWith("#EXT-X-STREAM-INF")) {
                     val bw = HLS_BANDWIDTH_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                    val avgBw = HLS_AVG_BANDWIDTH_RE.find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
                     val next = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.trim().startsWith("#") }
                     val res = HLS_RESOLUTION_RE.find(line)
                     val vw = res?.groupValues?.get(1)?.toIntOrNull() ?: 0
                     val vh = res?.groupValues?.get(2)?.toIntOrNull() ?: 0
                     val aGrp = parseAttrs(line.substringAfter(':'))["AUDIO"]
-                    if (next != null) vars.add(MasterVar(resolve(playlistUrl, next.trim()), bw, vw, vh, aGrp))
+                    if (next != null) vars.add(MasterVar(resolve(playlistUrl, next.trim()), bw, avgBw, vw, vh, aGrp))
                 }
             }
             val chosen = if (wantH > 0) {
@@ -2152,9 +2706,13 @@ class DownloadManager(private val ctx: Context) {
             }
             val bestUrl = chosen?.url
             val bestAudioGroup = chosen?.audioGroup
-            if (chosen != null && chosen.w > 0 && chosen.h > 0 && d.qualityLabel.isBlank()) {
-                val q = MediaTools.qualityLabel(chosen.w, chosen.h)
-                if (q.isNotBlank()) d.qualityLabel = q
+            if (chosen != null) {
+                val bps = if (chosen.avgBw > 0L) chosen.avgBw else (chosen.bw * 0.85).toLong()
+                if (bps > 0L) masterEstBps = bps
+                if (chosen.w > 0 && chosen.h > 0 && d.qualityLabel.isBlank()) {
+                    val q = MediaTools.qualityLabel(chosen.w, chosen.h)
+                    if (q.isNotBlank()) d.qualityLabel = q
+                }
             }
             if (audioPlaylistUrl == null) {
                 audioPlaylistUrl = bestAudioGroup?.let { audioGroups[it] } ?: if (bestAudioGroup != null) fallbackAudioUrl else null
@@ -2171,6 +2729,7 @@ class DownloadManager(private val ctx: Context) {
         var keyIv: String? = null
         var mediaSeq = 0L
         var pendingRange: String? = null
+        var pendingDurMs = 0L
         val lastEnd = HashMap<String, Long>()
 
         fun toRange(url: String, spec: String): String? {
@@ -2209,6 +2768,10 @@ class DownloadManager(private val ctx: Context) {
                         )
                     }
                 }
+                line.startsWith("#EXTINF:") -> {
+                    val sec = line.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                    pendingDurMs = (sec * 1000.0).toLong().coerceAtLeast(0L)
+                }
                 line.startsWith("#EXT-X-BYTERANGE") -> {
                     pendingRange = line.substringAfter(':').trim()
                 }
@@ -2216,7 +2779,9 @@ class DownloadManager(private val ctx: Context) {
                     val segUrl = resolve(playlistUrl, line)
                     val range = pendingRange?.let { toRange(segUrl, it) }
                     pendingRange = null
-                    segments.add(HlsSeg(segUrl, range, keyUri, keyIv, mediaSeq + segments.size))
+                    val segDur = pendingDurMs.takeIf { it > 0L } ?: 4_000L
+                    pendingDurMs = 0L
+                    segments.add(HlsSeg(segUrl, range, keyUri, keyIv, mediaSeq + segments.size, segDur))
                 }
             }
         }
@@ -2242,17 +2807,66 @@ class DownloadManager(private val ctx: Context) {
 
         val keyCache = ConcurrentHashMap<String, ByteArray>()
         val rateLimitUntil = AtomicLong(0L)
-        val hlsCap = when (PerfTier.tier) { PerfTier.TIER_LOW -> 4; PerfTier.TIER_BALANCED -> 8; else -> min(HLS_WORKERS, 10) }
+        val hlsCap = when (PerfTier.tier) { PerfTier.TIER_LOW -> 5; PerfTier.TIER_BALANCED -> 8; else -> 12 }
         val n = min(hlsCap, segments.size).coerceAtLeast(1)
+        // Exact contiguous segment buckets (every bar represents a real slice of segments 0..N-1 -> 100% accurate!)
+        val numBuckets = min(segments.size, when {
+            segments.size >= 64 -> 24
+            segments.size >= 16 -> 16
+            else -> segments.size
+        }).coerceAtLeast(1)
+        val bucketSizes = IntArray(numBuckets)
+        for (idx in segments.indices) bucketSizes[(idx * numBuckets) / segments.size]++
+        val bucketDone = java.util.concurrent.atomic.AtomicIntegerArray(numBuckets)
+
         d.partsUsed = n
         d.kind = DlKind.HLS
         d.segmentTotal = segments.size
         d.segmentDone = 0
         d.ranged = false
         d.total = -1
-        d.partProgress.clear()
-        repeat(n) { d.partProgress.add(0f) }
+        withContext(Dispatchers.Main.immediate) {
+            d.partProgress.clear()
+            repeat(numBuckets) { d.partProgress.add(0f) }
+        }
         d.hlsWorkers.clear()
+
+        // Accurate upfront Bayesian size prediction (prevents tiny intro-segment underestimate that climbs during download!)
+        val totalDurMs = segments.sumOf { it.durMs }.coerceAtLeast(1_000L)
+        val priorTotalBytes: Long = when {
+            d.estTotal > 0L -> d.estTotal
+            masterEstBps > 0L && totalDurSec > 0.0 -> (masterEstBps / 8.0 * totalDurSec).toLong()
+            else -> 0L
+        }
+        if (priorTotalBytes > 0L) d.estTotal = priorTotalBytes
+        val priorWeightMs = maxOf((totalDurMs * 0.20).toLong(), 30_000L)
+        val doneDurMs = AtomicLong(0L)
+
+        fun updateHlsEstimate(curBytes: Long, curDurMs: Long, segDone: Int) {
+            if (curBytes <= 0L || segDone <= 0) return
+            val obsEst = if (curDurMs > 0L) {
+                (curBytes.toDouble() * totalDurMs.toDouble() / curDurMs.toDouble()).toLong()
+            } else {
+                curBytes * segments.size / segDone
+            }
+            val blended = if (priorTotalBytes > 0L) {
+                val obsW = curDurMs.toDouble()
+                val priW = priorWeightMs.toDouble()
+                ((priorTotalBytes.toDouble() * priW + obsEst.toDouble() * obsW) / (priW + obsW)).toLong()
+            } else if (segDone >= 4 || curDurMs >= 15_000L) {
+                obsEst
+            } else {
+                maxOf(d.estTotal, obsEst)
+            }
+            if (blended > 0L) d.estTotal = maxOf(curBytes, blended)
+        }
+
+        fun markBucketDone(segIndex: Int) {
+            val bIdx = (segIndex * numBuckets) / segments.size
+            val doneInB = bucketDone.incrementAndGet(bIdx)
+            val sz = bucketSizes[bIdx].coerceAtLeast(1)
+            d.hlsWorkers[bIdx] = (doneInB.toFloat() / sz.toFloat()).coerceIn(0f, 1f)
+        }
 
         val tempDir = File(d.file.parentFile, ".${d.file.name}.parts").apply { mkdirs() }
         val initBytes = initUrl?.let { url ->
@@ -2265,47 +2879,130 @@ class DownloadManager(private val ctx: Context) {
         val completedSegments = AtomicInteger(0)
         val bytesDone = AtomicLong(0L)
         val nextSegment = AtomicInteger(0)
-        val workerTotal = ((segments.size + n - 1) / n).coerceAtLeast(1)
-        // Segment files left by an earlier attempt are already decrypted and
-        // can be reused, so pausing or a dropped connection never restarts a
-        // multi-hour stream from zero.
-        segments.forEachIndexed { index, _ ->
+        val segDoneSet = ConcurrentHashMap.newKeySet<Int>()
+        // Tracks active segment start time + active OkHttp Calls so hedged winners IMMEDIATELY cancel slow partner sockets!
+        val inflightStart = ConcurrentHashMap<Int, Long>()
+        val inflightCalls = ConcurrentHashMap<Int, java.util.concurrent.CopyOnWriteArrayList<Call>>()
+        val hedgedSet = ConcurrentHashMap.newKeySet<Int>()
+
+        fun cancelCallsFor(segIdx: Int) {
+            inflightCalls.remove(segIdx)?.forEach { runCatching { it.cancel() } }
+        }
+
+        fun cancelAllInflightCalls() {
+            inflightCalls.keys.toList().forEach { cancelCallsFor(it) }
+        }
+
+        segments.forEachIndexed { index, seg ->
             val part = File(tempDir, "%05d.part".format(index))
             if (part.exists() && part.length() > 0L) {
+                segDoneSet.add(index)
                 completedSegments.incrementAndGet()
                 bytesDone.addAndGet(part.length())
+                doneDurMs.addAndGet(seg.durMs)
+                markBucketDone(index)
             }
         }
         d.done = bytesDone.get()
         d.segmentDone = completedSegments.get()
+        d.phase = DlPhase.DOWNLOADING
+        d.statusNote = null
+
+        suspend fun fetchAndCommitSegment(index: Int): Boolean {
+            if (index in segDoneSet) return false
+            val part = File(tempDir, "%05d.part".format(index))
+            if (part.exists() && part.length() > 0L) {
+                if (segDoneSet.add(index)) {
+                    val b = bytesDone.addAndGet(part.length())
+                    val dm = doneDurMs.addAndGet(segments[index].durMs)
+                    val sc = completedSegments.incrementAndGet()
+                    markBucketDone(index)
+                    d.done = b
+                    d.segmentDone = sc
+                    updateHlsEstimate(b, dm, sc)
+                    cancelCallsFor(index)
+                    if (sc >= segments.size) cancelAllInflightCalls()
+                }
+                return false
+            }
+            val rawBytes = try {
+                fetchSegment(d, segments[index], keyCache, rateLimitUntil, stopIfDone = { index in segDoneSet }) { call ->
+                    if (index in segDoneSet) {
+                        runCatching { call.cancel() }
+                    } else {
+                        inflightCalls.computeIfAbsent(index) { java.util.concurrent.CopyOnWriteArrayList() }.add(call)
+                    }
+                }
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (index in segDoneSet || completedSegments.get() >= segments.size) return false
+                throw e
+            }
+            val bytes = if (initUrl == null) stripDisguisedTsPrefix(rawBytes) else rawBytes
+            if (!segDoneSet.add(index)) return false // hedged partner won the race first
+            cancelCallsFor(index)
+            val tmp = File(tempDir, "%05d.%d.tmp".format(index, Thread.currentThread().id))
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(part)) {
+                part.writeBytes(bytes)
+                runCatching { tmp.delete() }
+            }
+            val b = bytesDone.addAndGet(bytes.size.toLong())
+            val dm = doneDurMs.addAndGet(segments[index].durMs)
+            val sc = completedSegments.incrementAndGet()
+            markBucketDone(index)
+            d.done = b
+            d.segmentDone = sc
+            updateHlsEstimate(b, dm, sc)
+            if (sc >= segments.size) cancelAllInflightCalls()
+            limiter.consume(bytes.size, DlPrefs.speedLimitKbps(ctx))
+            return true
+        }
+
+        val hlsCancel = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) cancelAllInflightCalls()
+        }
+        try {
         coroutineScope {
-            (0 until n).map { worker ->
+            (0 until n).map { wIdx ->
                 launch {
-                    var localDone = 0
+                    if (wIdx > 0) delay(wIdx * 35L)
                     while (true) {
+                        if (completedSegments.get() >= segments.size) break
                         val index = nextSegment.getAndIncrement()
-                        if (index >= segments.size) break
-                        currentCoroutineContext().ensureActive()
-                        val part = File(tempDir, "%05d.part".format(index))
-                        if (!part.exists() || part.length() == 0L) {
-                            val rawBytes = fetchSegment(d, segments[index], keyCache, rateLimitUntil)
-                            val bytes = if (initUrl == null) stripDisguisedTsPrefix(rawBytes) else rawBytes
-                            val tmp = File(tempDir, "%05d.tmp".format(index))
-                            tmp.writeBytes(bytes)
-                            if (!tmp.renameTo(part)) {
-                                part.writeBytes(bytes)
-                                tmp.delete()
+                        if (index < segments.size) {
+                            currentCoroutineContext().ensureActive()
+                            inflightStart[index] = System.currentTimeMillis()
+                            try {
+                                fetchAndCommitSegment(index)
+                            } finally {
+                                inflightStart.remove(index)
                             }
-                            bytesDone.addAndGet(bytes.size.toLong())
-                            d.done = bytesDone.get()
-                            completedSegments.incrementAndGet()
-                            d.segmentDone = completedSegments.get()
+                            continue
                         }
-                        localDone++
-                        d.hlsWorkers[worker] = (localDone.toFloat() / workerTotal).coerceIn(0f, 1f)
+                        // Tail-hedge phase: race any straggler stuck >2.4s on a slow CDN edge and kill loser immediately!
+                        val now = System.currentTimeMillis()
+                        val slowEntry = inflightStart.entries
+                            .filter { (segIdx, startedAt) -> segIdx !in segDoneSet && segIdx !in hedgedSet && now - startedAt > 2_400L }
+                            .minByOrNull { it.value }
+                        if (slowEntry != null && hedgedSet.add(slowEntry.key)) {
+                            runCatching { fetchAndCommitSegment(slowEntry.key) }
+                            continue
+                        }
+                        if (completedSegments.get() >= segments.size || inflightStart.isEmpty()) break
+                        delay(150)
                     }
                 }
             }.joinAll()
+        }
+        } finally {
+            hlsCancel?.dispose()
+            cancelAllInflightCalls()
+        }
+        // All video segments are 100% downloaded: lock every part bar to 100% green immediately!
+        for (bi in 0 until numBuckets) d.hlsWorkers[bi] = 1f
+        withContext(Dispatchers.Main.immediate) {
+            for (bi in 0 until numBuckets) if (bi < d.partProgress.size) d.partProgress[bi] = 1f
         }
 
         // If the master playlist specified a separate HLS audio rendition, fetch and mux it seamlessly!
@@ -2392,23 +3089,35 @@ class DownloadManager(private val ctx: Context) {
             }.getOrNull()
         }
 
+        d.phase = DlPhase.MERGING
+        d.statusNote = null
+        d.speed = 0
+        d.eta = -1
         val rawVideoFile = if (audioFile != null) File(tempDir, "video_track.mp4") else d.file
-        rawVideoFile.outputStream().buffered(512 * 1024).use { out ->
-            initBytes?.let { out.write(it) }
+        java.io.FileOutputStream(rawVideoFile).use { fos ->
+            initBytes?.let { fos.write(it); fos.flush() }
+            val outCh = fos.channel
             for (i in segments.indices) {
                 val part = File(tempDir, "%05d.part".format(i))
                 if (!part.exists()) throw IllegalStateException("Segment ${i + 1} is missing")
-                part.inputStream().use { it.copyTo(out, 512 * 1024) }
+                java.io.FileInputStream(part).use { fis ->
+                    val inCh = fis.channel
+                    var pos = 0L
+                    val sz = inCh.size()
+                    while (pos < sz) {
+                        val moved = inCh.transferTo(pos, sz - pos, outCh)
+                        if (moved <= 0L) break
+                        pos += moved
+                    }
+                }
             }
         }
         if (audioFile != null) {
-            d.statusNote = "Merging audio & video…"
+            d.phase = DlPhase.MERGING
             val mp4Target = if (d.file.extension.equals("ts", true)) {
                 uniqueFile(d.file.parentFile, d.file.name.removeSuffix(".ts") + ".mp4")
             } else d.file
-            val muxOk = runCatching {
-                Remux.mux(rawVideoFile, audioFile, mp4Target, webm = false)
-            }.isSuccess
+            val muxOk = Remux.muxHls(ctx, rawVideoFile, audioFile, mp4Target)
             if (muxOk && mp4Target.exists() && mp4Target.length() > 2_048L) {
                 if (mp4Target != d.file) {
                     runCatching { d.file.delete() }
@@ -2419,12 +3128,11 @@ class DownloadManager(private val ctx: Context) {
                 if (mp4Target != d.file) runCatching { mp4Target.delete() }
                 rawVideoFile.copyTo(d.file, overwrite = true)
             }
-            d.statusNote = null
         } else if (initUrl == null && d.file.extension.equals("ts", true)) {
-            // Losslessly remux MPEG-TS -> standard seekable .mp4 (proper duration, thumbnails & fast seeking!)
-            d.statusNote = "Converting to MP4…"
+            // Losslessly remux MPEG-TS -> standard seekable .mp4
+            d.phase = DlPhase.FINISHING
             val mp4Out = uniqueFile(d.file.parentFile, d.file.name.removeSuffix(".ts") + ".mp4")
-            val ok = runCatching { Remux.remuxTsToMp4(d.file, mp4Out) }.isSuccess
+            val ok = Remux.remuxTsToMp4(d.file, mp4Out, ctx)
             if (ok && mp4Out.exists() && mp4Out.length() > 2_048L) {
                 runCatching { d.file.delete() }
                 d.file = mp4Out
@@ -2432,13 +3140,15 @@ class DownloadManager(private val ctx: Context) {
             } else {
                 runCatching { mp4Out.delete() }
             }
-            d.statusNote = null
         }
-        runCatching { tempDir.deleteRecursively() }
+        d.phase = DlPhase.FINISHING
+        d.statusNote = null
         d.total = d.file.length()
         d.done = d.total
         d.segmentDone = segments.size
         d.partProgress.indices.forEach { d.partProgress[it] = 1f }
+        // Clean up 100+ temp segment files asynchronously so the card hits Completed in 0ms!
+        scope.launch(Dispatchers.IO) { runCatching { tempDir.deleteRecursively() } }
     }
 
     private fun fetchText(d: DlItem, url: String): String {
@@ -2448,8 +3158,10 @@ class DownloadManager(private val ctx: Context) {
         }
     }
 
-    private fun fetchBytes(d: DlItem, url: String, range: String? = null): ByteArray {
-        hlsSegHttp.newCall(requestFor(d, url, range)).execute().use { r ->
+    private fun fetchBytes(d: DlItem, url: String, range: String? = null, onCall: ((Call) -> Unit)? = null): ByteArray {
+        val call = hlsSegHttp.newCall(requestFor(d, url, range))
+        onCall?.invoke(call)
+        call.execute().use { r ->
             if (!r.isSuccessful) throw IllegalStateException("HTTP ${r.code}")
             return r.body?.bytes() ?: throw IllegalStateException("Empty response")
         }
@@ -2480,16 +3192,19 @@ class DownloadManager(private val ctx: Context) {
         d: DlItem,
         seg: HlsSeg,
         keyCache: ConcurrentHashMap<String, ByteArray>,
-        rateLimitUntil: AtomicLong? = null
+        rateLimitUntil: AtomicLong? = null,
+        stopIfDone: (() -> Boolean)? = null,
+        onCall: ((Call) -> Unit)? = null
     ): ByteArray {
         var raw: ByteArray
         var attempt = 0
         while (true) {
             currentCoroutineContext().ensureActive()
+            if (stopIfDone?.invoke() == true) throw CancellationException("segment already won")
             val waitMs = (rateLimitUntil?.get() ?: 0L) - System.currentTimeMillis()
             if (waitMs > 0L) delay(min(waitMs, 4_000L) + ((seg.seq * 31L) % 250L))
             try {
-                raw = fetchBytes(d, seg.url, seg.range)
+                raw = fetchBytes(d, seg.url, seg.range, onCall)
                 if (raw.isEmpty()) throw IllegalStateException("Empty segment")
                 if (seg.keyUri == null && raw.size < 65_536) {
                     val head = String(raw, 0, min(raw.size, 64), Charsets.ISO_8859_1).trimStart().lowercase()
@@ -2501,6 +3216,7 @@ class DownloadManager(private val ctx: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (stopIfDone?.invoke() == true) throw CancellationException("segment already won")
                 attempt++
                 val isRateLimit = e.message?.contains("429") == true || e.message?.contains("503") == true
                 if (isRateLimit) {
@@ -2560,27 +3276,57 @@ class DownloadManager(private val ctx: Context) {
     }
 
     private suspend fun tickerLoop(d: DlItem) {
-        var lastDone = d.done
-        var lastTime = System.currentTimeMillis()
+        // 3-second sliding window (6 x 500ms samples): produces flat, consistent speed with zero rollercoaster jitter,
+        // and drops cleanly to 0 B/s + hidden ETA after 2.5s of no traffic (never decays to 1 B/s or 1647999 min left!).
+        val winSize = 6
+        val times = LongArray(winSize)
+        val bytes = LongArray(winSize)
+        val startMs = System.currentTimeMillis()
+        val initDone = d.done
+        for (i in 0 until winSize) { times[i] = startMs; bytes[i] = initDone }
+        var head = 0
+        var lastProgressAt = startMs
+        var prevDone = initDone
         while (scope.coroutineContext.isActive) {
-            delay(600)
+            delay(500)
             if (d.status != DlStatus.RUNNING) break
-            if (d.kind == DlKind.HLS) {
-                d.hlsWorkers.forEach { (i, p) ->
-                    if (i in d.partProgress.indices) d.partProgress[i] = p
+            if (d.kind == DlKind.HLS && d.hlsWorkers.isNotEmpty()) {
+                withContext(Dispatchers.Main.immediate) {
+                    d.hlsWorkers.forEach { (i, p) ->
+                        if (i in d.partProgress.indices && kotlin.math.abs(d.partProgress[i] - p) >= 0.01f) d.partProgress[i] = p
+                    }
                 }
             }
             val now = System.currentTimeMillis()
-            val dt = (now - lastTime).coerceAtLeast(1)
-            val instSpeed = ((d.done - lastDone).coerceAtLeast(0) * 1000L / dt)
-            // Exponential moving average gives rock-steady IDM-style speed & accurate ETA
-            d.speed = if (d.speed <= 0L) instSpeed else ((d.speed * 58L + instSpeed * 42L) / 100L)
-            lastDone = d.done
-            lastTime = now
-            if (d.kind != DlKind.YTDLP) {
-                val targetTotal = d.shownTotal
-                d.eta = if (d.speed > 0 && targetTotal > d.done) (targetTotal - d.done) / d.speed else -1L
+            val curDone = d.done
+            if (d.phase == DlPhase.DOWNLOADING) {
+                if (curDone > prevDone) lastProgressAt = now
+                if (now - lastProgressAt >= 2_500L) {
+                    d.speed = 0L
+                    d.eta = -1L
+                    for (i in 0 until winSize) { times[i] = now; bytes[i] = curDone }
+                } else {
+                    val oldIdx = (head + 1) % winSize
+                    val dt = (now - times[oldIdx]).coerceAtLeast(250L)
+                    val delta = (curDone - bytes[oldIdx]).coerceAtLeast(0L)
+                    val winSpeed = delta * 1000L / dt
+                    d.speed = winSpeed
+                    if (d.kind != DlKind.YTDLP) {
+                        val targetTotal = d.shownTotal
+                        val rawEta = if (winSpeed >= 8_192L && targetTotal > curDone) (targetTotal - curDone) / winSpeed else -1L
+                        d.eta = if (rawEta in 1L..86_400L) rawEta else -1L
+                    }
+                    head = oldIdx
+                    times[head] = now
+                    bytes[head] = curDone
+                }
+            } else {
+                d.speed = 0L
+                d.eta = -1L
+                lastProgressAt = now
+                for (i in 0 until winSize) { times[i] = now; bytes[i] = curDone }
             }
+            prevDone = curDone
             updateNotification()
         }
     }
@@ -2615,13 +3361,9 @@ class DownloadManager(private val ctx: Context) {
             "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124 Mobile Safari/537.36"
         private const val MIN_PART_BYTES = 512L * 1024L
         private const val MIN_CHUNKED_BYTES = 1L * 1024L * 1024L
-        /** Smart range engine: part size target, part count limits, connection limits. */
-        private const val PART_TARGET_BYTES = 2L * 1024L * 1024L
         private const val MIN_PARTS = 4
         private const val MAX_PARTS = 48
         private const val MAX_PART_BYTES = 64L * 1024L * 1024L
-        private const val SMART_MAX_CONN = 20
-        private const val HLS_WORKERS = 16
 
         private val GENERIC_NAMES = setOf(
             "master", "index", "playlist", "manifest", "video", "videoplayback", "stream",
@@ -2857,10 +3599,20 @@ class DownloadService : Service() {
         private fun openFileIntent(ctx: Context, d: DlItem): PendingIntent {
             val mime = d.mime ?: URLConnection.guessContentTypeFromName(d.name) ?: "application/octet-stream"
             val actIntent = runCatching {
-                val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", d.file)
-                Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, mime)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (d.file.exists() && MediaTools.isAudioFile(d.file)) {
+                    Intent(ctx, AudioPlayerActivity::class.java)
+                        .putExtra("url", android.net.Uri.fromFile(d.file).toString())
+                        .putExtra("path", d.file.absolutePath)
+                        .putExtra("title", d.name)
+                        .putExtra("sourceUrl", d.url)
+                        .putExtra("local", true)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                } else {
+                    val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", d.file)
+                    Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, mime)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
             }.getOrElse {
                 Intent(ctx, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
@@ -3047,13 +3799,27 @@ class DownloadService : Service() {
                 val pct = percent(d)
                 val quality = MediaTools.playerText(d.qualityLabel)
                 val note = d.statusNote?.takeIf { it.isNotBlank() }?.let { AppLang.translate(it) }
-                val line = note ?: buildString {
-                    append(pct).append('%')
-                    if (d.speed > 0) append(SEP).append(formatSpeed(d.speed))
-                    if (quality.isNotBlank()) append(SEP).append(quality)
+                val phaseLabel = when (d.phase) {
+                    DlPhase.INITIALIZING -> AppLang.translate("Initializing")
+                    DlPhase.DOWNLOADING -> AppLang.translate("Downloading")
+                    DlPhase.MERGING -> AppLang.translate("Merging")
+                    DlPhase.FINISHING -> AppLang.translate("Finishing")
                 }
-                val unknown = d.shownTotal <= 0 && d.pct < 0f && d.segmentTotal <= 0
-                val eta = etaText(d.eta)
+                val isDownloading = d.phase == DlPhase.DOWNLOADING
+                val line = note ?: when (d.phase) {
+                    DlPhase.DOWNLOADING -> buildString {
+                        append(phaseLabel).append(SEP).append(pct).append('%')
+                        if (d.speed > 0) append(SEP).append(formatSpeed(d.speed))
+                        if (quality.isNotBlank()) append(SEP).append(quality)
+                    }
+                    else -> buildString {
+                        append(phaseLabel)
+                        if (quality.isNotBlank()) append(SEP).append(quality)
+                    }
+                }
+                val unknown = d.phase == DlPhase.INITIALIZING || d.phase == DlPhase.MERGING || d.phase == DlPhase.FINISHING ||
+                    (d.shownTotal <= 0 && d.pct < 0f && d.segmentTotal <= 0)
+                val eta = if (isDownloading) etaText(d.eta) else null
                 val detail = buildString {
                     append(sizeText(d))
                     if (!eta.isNullOrBlank()) append(SEP).append(eta)
@@ -3065,7 +3831,12 @@ class DownloadService : Service() {
                     line = line,
                     detail = detail,
                     subText = eta,
-                    chipText = chipLabel(pct, d.speed, unknown, paused = false),
+                    chipText = when (d.phase) {
+                        DlPhase.INITIALIZING -> "Init"
+                        DlPhase.MERGING -> "Merge"
+                        DlPhase.FINISHING -> "Finish"
+                        DlPhase.DOWNLOADING -> chipLabel(pct, d.speed, unknown, paused = false)
+                    },
                     progress = pct,
                     indeterminate = unknown,
                     ongoing = true,
@@ -3205,7 +3976,7 @@ class DownloadService : Service() {
             }
             val running = items.filter { it.status == DlStatus.RUNNING }
             val paused = items.filter { it.status == DlStatus.PAUSED }
-            val sig = "${running.size}|${paused.size}|${running.firstOrNull()?.let { percent(it) } ?: -1}|${running.firstOrNull()?.statusNote.orEmpty()}"
+            val sig = "${running.size}|${paused.size}|${running.firstOrNull()?.phase}|${running.firstOrNull()?.let { percent(it) } ?: -1}|${running.firstOrNull()?.statusNote.orEmpty()}"
             val now = android.os.SystemClock.uptimeMillis()
             if (sig == lastSig && now - lastPostAt < 450L) return
             lastSig = sig

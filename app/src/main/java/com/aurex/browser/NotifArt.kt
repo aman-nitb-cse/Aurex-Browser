@@ -38,7 +38,8 @@ object NotifArt {
 
     private val cards = LruCache<String, Bitmap>(8)
     private val squares = LruCache<String, Bitmap>(8)
-    private val loading: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val rawThumbs = LruCache<String, Bitmap>(8)
+    private val waiters = ConcurrentHashMap<String, MutableList<() -> Unit>>()
     private val failedAt = ConcurrentHashMap<String, Long>()
     private val io = Executors.newFixedThreadPool(2)
     @Volatile private var fallback: Bitmap? = null
@@ -60,18 +61,31 @@ object NotifArt {
             cards.get(key)?.let { return it }
             val failed = failedAt[key]
             val retryOk = failed == null || System.currentTimeMillis() - failed > 90_000L
-            if (retryOk && loading.add(key)) {
-                io.execute {
-                    val raw = runCatching { loadThumb(url) }.getOrNull()
-                    val bmp = raw?.let { runCatching { bake(it) }.getOrNull() }
-                    val sq = raw?.let { runCatching { bakeSquare(it) }.getOrNull() }
-                    loading.remove(key)
-                    if (bmp != null) {
-                        cards.put(key, bmp)
-                        if (sq != null) squares.put(key, sq)
-                        runCatching { onReady() }
-                    } else {
-                        failedAt[key] = System.currentTimeMillis()
+            if (retryOk) {
+                val list = waiters.computeIfAbsent(key) { java.util.Collections.synchronizedList(ArrayList()) }
+                val isFirst: Boolean
+                synchronized(list) {
+                    isFirst = list.isEmpty()
+                    list.add(onReady)
+                }
+                if (isFirst) {
+                    io.execute {
+                        val raw = runCatching { loadThumb(url) }.getOrNull()
+                        val bg = raw?.let { runCatching { bakeRawThumb(it) }.getOrNull() }
+                        val bmp = raw?.let { runCatching { bake(it) }.getOrNull() }
+                        val sq = raw?.let { runCatching { bakeSquare(it) }.getOrNull() }
+                        val cbs = waiters.remove(key)
+                        if (bmp != null) {
+                            cards.put(key, bmp)
+                            if (sq != null) squares.put(key, sq)
+                            if (bg != null) rawThumbs.put(key, bg)
+                            if (cbs != null) {
+                                val snap = synchronized(cbs) { cbs.toList() }
+                                snap.forEach { cb -> runCatching { cb() } }
+                            }
+                        } else {
+                            failedAt[key] = System.currentTimeMillis()
+                        }
                     }
                 }
             }
@@ -91,6 +105,57 @@ object NotifArt {
         return fallbackSquareCard(ctx)
     }
 
+    /**
+     * Full-bleed thumbnail for the in-app Audio-Only card background art.
+     * Returns null when no real thumbnail exists (card falls back cleanly to pure Liquid Glass).
+     */
+    fun thumbOrNull(ctx: Context, pageUrl: String?, onReady: () -> Unit): Bitmap? {
+        val url = pageUrl.orEmpty().trim().substringBefore('#')
+        if (!(url.startsWith("http") || url.startsWith("file:", true))) return null
+        val key = keyOf(url)
+        rawThumbs.get(key)?.let { return it }
+        card(ctx, pageUrl, onReady)
+        return rawThumbs.get(key)
+    }
+
+    /**
+     * Loads a direct artwork image URL (e.g. Spotify/SoundCloud/YouTube Music `navigator.mediaSession.metadata.artwork`)
+     * off the main thread and caches it in [rawThumbs] without scraping page HTML.
+     */
+    fun directThumbOrNull(ctx: Context, imageUrl: String?, onReady: () -> Unit): Bitmap? {
+        @Suppress("UNUSED_EXPRESSION")
+        ctx
+        val url = imageUrl.orEmpty().trim()
+        if (!isSafePublicHttpUrl(url)) return null
+        val key = "img:$url"
+        rawThumbs.get(key)?.let { return it }
+        val failed = failedAt[key]
+        if (failed != null && System.currentTimeMillis() - failed <= 15_000L) return null
+        val list = waiters.computeIfAbsent(key) { java.util.Collections.synchronizedList(ArrayList()) }
+        val isFirst: Boolean
+        synchronized(list) {
+            isFirst = list.isEmpty()
+            list.add(onReady)
+        }
+        if (isFirst) {
+            io.execute {
+                val raw = runCatching { httpBitmap(url) }.getOrNull()
+                val bg = raw?.let { runCatching { bakeRawThumb(it) }.getOrNull() }
+                val cbs = waiters.remove(key)
+                if (bg != null) {
+                    rawThumbs.put(key, bg)
+                    if (cbs != null) {
+                        val snap = synchronized(cbs) { cbs.toList() }
+                        snap.forEach { cb -> runCatching { cb() } }
+                    }
+                } else {
+                    failedAt[key] = System.currentTimeMillis()
+                }
+            }
+        }
+        return rawThumbs.get(key)
+    }
+
     // ── Loading ──────────────────────────────────────────────────────────────
 
     /** A downloaded video: its own first picture. */
@@ -105,6 +170,20 @@ object NotifArt {
         } catch (_: Throwable) { null } finally { runCatching { r.release() } }
     }
 
+    /** Blocking background thumbnail loader (checks in-memory cache first, then fetches & caches). */
+    fun loadThumbSync(ctx: Context, pageUrl: String?): Bitmap? {
+        @Suppress("UNUSED_EXPRESSION")
+        ctx
+        val url = pageUrl.orEmpty().trim().substringBefore('#')
+        if (!(url.startsWith("http://", true) || url.startsWith("https://", true))) return null
+        val key = keyOf(url)
+        rawThumbs.get(key)?.let { return it }
+        val raw = runCatching { loadThumb(url) }.getOrNull() ?: return null
+        val bg = runCatching { bakeRawThumb(raw) }.getOrNull() ?: raw
+        rawThumbs.put(key, bg)
+        return bg
+    }
+
     private fun loadThumb(url: String): Bitmap? {
         if (url.startsWith("file:", true)) return fileFrame(url)
         YtThumb.idOf(url)?.let { return YtThumb.download(it) }
@@ -114,6 +193,7 @@ object NotifArt {
     }
 
     private fun open(url: String): HttpURLConnection {
+        if (!isSafePublicHttpUrl(url)) throw java.io.IOException("Blocked non-public URL")
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 6_000
         c.readTimeout = 8_000
@@ -150,8 +230,31 @@ object NotifArt {
     private fun httpBitmap(url: String): Bitmap? {
         val c = runCatching { open(url) }.getOrNull() ?: return null
         return try {
-            if (c.responseCode != 200) null
-            else c.inputStream.use { BitmapFactory.decodeStream(it) }
+            if (c.responseCode != 200) return null
+            val bytes = c.inputStream.use { ins ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                val maxBytes = 4 * 1024 * 1024
+                while (true) {
+                    val r = ins.read(buf)
+                    if (r <= 0) break
+                    total += r
+                    if (total > maxBytes) return null
+                    out.write(buf, 0, r)
+                }
+                out.toByteArray()
+            }
+            if (bytes.isEmpty()) return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > 1024 || bounds.outHeight / sample > 1024) {
+                sample *= 2
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply {
+                inSampleSize = sample
+            })
         } catch (_: Throwable) {
             null
         } finally {
@@ -226,6 +329,15 @@ object NotifArt {
         }
         fallback = out
         return out
+    }
+
+    /** Lightweight 320px-wide full-bleed crop for card background art (zero wasted RAM). */
+    private fun bakeRawThumb(src: Bitmap): Bitmap {
+        val maxW = 320
+        if (src.width <= maxW) return src
+        val scale = maxW.toFloat() / src.width.toFloat()
+        val h = (src.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(src, maxW, h, true)
     }
 
     private fun bakeSquare(src: Bitmap): Bitmap {

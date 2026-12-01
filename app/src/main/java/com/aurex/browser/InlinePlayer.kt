@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,7 +33,9 @@ private class PageQualities(
     val choices: List<YtDlpEngine.StreamChoice>,
     val index: Int,
     /** 1440p / 4K / 8K heights the video has but the mobile player does not list (read from the page at once). */
-    val extra: List<Int> = emptyList()
+    val extra: List<Int> = emptyList(),
+    /** Source kind from PIP_JS qualities(): "yt" | "jw" | "vjs" | "hls" | "dom". */
+    val kind: String = ""
 )
 
 private fun parsePageQualities(raw: String?): PageQualities? {
@@ -61,7 +64,7 @@ private fun parsePageQualities(raw: String?): PageQualities? {
     if (rows.size < 3) return null
     val xs = ArrayList<Int>()
     o.optJSONArray("x")?.let { a -> for (i in 0 until a.length()) a.optInt(i).takeIf { it >= 1440 && DeviceCaps.supportsHeight(it) }?.let { xs.add(it) } }
-    return PageQualities(ids, rows, index, xs)
+    return PageQualities(ids, rows, index, xs, o.optString("k"))
 }
 
 /**
@@ -86,11 +89,15 @@ fun InlinePlayerHost(s: BrowserState) {
     // row picked from the fallback list: shown at once; cleared when the video's real height changes
     var pickedIdx by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(tab?.videoHeight) { pickedIdx = null }
+    // Auto-apply saved per-website (or global preferred) video quality once per video!
+    // Supports Auto, Best (highest available), and explicit resolutions (including seamless 4K YouTube handoff).
+    var appliedPrefUrl by remember { mutableStateOf("") }
+    var promotedHiResUrl by remember { mutableStateOf("") }
     // true from the tap on a quality until the page video really plays the new one: buffer screen at once (dimmed last
     // picture + spinner), the controls stay put, nothing flickers. Never longer than 12 s.
     var switching by remember { mutableStateOf(false) }
-    var switchAt by remember { mutableStateOf(0L) }
-    var switchFromMs by remember { mutableStateOf(0L) }
+    var switchAt by remember { mutableLongStateOf(0L) }
+    var switchFromMs by remember { mutableLongStateOf(0L) }
     fun startSwitching() {
         switchAt = android.os.SystemClock.uptimeMillis()
         switchFromMs = player.currentPosition
@@ -152,16 +159,31 @@ fun InlinePlayerHost(s: BrowserState) {
             if (page == listFor) return@resolve          // same video as the lists already shown
             listFor = page
             hlsQ = emptyList(); engineH = emptyList(); engineUrls = emptyMap()
-            if (!isYtPage && media != null && (media in t.hlsUrls || mediaKind(media) == "HLS")) {
-                val hlsRef = t.mediaRef[media] ?: page
+            // 1. Check ALL discovered HLS master playlists first (newest first), then active media — works on ALL adult/embed CDNs!
+            val hlsCandidates = buildList {
+                t.hlsMasterUrls.toList().asReversed().forEach { add(it) }
+                if (media != null && (media in t.hlsUrls || mediaKind(media) == "HLS")) add(media)
+                t.hlsUrls.toList().asReversed().take(3).forEach { add(it) }
+            }.distinct()
+            if (!isYtPage && hlsCandidates.isNotEmpty()) {
                 Thread {
-                    val v = runCatching {
-                        s.downloads.listHlsVariants(media, ua, hlsRef, null)
-                    }.getOrDefault(emptyList())
-                    act?.runOnUiThread { if (v.size > 1 && listFor == page) hlsQ = v }
+                    var best: List<DownloadManager.HlsVariant> = emptyList()
+                    for (cand in hlsCandidates) {
+                        val hlsRef = t.mediaRef[cand] ?: page
+                        val ck = if (t.incognito) null else (siteCookie(cand) ?: siteCookie(page))
+                        val v = runCatching {
+                            s.downloads.listHlsVariants(cand, ua, hlsRef, ck)
+                        }.getOrDefault(emptyList())
+                        if (v.size > best.size) best = v
+                        if (best.size > 1) break
+                    }
+                    if (best.size > 1) {
+                        act?.runOnUiThread { if (listFor == page) hlsQ = best }
+                    }
                 }.start()
             }
-            if (!YtDlpEngine.isQualitySite(page)) return@resolve
+            // 2. Engine fallback: works for YouTube, adult sites, AND any other video site (including Private tabs with null cookies)!
+            if (!YtDlpEngine.isQualitySite(page) && (isHandsOffHost(page) || !YtDlpEngine.canTry(page))) return@resolve
             fun take(m: YtDlpEngine.ResolvedMedia) {
                 val hs = (m.heights + m.choices.map { DeviceCaps.tier(it) })
                     .filter { it > 0 && DeviceCaps.supportsHeight(it) }.distinct().sortedDescending()
@@ -172,12 +194,14 @@ fun InlinePlayerHost(s: BrowserState) {
                         .groupBy { DeviceCaps.tier(it) }.mapValues { (_, l) -> l.first().video }
                 }
             }
-            val cached = YtDlpEngine.peekCached(page)
+            val cached = if (t.incognito) null else YtDlpEngine.peekCached(page)
             if (cached != null) { take(cached); return@resolve }
-            if (t.incognito) return@resolve
-            val cookies = siteCookie(page)
+            val cookies = if (t.incognito) null else siteCookie(page)
             Thread {
-                val r = runCatching { YtDlpEngine.resolveCached(ctx.applicationContext, page, cookies) }.getOrNull()
+                val r = runCatching {
+                    if (t.incognito) YtDlpEngine.resolveStreams(ctx.applicationContext, page, null)
+                    else YtDlpEngine.resolveCached(ctx.applicationContext, page, cookies)
+                }.getOrNull()
                 act?.runOnUiThread {
                     if (listFor != page) return@runOnUiThread       // the video changed while looking
                     if (r != null) take(r) else listFor = ""         // failed: the next change may try again
@@ -210,6 +234,59 @@ fun InlinePlayerHost(s: BrowserState) {
     } else {
         pickedIdx
             ?: fallbackRows.indexOfFirst { it.height > 0 && DeviceCaps.tier(it) == DeviceCaps.tierOf(tab?.videoWidth ?: 0, tab?.videoHeight ?: 0) }
+    }
+
+    LaunchedEffect(pageNow, extraHigh, hlsQ, tab?.url) {
+        val t = s.tabs.getOrNull(s.current) ?: return@LaunchedEffect
+        val curUrl = t.url
+        if (curUrl.isBlank()) return@LaunchedEffect
+        val wantH = SiteQualityPrefs.preferredFor(ctx, curUrl)
+        if (wantH <= 0) return@LaunchedEffect
+        val wantBest = SiteQualityPrefs.isBest(wantH)
+
+        // 1. YouTube 4K / 1440p auto-upgrade: if m.youtube.com capped its mobile web player below
+        //    the user's desired Best / 4K / 1440p quality, seamlessly hand off to the hardware 4K player!
+        if (extraHigh.isNotEmpty() && promotedHiResUrl != curUrl && (wantBest || wantH >= 1440)) {
+            val targetExtra = if (wantBest) {
+                extraHigh.firstOrNull()?.height
+            } else {
+                extraHigh.firstOrNull { it.height == wantH }?.height
+                    ?: extraHigh.filter { it.height in 1..wantH }.maxByOrNull { it.height }?.height
+            }
+            if (targetExtra != null && targetExtra > pageMaxH) {
+                promotedHiResUrl = curUrl
+                appliedPrefUrl = curUrl
+                s.openAdvancedPlayer(ctx, t, targetExtra)
+                return@LaunchedEffect
+            }
+        }
+
+        // 2. Seamless page-native quality APIs ONLY (YouTube / JW Player / Video.js / hls.js).
+        //    NEVER destructively overwrite v.src (`dom` / fallback `switchPageSource`) automatically on open:
+        //    on MSE players like xHamster (xplayer), mutating v.src tears down the active blob: stream,
+        //    resets playback to 00:00, pauses, and triggers a full re-buffer. Manual user picks still work below!
+        if (pageNow != null && appliedPrefUrl != curUrl) {
+            appliedPrefUrl = curUrl
+            if (pageNow.kind == "dom") return@LaunchedEffect
+            val matchIdx = if (wantBest) {
+                pageNow.choices.withIndex().filter { it.value.height > 0 }.maxByOrNull { it.value.height }?.index
+            } else {
+                pageNow.choices.indexOfFirst { it.height == wantH }.takeIf { it > 0 }
+                    ?: pageNow.choices.withIndex().filter { it.value.height in 1..wantH }.maxByOrNull { it.value.height }?.index
+                    ?: pageNow.choices.withIndex().filter { it.value.height > wantH }.minByOrNull { it.value.height }?.index
+            }
+            val targetH = matchIdx?.let { pageNow.choices.getOrNull(it)?.height } ?: 0
+            val curTier = DeviceCaps.tierOf(t.videoWidth, t.videoHeight)
+            val alreadyAtTarget = curTier > 0 && targetH > 0 && curTier == targetH
+            if (matchIdx != null && matchIdx != pageNow.index && !alreadyAtTarget) {
+                pageNow.ids.getOrNull(matchIdx)?.let { id ->
+                    player.beginSwitch()
+                    s.pipCommand("setQuality('" + id.filter { it.isLetterOrDigit() } + "')")
+                    pageQ = PageQualities(pageNow.ids, pageNow.choices, matchIdx, pageNow.extra, pageNow.kind)
+                }
+            }
+            return@LaunchedEffect
+        }
     }
 
     // Live state of the page video, 4x a second. The page / video gone -> close by itself.
@@ -271,20 +348,34 @@ fun InlinePlayerHost(s: BrowserState) {
                     if (shift > 0 && i in 1..shift) {
                         // a quality only the engine knows (4K / 8K ...): the full player plays it from the same position
                         val t = s.tabs.getOrNull(s.current)
-                        if (t != null) s.openAdvancedPlayer(ctx, t, extraHigh[i - 1].height)
+                        val eh = extraHigh[i - 1].height
+                        if (t != null) {
+                            SiteQualityPrefs.setForHost(ctx, t.url, eh)
+                            s.siteQualityVersion++
+                            s.openAdvancedPlayer(ctx, t, eh)
+                        }
                     } else {
                         val pi = if (i > shift) i - shift else i
                         pq.ids.getOrNull(pi)?.let { id ->
-                            startSwitching()                                    // buffer screen in the same frame as the tap
-                            s.pipCommand("setQuality('" + id.filter { it.isLetterOrDigit() } + "')")
-                            player.beginSwitch()                                // progress bar stays put while the picture changes
-                            pageQ = PageQualities(pq.ids, pq.choices, pi, pq.extra) // shown at once, the next poll confirms
+                            val pickedH = pq.choices.getOrNull(pi)?.height ?: 0
+                            tab?.url?.let { u ->
+                                SiteQualityPrefs.setForHost(ctx, u, pickedH)
+                                s.siteQualityVersion++
+                            }
+                            if (!(pq.kind == "dom" && id == "auto")) {
+                                startSwitching()                                // buffer screen in the same frame as the tap
+                                s.pipCommand("setQuality('" + id.filter { it.isLetterOrDigit() } + "')")
+                                player.beginSwitch()                            // progress bar stays put while the picture changes
+                            }
+                            pageQ = PageQualities(pq.ids, pq.choices, pi, pq.extra, pq.kind) // shown at once, the next poll confirms
                         }
                     }
                 } else {
                     val c = fallbackRows.getOrNull(i)
                     val t = s.tabs.getOrNull(s.current)
                     if (c != null && t != null) {
+                        SiteQualityPrefs.setForHost(ctx, t.url, if (c.height > 0) DeviceCaps.tier(c) else 0)
+                        s.siteQualityVersion++
                         // Last resort only (this video cannot be switched inside the page): the separate full player.
                         // HLS ladder: play that variant; engine list: full player resolves the page at that height
                         val openFull = {
@@ -329,6 +420,8 @@ fun InlinePlayerHost(s: BrowserState) {
             onPip = { if (!s.enterBrowserPip()) s.notify("Picture-in-picture is not available here") },
             onDownload = { s.downloadPlayingPage() },
             overlay = true,
+            sponsorBlockEnabled = s.sponsorBlock,
+            externalSkipEvent = s.inlineSkipEvent,
             onFit = { index, zoom ->
                 val mode = if (index == 1) "cover" else "contain"
                 s.pipCommand("fit('" + mode + "'," + String.format(java.util.Locale.US, "%.2f", zoom) + ")")

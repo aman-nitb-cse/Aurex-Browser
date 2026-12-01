@@ -13,6 +13,7 @@ import android.net.Uri
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -345,48 +346,6 @@ fun GlassPillButton(
 
 // ── Toggle ── Neumorphic Apple-style Switch ──────────────────────────────────
 
-@Composable
-fun GlassSwitchRow(
-    title: String,
-    subtitle: String? = null,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    icon: ImageVector? = null
-) {
-    val style = LocalGlassStyle.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickableHaptic(kind = if (checked) Hx.TOGGLE_OFF else Hx.TOGGLE_ON) { onCheckedChange(!checked) }
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (icon != null) {
-            Box(
-                Modifier
-                    .size(36.dp)
-                    .glassTile(SmallShape, if (checked) 0.13f else 0.06f, if (checked) style.accent else Color.White),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    icon, null,
-                    tint = if (checked) style.accent else TextSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-            Spacer(Modifier.width(12.dp))
-        }
-        Column(Modifier.weight(1f)) {
-            Text(title, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            if (subtitle != null) {
-                Text(subtitle, color = TextTertiary, fontSize = 11.sp, lineHeight = 15.sp)
-            }
-        }
-        Spacer(Modifier.width(12.dp))
-        GlassToggle(checked)
-    }
-}
-
 // Liquid-glass switch (iOS 26 style): 51x31 track, system green when on, a white pill thumb that
 // turns into a bigger clear glass lens while it is pressed and while it travels.
 private val SwitchGreen = Color(0xFF34C759)
@@ -535,6 +494,7 @@ fun GlassSlider(
     valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
     steps: Int = 0,
     bufferedFraction: Float = 0f,
+    segments: List<Triple<Float, Float, Color>> = emptyList(),
     onValueChangeFinished: (() -> Unit)? = null
 ) {
     val view = LocalView.current
@@ -648,6 +608,18 @@ fun GlassSlider(
                 Size((thumbX - trackL).coerceAtLeast(0f), barH),
                 barR
             )
+            if (segments.isNotEmpty()) {
+                val trackW = trackR - trackL
+                val minSegW = 4.dp.toPx()
+                for ((sFrac, eFrac, segColor) in segments) {
+                    val sx = trackL + trackW * sFrac.coerceIn(0f, 1f)
+                    val ex = trackL + trackW * eFrac.coerceIn(0f, 1f)
+                    val sw = (ex - sx).coerceAtLeast(minSegW).coerceAtMost(trackR - sx)
+                    if (sw > 0f) {
+                        drawRoundRect(segColor.copy(alpha = 0.98f), Offset(sx, cy - barH / 2f), Size(sw, barH), barR)
+                    }
+                }
+            }
 
             val restW = 30.dp.toPx(); val restH = 20.dp.toPx()
             val lensW = 42.dp.toPx(); val lensH = 32.dp.toPx()
@@ -689,6 +661,18 @@ fun GlassSlider(
                     drawRoundRect(trackGrey.copy(alpha = trackGrey.alpha * ga), Offset(left, cy - mh / 2f), Size(w, mh), CornerRadius(mh / 2f))
                     val fw = (thumbX - left).coerceAtLeast(0f)
                     drawRect(SliderBlue.copy(alpha = ga), Offset(left, cy - mh / 2f), Size(fw, mh))
+                    if (segments.isNotEmpty()) {
+                        val trackW = trackR - trackL
+                        val minSegW = 4.dp.toPx()
+                        for ((sFrac, eFrac, segColor) in segments) {
+                            val sx = trackL + trackW * sFrac.coerceIn(0f, 1f)
+                            val ex = trackL + trackW * eFrac.coerceIn(0f, 1f)
+                            val sw = (ex - sx).coerceAtLeast(minSegW).coerceAtMost(trackR - sx)
+                            if (sw > 0f && sx + sw > left && sx < left + w) {
+                                drawRect(segColor.copy(alpha = ga), Offset(sx, cy - mh / 2f), Size(sw, mh))
+                            }
+                        }
+                    }
                 }
             }
             drawGlassLens(thumbX, cy, w, h, ga, dark, low, drawLensPath)
@@ -719,7 +703,7 @@ fun GlassSegmented(
     // Continuous spring-driven droplet pill that stretches subtly mid-flight like iOS 26.
     val animIndexState = animateFloatAsState(
         targetValue = clamped.toFloat(),
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        animationSpec = AurexMotion.SpringFluid,
         label = "segSlide"
     )
     val thumbFill = remember(dark, style.accent) {
@@ -804,7 +788,7 @@ fun GlassSegmented(
                 }
                 GlowPress(
                     onClick = {
-                        if (i != clamped) performTap(segView)
+                        if (i != clamped) Haptics.fire(segView, Hx.TICK)
                         onSelect(i)
                     },
                     modifier = Modifier.weight(1f).fillMaxHeight(),
@@ -910,30 +894,22 @@ fun CircularProgressIndicator(
         animationSpec = infiniteRepeatable(tween(820, easing = LinearEasing)),
         label = "aurexSpinAngle"
     )
-    Canvas(modifier.size(28.dp)) {
-        val sw = strokeWidth.toPx()
-        val inset = sw * 0.5f
-        val arcSize = Size((size.width - sw).coerceAtLeast(1f), (size.height - sw).coerceAtLeast(1f))
-        val tl = Offset(inset, inset)
-        drawArc(
-            color = color.copy(alpha = 0.18f),
-            startAngle = 0f,
-            sweepAngle = 360f,
-            useCenter = false,
-            topLeft = tl,
-            size = arcSize,
-            style = Stroke(width = sw, cap = StrokeCap.Round)
-        )
-        drawArc(
-            color = color,
-            startAngle = angle.value,
-            sweepAngle = 250f,
-            useCenter = false,
-            topLeft = tl,
-            size = arcSize,
-            style = Stroke(width = sw, cap = StrokeCap.Round)
-        )
-    }
+    Box(
+        modifier
+            .size(28.dp)
+            .drawWithCache {
+                val sw = strokeWidth.toPx()
+                val inset = sw * 0.5f
+                val arcSize = Size((size.width - sw).coerceAtLeast(1f), (size.height - sw).coerceAtLeast(1f))
+                val tl = Offset(inset, inset)
+                val trackCol = color.copy(alpha = 0.18f)
+                val st = Stroke(width = sw, cap = StrokeCap.Round)
+                onDrawBehind {
+                    drawArc(color = trackCol, startAngle = 0f, sweepAngle = 360f, useCenter = false, topLeft = tl, size = arcSize, style = st)
+                    drawArc(color = color, startAngle = angle.value, sweepAngle = 250f, useCenter = false, topLeft = tl, size = arcSize, style = st)
+                }
+            }
+    )
 }
 
 @Composable
@@ -975,15 +951,25 @@ fun GlassProgressBar(
     }
 }
 
+private val SITE_BADGE_COLORS = listOf(
+    Color(0xFF0A84FF), Color(0xFF40C8E0), Color(0xFFBF5AF2),
+    Color(0xFFFF375F), Color(0xFFFF9F0A), Color(0xFF30D158)
+)
+private val SITE_BADGE_SHEEN = Brush.verticalGradient(
+    0f to Color.White.copy(alpha = 0.16f),
+    0.55f to Color.Transparent,
+    1f to Color.Black.copy(alpha = 0.10f)
+)
+private val SITE_BADGE_FILLS = SITE_BADGE_COLORS.map { c ->
+    Brush.linearGradient(listOf(c.copy(alpha = 0.92f), c.copy(alpha = 0.48f)))
+}
+
 @Composable
 fun SiteBadge(host: String, size: Dp = 38.dp, letter: String? = null, bitmap: Bitmap? = null) {
     val ctx = LocalContext.current
-    val colors = listOf(
-        Color(0xFF0A84FF), Color(0xFF40C8E0), Color(0xFFBF5AF2),
-        Color(0xFFFF375F), Color(0xFFFF9F0A), Color(0xFF30D158)
-    )
-    val c = colors[abs(host.hashCode()) % colors.size]
-    val shape = RoundedCornerShape(size * 0.32f)
+    val fillBrush = SITE_BADGE_FILLS[abs(host.hashCode()) % SITE_BADGE_FILLS.size]
+    val shape = remember(size) { RoundedCornerShape(size * 0.32f) }
+    val innerShape = remember(size) { RoundedCornerShape(size * 0.16f) }
     var icon by remember(host, bitmap) {
         mutableStateOf(bitmap ?: Favicons.cached(host))
     }
@@ -994,26 +980,20 @@ fun SiteBadge(host: String, size: Dp = 38.dp, letter: String? = null, bitmap: Bi
             icon = Favicons.load(ctx, host)
         }
     }
+    val imgBmp = remember(icon) { icon?.asImageBitmap() }
     Box(
         Modifier
             .size(size)
             .clip(shape)
-            .background(Brush.linearGradient(listOf(c.copy(alpha = 0.92f), c.copy(alpha = 0.48f))))
-            .background(
-                Brush.verticalGradient(
-                    0f to Color.White.copy(alpha = 0.16f),
-                    0.55f to Color.Transparent,
-                    1f to Color.Black.copy(alpha = 0.10f)
-                )
-            ),
+            .background(fillBrush)
+            .background(SITE_BADGE_SHEEN),
         contentAlignment = Alignment.Center
     ) {
-        val bmp = icon
-        if (bmp != null) {
+        if (imgBmp != null) {
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = imgBmp,
                 contentDescription = null,
-                modifier = Modifier.size(size * 0.72f).clip(RoundedCornerShape(size * 0.16f)),
+                modifier = Modifier.size(size * 0.72f).clip(innerShape),
                 contentScale = ContentScale.Fit
             )
         } else {
@@ -1079,57 +1059,55 @@ fun ScreenHeader(
     onClose: () -> Unit,
     trailing: (@Composable RowScope.() -> Unit)? = null
 ) {
-    // iOS 27 navigation: floating glass controls on top, Large Title underneath (no big capsule).
+    // Universal compact inline header: title sits right next to the `<` back button to maximize content space.
     val enter = remember { Animatable(0f) }
     LaunchedEffect(Unit) {
-        enter.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 420f))
+        enter.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 460f))
     }
-    Column(
+    Row(
         Modifier
             .fillMaxWidth()
             .graphicsLayer {
                 alpha = enter.value.coerceIn(0f, 1f)
-                translationY = -12.dp.toPx() * (1f - enter.value)
+                translationY = -8.dp.toPx() * (1f - enter.value)
             }
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
-                GlassIconButton(
-                    AppleIcons.ArrowBack, "Back",
-                    onClick = onClose, size = 44.dp, iconSize = 20.dp, filled = false
-                )
-            }
-            if (trailing != null) {
-                Row(
-                    Modifier
-                        .animateContentSize(spring(dampingRatio = 0.80f, stiffness = 440f))
-                        .liquidGlass(Capsule, 1.02f, 0f, reactive = false)
-                        .padding(horizontal = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) { trailing() }
-            }
+        Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
+            GlassIconButton(
+                AppleIcons.ArrowBack, "Back",
+                onClick = onClose, size = 44.dp, iconSize = 20.dp, filled = false
+            )
         }
-        Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 10.dp)) {
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
             Text(
-                title, color = TextPrimary, fontSize = 34.sp,
-                fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp,
+                title, color = TextPrimary, fontSize = 24.sp,
+                fontWeight = FontWeight.Bold, letterSpacing = 0.2.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
             )
             AnimatedVisibility(
                 visible = subtitle != null,
-                enter = fadeIn(tween(220)) +
-                        expandVertically(spring(dampingRatio = 0.78f, stiffness = 480f)),
-                exit  = fadeOut(tween(140)) + shrinkVertically(tween(160))
+                enter = fadeIn(tween(200)) +
+                        expandVertically(spring(dampingRatio = 0.80f, stiffness = 500f)),
+                exit  = fadeOut(tween(130)) + shrinkVertically(tween(150))
             ) {
                 Text(
-                    subtitle.orEmpty(), color = TextSecondary, fontSize = 15.sp,
+                    subtitle.orEmpty(), color = TextSecondary, fontSize = 12.5.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
+        }
+        if (trailing != null) {
+            Spacer(Modifier.width(8.dp))
+            Row(
+                Modifier
+                    .animateContentSize(spring(dampingRatio = 0.80f, stiffness = 440f))
+                    .liquidGlass(Capsule, 1.02f, 0f, reactive = false)
+                    .padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) { trailing() }
         }
     }
 }
@@ -1153,7 +1131,7 @@ fun GlassConfirmDialog(
     val enter = remember { Animatable(0f) }
     LaunchedEffect(Unit) {
         if (PerfTier.low) enter.animateTo(1f, tween(120))
-        else enter.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 620f))
+        else enter.animateTo(1f, AurexMotion.SpringBloom)
     }
     val scrimColor = scrim(0.50f)
     Box(
@@ -1246,8 +1224,8 @@ fun LiquidFloatingWindow(
     val progressState = animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
         animationSpec = if (lowTier) tween(if (visible) 90 else 65)
-                        else if (visible) spring(dampingRatio = 0.74f, stiffness = 620f)
-                        else tween(85),
+                        else if (visible) AurexMotion.SpringBloom
+                        else tween(125, easing = AurexMotion.EaseExit),
         label = "floatingWinProgress"
     )
     val animating by remember { derivedStateOf { progressState.value > 0.01f } }
@@ -1305,9 +1283,9 @@ fun LiquidFloatingWindow(
                             val p = progressState.value
                             val c = p.coerceIn(0f, 1f)
                             alpha = c
-                            scaleX = 0.86f + 0.14f * p
-                            scaleY = 0.82f + 0.18f * p
-                            translationY = (1f - c) * 12.dp.toPx() * (if (fromTop) -1f else 1f)
+                            scaleX = 0.90f + 0.10f * p
+                            scaleY = 0.88f + 0.12f * p
+                            translationY = (1f - c) * 10.dp.toPx() * (if (fromTop) -1f else 1f)
                             transformOrigin = TransformOrigin(1f, if (fromTop) 0f else 1f)
                         }
                         .then(
@@ -1439,11 +1417,111 @@ fun isHlsUrl(url: String, mime: String? = null): Boolean {
     return false
 }
 
+private val UNWANTED_MEDIA_HOST_HINTS = arrayOf(
+    "tenor.com", "giphy.com", "gfycat.com", "twimg.com/tweet_video",
+    "doubleclick.net", "googlesyndication.com", "googleadservices.com", "imasdk.googleapis.com",
+    "adnxs.com", "adsrvr.org", "taboola.com", "outbrain.com", "criteo.com", "teads.tv",
+    "connatix.com", "primis.tech", "exoclick.com", "trafficjunky.net"
+)
+private val UNWANTED_MEDIA_PATH_RE = Regex(
+    """(?:/|_|-)(?:sfx|sound[-_]?effects?|ui[-_]?sounds?|click[-_]?sounds?|notification[-_]?sound|chime|ding|beep|whoosh|storyboard|sprite|hover[-_]?preview|preroll|pre[-_]?roll|midroll|ad[-_]?video|ad[-_]?break|hero[-_]?bg|bg[-_]?video|background[-_]?video|banner[-_]?vid|lottie|sticker|emoji)(?:/|_|-|\.|\?|$)""",
+    RegexOption.IGNORE_CASE
+)
+private val DRM_AUDIO_HOSTS = arrayOf(
+    "spotify.com", "music.apple.com", "music.amazon.", "jiosaavn.com",
+    "gaana.com", "wynk.in", "tidal.com", "deezer.com", "pandora.com", "audible."
+)
+private val PURE_AUDIO_HOSTS = arrayOf(
+    "spotify.com", "soundcloud.com", "music.apple.com", "music.amazon.", "jiosaavn.com",
+    "gaana.com", "wynk.in", "tidal.com", "deezer.com", "pandora.com", "audible.",
+    "bandcamp.com", "mixcloud.com", "pocketcasts.com", "overcast.fm", "podcasts.apple.com"
+)
+
+/** True for DRM-locked audio streaming sites where direct file download / external player is not useful. */
+fun isDrmAudioHost(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = hostOf(url).lowercase()
+    if (host.isEmpty()) return false
+    return DRM_AUDIO_HOSTS.any { h ->
+        if (h.endsWith(".")) host.contains(h) else (host == h || host.endsWith(".$h"))
+    }
+}
+
+/** True for dedicated audio-only streaming sites (always Audio Pill, NEVER Video PiP). */
+fun isPureAudioSite(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = hostOf(url).lowercase()
+    if (host.isEmpty()) return false
+    return PURE_AUDIO_HOSTS.any { h ->
+        if (h.endsWith(".")) host.contains(h) else (host == h || host.endsWith(".$h"))
+    }
+}
+
+private val IPV4_LITERAL_RE = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
+
+/** True for loopback, link-local, or private RFC-1918 LAN hosts (blocks browser-to-LAN SSRF from untrusted streaming pages). */
+fun isPrivateOrLocalHost(rawHost: String?): Boolean {
+    val h = rawHost.orEmpty().trim().lowercase().removePrefix("[").removeSuffix("]")
+    if (h.isEmpty()) return true
+    if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") ||
+        h == "::1" || h == "0:0:0:0:0:0:0:1" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")
+    ) return true
+    val m = IPV4_LITERAL_RE.matchEntire(h)
+    if (m != null) {
+        val a = m.groupValues[1].toIntOrNull() ?: return true
+        val b = m.groupValues[2].toIntOrNull() ?: return true
+        if (a == 0 || a == 10 || a == 127) return true
+        if (a == 169 && b == 254) return true
+        if (a == 192 && b == 168) return true
+        if (a == 172 && b in 16..31) return true
+        if (a == 100 && b in 64..127) return true
+    }
+    return false
+}
+
+/** True only for valid public `http://` or `https://` URLs (rejects `file://`, `content://`, `javascript:`, and LAN/loopback SSRF). */
+fun isSafePublicHttpUrl(url: String?): Boolean {
+    if (url.isNullOrBlank() || url.length > 4096) return false
+    if (!url.startsWith("https://", true) && !url.startsWith("http://", true)) return false
+    val h = hostOf(url)
+    return h.isNotEmpty() && !isPrivateOrLocalHost(h)
+}
+
+/** True for YouTube Music (`music.youtube.com`), where songs play inside a `<video>` element in Audio mode. */
+fun isYoutubeMusicUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = hostOf(url).lowercase()
+    return host == "music.youtube.com"
+}
+
+/** True for decorative animations, GIF loops, UI sound effects, ads, thumbnails & short previews. */
+fun isUnwantedMediaUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return true
+    val lower = url.lowercase()
+    if (lower.startsWith("blob:") || lower.startsWith("data:")) return false
+    for (h in UNWANTED_MEDIA_HOST_HINTS) {
+        if (lower.contains(h)) return true
+    }
+    val path = lower.substringBefore('#').substringBefore('?')
+    if (path.endsWith(".gif") || path.endsWith(".gifv") || path.endsWith(".webp") || path.endsWith(".lottie")) return true
+    if (lower.contains("/ads/") || lower.contains("/adserver") || lower.contains("/vast/")) return true
+    if (UNWANTED_MEDIA_PATH_RE.containsMatchIn(lower)) return true
+    return false
+}
+
+/** True only for real, useful downloadable/playable media (never GIFs, UI chimes, ads, or preview loops). */
+fun isUsefulMediaUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    if (url.startsWith("blob:", true) || url.startsWith("data:", true)) return false
+    if (isSegmentUrl(url) || isUnwantedMediaUrl(url)) return false
+    return mediaScore(url) > 0
+}
+
 fun isMediaUrl(url: String): Boolean {
     if (url.isBlank()) return false
     val lower = url.lowercase()
     if (lower.startsWith("blob:") || lower.startsWith("data:")) return false
-    if (isSegmentUrl(lower)) return false
+    if (isSegmentUrl(lower) || isUnwantedMediaUrl(lower)) return false
     if (MEDIA_EXT_RE.containsMatchIn(lower)) return true
     if (isHlsUrl(lower)) return true
     if (lower.contains("googlevideo.com/videoplayback") ||
@@ -1481,9 +1559,7 @@ fun mediaScore(url: String): Int {
     val lower = url.lowercase()
     if (lower.startsWith("blob:") || lower.startsWith("data:")) return -1000
     if (isSegmentUrl(lower)) return -500
-    if (lower.contains("thumb") || lower.contains("poster") || lower.contains("sprite") ||
-        lower.contains("storyboard") || lower.contains("preview") || lower.contains("trailer") ||
-        lower.contains("teaser") || lower.contains("preroll")) return -300
+    if (lower.contains("preroll") || lower.contains("pre-roll") || lower.contains("sprite") || lower.contains("storyboard")) return -300
     val decoded = decodedUrl(url)
     var score = when {
         isHlsUrl(lower) -> 135
@@ -1500,5 +1576,7 @@ fun mediaScore(url: String): Int {
     if (ITAG_RE.containsMatchIn(decoded)) score += 6
     if (lower.contains("&range=") || lower.contains("?range=")) score -= 20
     if (mediaKind(url) == "AUDIO") score -= 18
+    if (lower.contains("thumb") || lower.contains("poster") || lower.contains("preview")) score -= 35
+    if (lower.contains("trailer") || lower.contains("teaser")) score -= 12
     return score
 }

@@ -11,7 +11,7 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import java.lang.ref.WeakReference
 
-/** Every haptic event in Aurex maps to a crisp mechanical "TAK" or watch-dial "tik" (zero mushy buzz). */
+/** Every haptic event in Aurex maps to a distinct, zero-buzz mechanical LRA impulse. */
 enum class Hx {
     PRESS,
     TAP,
@@ -30,26 +30,31 @@ enum class Hx {
 }
 
 /**
- * Pure mechanical "TAK-TAK" haptic engine:
- *  - Controlled by the single Settings -> "Haptic feedback" on/off switch ([enabled]).
- *  - Routes every vibration through `VibrationAttributes.USAGE_TOUCH` (Android 13+) so modern
- *    X-axis linear motors fire on the ultra-low-latency hardware touch channel at full crispness.
- *  - Pre-builds every `VibrationEffect` once in [init] (0 allocations per tap).
- *  - Single razor-sharp `PRIMITIVE_CLICK` (1.0f, zero ring-out) for all taps, switches, buttons,
- *    window open & window collapse; crisp `PRIMITIVE_TICK` for slider/scrub ratchets; and cleanly
- *    separated `TAK · (60ms silence) · TAK` for hold, confirm, warn, and error.
+ * Multi-primitive mechanical Taptic Engine for Android X-axis linear motors:
+ *  - Probes hardware support for `PRIMITIVE_CLICK`, `PRIMITIVE_TICK`, `PRIMITIVE_LOW_TICK` (API 31+),
+ *    and `PRIMITIVE_THUD` (API 31+) once in [init] and pre-builds every `VibrationEffect` (0 allocs/tap).
+ *  - Routes all haptics through `VibrationAttributes.USAGE_TOUCH` (API 33+) for minimum-latency crispness.
+ *  - Uses a priority-aware anti-collision gate so rapid scroll/slider ticks never swallow critical
+ *    confirmations (`THRESHOLD`, `TOGGLE`, `HOLD`, `SUCCESS`, `ERROR`, `WARN`).
  */
 object Haptics {
     @Volatile var enabled: Boolean = true
+    /** 0 = Off, 1 = Light, 2 = Medium, 3 = Strong (default crisp tactile). */
+    @Volatile var intensity: Int = 3
+        private set
 
     private var vibrator: Vibrator? = null
+    private var supportsClick = false
+    private var supportsTick = false
+    private var supportsLowTick = false
+    private var supportsThud = false
     private var anchor: WeakReference<View>? = null
     private var lastAt = 0L
     private var lastTickAt = 0L
+    private var lastHighAt = 0L
     private var inited = false
     private var hasMotor = false
 
-    // Pre-built per-Hx hardware effects (API 26+) and touch attributes (API 33+)
     private var effects: Array<VibrationEffect?>? = null
     private var touchAttrs: Any? = null
 
@@ -73,82 +78,132 @@ object Haptics {
                         .build()
                 }
                 if (Build.VERSION.SDK_INT >= 26) {
-                    val hasClick = primitive(v, VibrationEffect.Composition.PRIMITIVE_CLICK)
-                    val hasTick = primitive(v, VibrationEffect.Composition.PRIMITIVE_TICK)
-                    val arr = arrayOfNulls<VibrationEffect>(Hx.values().size)
-                    for (hx in Hx.values()) {
-                        arr[hx.ordinal] = buildEffect(hx, hasClick, hasTick)
+                    supportsClick = primitive(v, VibrationEffect.Composition.PRIMITIVE_CLICK)
+                    supportsTick = primitive(v, VibrationEffect.Composition.PRIMITIVE_TICK)
+                    if (Build.VERSION.SDK_INT >= 31) {
+                        supportsLowTick = primitive(v, VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
+                        supportsThud = primitive(v, VibrationEffect.Composition.PRIMITIVE_THUD)
                     }
-                    effects = arr
+                    rebuildEffects()
                 }
             }
         }
     }
 
+    fun applyIntensity(level: Int) {
+        val clamped = level.coerceIn(0, 3)
+        if (clamped == intensity) return
+        intensity = clamped
+        if (inited && hasMotor && Build.VERSION.SDK_INT >= 26) {
+            rebuildEffects()
+        }
+    }
+
+    private fun intensityScale(): Float = when (intensity) {
+        1 -> 0.50f
+        2 -> 0.76f
+        else -> 1.00f
+    }
+
+    private fun rebuildEffects() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val arr = arrayOfNulls<VibrationEffect>(Hx.values().size)
+        val sc = intensityScale()
+        for (hx in Hx.values()) {
+            arr[hx.ordinal] = buildEffect(hx, sc)
+        }
+        effects = arr
+    }
+
     private fun primitive(v: Vibrator, id: Int): Boolean =
         runCatching { Build.VERSION.SDK_INT >= 30 && v.areAllPrimitivesSupported(id) }.getOrDefault(false)
 
-    private fun buildEffect(kind: Hx, hasClick: Boolean, hasTick: Boolean): VibrationEffect? {
-        // Tier 1 (Android 11+ with LRA primitives): pure single-cycle PRIMITIVE_CLICK ("TAK") & PRIMITIVE_TICK ("tik")
-        if (Build.VERSION.SDK_INT >= 30 && (hasClick || hasTick)) {
-            val clickId = if (hasClick) VibrationEffect.Composition.PRIMITIVE_CLICK else VibrationEffect.Composition.PRIMITIVE_TICK
-            val tickId = if (hasTick) VibrationEffect.Composition.PRIMITIVE_TICK else VibrationEffect.Composition.PRIMITIVE_CLICK
+    private fun clampAmp(v: Float): Float = v.coerceIn(0.18f, 1f)
+
+    private fun buildEffect(kind: Hx, scale: Float = 1f): VibrationEffect? {
+        // Tier 1 (Android 11+ with LRA primitives): distinct multi-primitive tactile textures
+        if (Build.VERSION.SDK_INT >= 30 && (supportsClick || supportsTick)) {
+            val clickId = if (supportsClick) VibrationEffect.Composition.PRIMITIVE_CLICK else VibrationEffect.Composition.PRIMITIVE_TICK
+            val tickId = if (supportsTick) VibrationEffect.Composition.PRIMITIVE_TICK else VibrationEffect.Composition.PRIMITIVE_CLICK
+            val lowTickId = if (Build.VERSION.SDK_INT >= 31 && supportsLowTick) VibrationEffect.Composition.PRIMITIVE_LOW_TICK else tickId
+            val thudId = if (Build.VERSION.SDK_INT >= 31 && supportsThud) VibrationEffect.Composition.PRIMITIVE_THUD else clickId
             return runCatching {
                 val c = VibrationEffect.startComposition()
                 when (kind) {
-                    // Crisp watch-dial tik for slider steps & drag ticks
-                    Hx.PRESS -> c.addPrimitive(tickId, 0.85f)
-                    Hx.TICK -> c.addPrimitive(tickId, 0.95f)
-                    // Pure punchy single mechanical TAK everywhere (zero overlapping buzz!)
-                    Hx.TAP -> c.addPrimitive(clickId, 1.00f)
-                    Hx.TOGGLE_ON -> c.addPrimitive(clickId, 1.00f)
-                    Hx.TOGGLE_OFF -> c.addPrimitive(clickId, 0.86f)
-                    Hx.WINDOW_OPEN -> c.addPrimitive(clickId, 0.96f)
-                    Hx.WINDOW_CLOSE -> c.addPrimitive(clickId, 0.84f)
-                    Hx.DRAG_START -> c.addPrimitive(clickId, 0.96f)
-                    Hx.DRAG_END -> c.addPrimitive(clickId, 0.86f)
-                    Hx.THRESHOLD -> c.addPrimitive(clickId, 1.00f)
-                    // Cleanly separated TAK ... TAK (58-68ms silence gap -> zero blur/buzz!)
+                    // Whisper-light micro-contact on drag start / subtle ticks
+                    Hx.PRESS -> c.addPrimitive(lowTickId, clampAmp(0.66f * scale))
+                    Hx.TICK -> c.addPrimitive(tickId, clampAmp(0.84f * scale))
+                    // Crisp, clean single mechanical click for taps & rows
+                    Hx.TAP -> c.addPrimitive(clickId, clampAmp(0.94f * scale))
+                    // Distinct physical switch latch: crisp rise into solid snap
+                    Hx.TOGGLE_ON -> {
+                        c.addPrimitive(lowTickId, clampAmp(0.50f * scale))
+                        c.addPrimitive(clickId, clampAmp(1.00f * scale), 18)
+                    }
+                    // Damped switch release: firm click settling into soft micro-tick
+                    Hx.TOGGLE_OFF -> {
+                        c.addPrimitive(clickId, clampAmp(0.76f * scale))
+                        c.addPrimitive(lowTickId, clampAmp(0.42f * scale), 16)
+                    }
+                    // Airy bloom matching spring window reveal
+                    Hx.WINDOW_OPEN -> {
+                        c.addPrimitive(lowTickId, clampAmp(0.46f * scale))
+                        c.addPrimitive(clickId, clampAmp(0.88f * scale), 20)
+                    }
+                    // Grounded soft settle on sheet/panel close
+                    Hx.WINDOW_CLOSE -> c.addPrimitive(thudId, clampAmp(0.56f * scale))
+                    // Firm pickup & grounded drop for card drag-to-reorder
+                    Hx.DRAG_START -> c.addPrimitive(clickId, clampAmp(0.96f * scale))
+                    Hx.DRAG_END -> c.addPrimitive(thudId, clampAmp(0.74f * scale))
+                    // Razor-sharp detent crossing (swipe-to-delete, slider endpoints, pull-to-dismiss)
+                    Hx.THRESHOLD -> c.addPrimitive(clickId, clampAmp(1.00f * scale))
+                    // Deep long-press confirmation
                     Hx.HOLD -> {
-                        c.addPrimitive(clickId, 1.00f)
-                        c.addPrimitive(clickId, 0.92f, 58)
+                        c.addPrimitive(thudId, clampAmp(0.86f * scale))
+                        c.addPrimitive(clickId, clampAmp(0.96f * scale), 52)
                     }
-                    Hx.WARN -> {
-                        c.addPrimitive(clickId, 1.00f)
-                        c.addPrimitive(clickId, 0.85f, 55)
-                    }
+                    // Ascending positive double-cadence (download done, save, verify match)
                     Hx.SUCCESS -> {
-                        c.addPrimitive(clickId, 0.85f)
-                        c.addPrimitive(clickId, 1.00f, 62)
+                        c.addPrimitive(tickId, clampAmp(0.72f * scale))
+                        c.addPrimitive(clickId, clampAmp(1.00f * scale), 52)
                     }
+                    // Grounded warning double-pulse (destructive confirm, delete)
+                    Hx.WARN -> {
+                        c.addPrimitive(clickId, clampAmp(0.94f * scale))
+                        c.addPrimitive(thudId, clampAmp(0.84f * scale), 50)
+                    }
+                    // Distinct triple-staccato rejection cadence
                     Hx.ERROR -> {
-                        c.addPrimitive(clickId, 1.00f)
-                        c.addPrimitive(clickId, 1.00f, 68)
+                        c.addPrimitive(clickId, clampAmp(1.00f * scale))
+                        c.addPrimitive(clickId, clampAmp(0.92f * scale), 46)
+                        c.addPrimitive(thudId, clampAmp(0.88f * scale), 46)
                     }
                 }
                 c.compose()
             }.getOrNull()
         }
 
-        // Tier 2 (Android 10+): hardware-tuned predefined clicks (never mushy!)
+        // Tier 2 (Android 10): hardware-tuned predefined clicks
         if (Build.VERSION.SDK_INT >= 29) {
             val id = when (kind) {
-                Hx.PRESS, Hx.TICK -> VibrationEffect.EFFECT_TICK
-                Hx.TAP, Hx.TOGGLE_ON, Hx.TOGGLE_OFF, Hx.WINDOW_OPEN, Hx.WINDOW_CLOSE, Hx.DRAG_START, Hx.DRAG_END -> VibrationEffect.EFFECT_CLICK
+                Hx.PRESS, Hx.TICK, Hx.WINDOW_CLOSE -> VibrationEffect.EFFECT_TICK
+                Hx.TAP, Hx.TOGGLE_ON, Hx.TOGGLE_OFF, Hx.WINDOW_OPEN, Hx.DRAG_START, Hx.DRAG_END -> VibrationEffect.EFFECT_CLICK
                 Hx.THRESHOLD, Hx.HOLD, Hx.WARN -> VibrationEffect.EFFECT_HEAVY_CLICK
                 Hx.SUCCESS, Hx.ERROR -> VibrationEffect.EFFECT_DOUBLE_CLICK
             }
             return runCatching { VibrationEffect.createPredefined(id) }.getOrNull()
         }
 
-        // Tier 3 (Android 8-9): ultra-short sharp impulse at max amplitude
+        // Tier 3 (Android 8-9): ultra-short sharp impulse
         if (Build.VERSION.SDK_INT >= 26) {
             return runCatching {
                 when (kind) {
-                    Hx.PRESS, Hx.TICK -> VibrationEffect.createOneShot(7L, 210)
-                    Hx.HOLD, Hx.SUCCESS, Hx.ERROR, Hx.WARN ->
-                        VibrationEffect.createWaveform(longArrayOf(0L, 11L, 58L, 11L), intArrayOf(0, 255, 0, 240), -1)
-                    else -> VibrationEffect.createOneShot(11L, 255)
+                    Hx.PRESS, Hx.TICK -> VibrationEffect.createOneShot(6L, (195 * scale).toInt().coerceIn(55, 255))
+                    Hx.HOLD, Hx.SUCCESS, Hx.WARN ->
+                        VibrationEffect.createWaveform(longArrayOf(0L, 10L, 52L, 11L), intArrayOf(0, (220 * scale).toInt().coerceIn(60, 255), 0, (255 * scale).toInt().coerceIn(70, 255)), -1)
+                    Hx.ERROR ->
+                        VibrationEffect.createWaveform(longArrayOf(0L, 10L, 45L, 10L, 45L, 12L), intArrayOf(0, 255, 0, 235, 0, 220), -1)
+                    else -> VibrationEffect.createOneShot(10L, (245 * scale).toInt().coerceIn(75, 255))
                 }
             }.getOrNull()
         }
@@ -161,7 +216,7 @@ object Haptics {
     }
 
     fun fire(view: View?, kind: Hx) {
-        if (!enabled) return
+        if (!enabled || intensity <= 0) return
         if (view != null) {
             if (anchor?.get() !== view) anchor = WeakReference(view)
         } else {
@@ -177,7 +232,7 @@ object Haptics {
 
     /** For notification buttons where the app window is not focused. */
     fun fireDetached(kind: Hx) {
-        if (!enabled) return
+        if (!enabled || intensity <= 0) return
         if (!gate(kind)) return
         if (vibrateNow(kind)) return
         val v = vibrator ?: return
@@ -187,19 +242,32 @@ object Haptics {
         }
     }
 
+    private fun isHighPriority(kind: Hx): Boolean = when (kind) {
+        Hx.TOGGLE_ON, Hx.TOGGLE_OFF, Hx.THRESHOLD, Hx.HOLD, Hx.SUCCESS, Hx.ERROR, Hx.WARN -> true
+        else -> false
+    }
+
     /**
-     * Prevents two back-to-back haptics (e.g. Button TAP + Window OPEN on the next 8ms frame)
-     * from colliding on the LRA motor and turning a crisp "TAK" into a buzz.
+     * Priority-aware anti-collision gate:
+     *  - Prevents colliding ticks from muddying the LRA motor into a buzz.
+     *  - High-priority tactile confirmations bypass recent low-priority PRESS/TICK cooldowns so
+     *    switches, thresholds, and success/error cues ALWAYS land crisply.
      */
     private fun gate(kind: Hx): Boolean {
         val now = SystemClock.uptimeMillis()
+        if (isHighPriority(kind)) {
+            if (now - lastHighAt < 24L) return false
+            lastHighAt = now
+            lastAt = now
+            return true
+        }
         if (kind == Hx.TICK || kind == Hx.PRESS) {
-            if (now - lastTickAt < 22L || now - lastAt < 22L) return false
+            if (now - lastTickAt < 18L || now - lastAt < 18L) return false
             lastTickAt = now
             lastAt = now
             return true
         }
-        if (now - lastAt < 36L) return false
+        if (now - lastAt < 28L) return false
         lastAt = now
         return true
     }
@@ -225,6 +293,9 @@ object Haptics {
         val sdk = Build.VERSION.SDK_INT
         val c = when (kind) {
             Hx.PRESS, Hx.TICK -> if (sdk >= 34) HapticFeedbackConstants.SEGMENT_FREQUENT_TICK else HapticFeedbackConstants.CLOCK_TICK
+            Hx.TOGGLE_ON -> if (sdk >= 34) HapticFeedbackConstants.TOGGLE_ON else HapticFeedbackConstants.CONTEXT_CLICK
+            Hx.TOGGLE_OFF -> if (sdk >= 34) HapticFeedbackConstants.TOGGLE_OFF else HapticFeedbackConstants.CLOCK_TICK
+            Hx.SUCCESS -> if (sdk >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK
             Hx.HOLD -> HapticFeedbackConstants.LONG_PRESS
             Hx.ERROR, Hx.WARN -> if (sdk >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS
             else -> if (sdk >= 23) HapticFeedbackConstants.CONTEXT_CLICK else HapticFeedbackConstants.KEYBOARD_TAP

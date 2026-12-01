@@ -21,6 +21,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -95,26 +96,33 @@ private fun LangRing(phase: LangPhase, progress: Float, color: Color, stroke: Dp
         label = "langAngle"
     )
     val pState = animateFloatAsState(progress.coerceIn(0f, 1f), tween(380, easing = FastOutSlowInEasing), label = "langP")
-    Canvas(modifier) {
-        val angle = angleState.value
-        val p = pState.value
-        val sw = stroke.toPx()
-        val tl = Offset(sw / 2f, sw / 2f)
-        val sz = Size(size.width - sw, size.height - sw)
-        val roundStroke = Stroke(sw, cap = StrokeCap.Round)
-        drawArc(color.copy(alpha = 0.18f), 0f, 360f, false, tl, sz, style = Stroke(sw))
-        when (phase) {
-            LangPhase.TRANSLATING ->
-                drawArc(color, -90f, 360f * p.coerceAtLeast(0.03f), false, tl, sz, style = roundStroke)
-            LangPhase.READY ->
-                drawArc(color, -90f, 360f, false, tl, sz, style = roundStroke)
-            LangPhase.DOWNLOADING ->
-                drawArc(color, angle - 90f, 100f, false, tl, sz, style = roundStroke)
-            LangPhase.QUEUED ->
-                drawArc(color.copy(alpha = 0.5f), angle - 90f, 60f, false, tl, sz, style = roundStroke)
-            else -> Unit
+    Box(
+        modifier.drawWithCache {
+            val sw = stroke.toPx()
+            val tl = Offset(sw / 2f, sw / 2f)
+            val sz = Size(size.width - sw, size.height - sw)
+            val trackStroke = Stroke(sw)
+            val roundStroke = Stroke(sw, cap = StrokeCap.Round)
+            val trackCol = color.copy(alpha = 0.18f)
+            val queuedCol = color.copy(alpha = 0.5f)
+            onDrawBehind {
+                val angle = angleState.value
+                val p = pState.value
+                drawArc(trackCol, 0f, 360f, false, tl, sz, style = trackStroke)
+                when (phase) {
+                    LangPhase.TRANSLATING ->
+                        drawArc(color, -90f, 360f * p.coerceAtLeast(0.03f), false, tl, sz, style = roundStroke)
+                    LangPhase.READY ->
+                        drawArc(color, -90f, 360f, false, tl, sz, style = roundStroke)
+                    LangPhase.DOWNLOADING ->
+                        drawArc(color, angle - 90f, 100f, false, tl, sz, style = roundStroke)
+                    LangPhase.QUEUED ->
+                        drawArc(queuedCol, angle - 90f, 60f, false, tl, sz, style = roundStroke)
+                    else -> Unit
+                }
+            }
         }
-    }
+    )
 }
 
 // ── the trailing slot of a row ───────────────────────────────────────────────

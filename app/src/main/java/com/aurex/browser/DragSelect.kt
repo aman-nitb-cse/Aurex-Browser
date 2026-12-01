@@ -5,6 +5,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -28,16 +29,16 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
- * State for "hold, then drag to select a range" in the Downloads list.
+ * State for "hold, then drag to select a range" in Downloads and Tabs (both List and Grid).
  *
  *  - Hold a card: it is selected (or, when it was already selected, un-selected) and the drag starts.
- *  - Keep the finger down and move DOWN: every card you pass is selected. Move UP: the cards above are selected.
- *    Moving back toward the card you started on gives the far ones up again.
- *  - Near the top / bottom edge the list scrolls by itself, faster the closer the finger is to the edge.
+ *  - Keep the finger down and move DOWN/UP (or across columns in Grid): every card passed is selected.
+ *    Moving back toward the anchor card releases the far ones again.
+ *  - Near the top / bottom edge the list or grid auto-scrolls smoothly, faster closer to the edge.
  */
 @Stable
 class DragSelect {
-    /** Cards on screen: item id -> (top, bottom) in window coordinates. */
+    /** Cards on screen: item id -> (left, top, right, bottom) in window coordinates. */
     internal val rows = HashMap<Int, FloatArray>()
     internal var list: LayoutCoordinates? = null
 
@@ -45,6 +46,7 @@ class DragSelect {
     var active by mutableStateOf(false)
         internal set
 
+    internal var pointerX = 0f
     internal var pointerY = 0f
     internal var anchor = -1
     internal var lastIndex = -1
@@ -58,22 +60,54 @@ fun Modifier.trackRow(id: Int, ds: DragSelect): Modifier = composed {
     onGloballyPositioned { c ->
         if (c.isAttached) {
             val r = c.boundsInWindow()
-            ds.rows[id] = floatArrayOf(r.top, r.bottom)
+            ds.rows[id] = floatArrayOf(r.left, r.top, r.right, r.bottom)
         }
     }
 }
 
 /**
- * Hold + drag range selection for a vertical list, with edge auto-scroll and haptics:
- * a firm tick on the hold, a light tick for every card the finger crosses, a stronger one when the
- * auto-scroll kicks in, and a soft one when the finger lifts.
- *
- * [ids] is the list's ids in display order, [selection] the current selection and [onSelection] receives the new one.
- * Put this on the LazyColumn itself; scrolling and taps keep working because nothing is taken over before the hold.
+ * Hold + drag range selection for a vertical LazyColumn (Downloads & Tabs List).
  */
 fun Modifier.dragSelect(
     ds: DragSelect,
     listState: LazyListState,
+    ids: () -> List<Int>,
+    selection: () -> Set<Int>,
+    onSelection: (Set<Int>) -> Unit
+): Modifier = dragSelectCore(
+    ds = ds,
+    scrollKey = listState,
+    use2D = false,
+    scrollByPx = { delta -> listState.scrollBy(delta) },
+    ids = ids,
+    selection = selection,
+    onSelection = onSelection
+)
+
+/**
+ * Hold + drag range selection for a 2D LazyVerticalGrid (Tabs Grid), with 2D hit-testing + edge auto-scroll.
+ */
+fun Modifier.dragSelectGrid(
+    ds: DragSelect,
+    gridState: LazyGridState,
+    ids: () -> List<Int>,
+    selection: () -> Set<Int>,
+    onSelection: (Set<Int>) -> Unit
+): Modifier = dragSelectCore(
+    ds = ds,
+    scrollKey = gridState,
+    use2D = true,
+    scrollByPx = { delta -> gridState.scrollBy(delta) },
+    ids = ids,
+    selection = selection,
+    onSelection = onSelection
+)
+
+private fun Modifier.dragSelectCore(
+    ds: DragSelect,
+    scrollKey: Any,
+    use2D: Boolean,
+    scrollByPx: suspend (Float) -> Float,
     ids: () -> List<Int>,
     selection: () -> Set<Int>,
     onSelection: (Set<Int>) -> Unit
@@ -82,27 +116,43 @@ fun Modifier.dragSelect(
     val idsNow by rememberUpdatedState(ids)
     val selNow by rememberUpdatedState(selection)
     val setNow by rememberUpdatedState(onSelection)
+    val scrollNow by rememberUpdatedState(scrollByPx)
 
     this
         .onGloballyPositioned { ds.list = it }
-        .pointerInput(ds, listState) {
-            // Index (in display order) of the card under window-y, or the nearest one when the finger is past the ends.
-            fun indexAt(order: List<Int>, y: Float): Int {
+        .pointerInput(ds, scrollKey) {
+            fun indexAt(order: List<Int>, x: Float, y: Float): Int {
                 var nearest = -1
                 var nearestDist = Float.MAX_VALUE
                 for (i in order.indices) {
                     val r = ds.rows[order[i]] ?: continue
-                    if (y >= r[0] && y < r[1]) return i
-                    val d = if (y < r[0]) r[0] - y else y - r[1]
-                    if (d < nearestDist) { nearestDist = d; nearest = i }
+                    val left = r[0]; val top = r[1]; val right = r[2]; val bottom = r[3]
+                    if (use2D) {
+                        if (x >= left && x < right && y >= top && y < bottom) return i
+                        val dx = when {
+                            x < left -> left - x
+                            x > right -> x - right
+                            else -> 0f
+                        }
+                        val dy = when {
+                            y < top -> top - y
+                            y > bottom -> y - bottom
+                            else -> 0f
+                        }
+                        val d2 = dx * dx + dy * dy
+                        if (d2 < nearestDist) { nearestDist = d2; nearest = i }
+                    } else {
+                        if (y >= top && y < bottom) return i
+                        val d = if (y < top) top - y else y - bottom
+                        if (d < nearestDist) { nearestDist = d; nearest = i }
+                    }
                 }
                 return nearest
             }
 
-            // Selection = what was selected at the hold, plus (or minus) every card from the start card to this one.
             fun updateRange() {
                 val order = idsNow()
-                val cur = indexAt(order, ds.pointerY)
+                val cur = indexAt(order, ds.pointerX, ds.pointerY)
                 if (cur < 0 || cur == ds.lastIndex || ds.anchor !in order.indices) return
                 ds.lastIndex = cur
                 Haptics.fire(view, Hx.TICK)
@@ -110,7 +160,6 @@ fun Modifier.dragSelect(
                 setNow(if (ds.adding) ds.base + range else ds.base - range)
             }
 
-            // px per second the list should scroll by: negative = up, 0 = finger is away from the edges.
             fun edgeSpeed(): Float {
                 val c = ds.list ?: return 0f
                 if (!c.isAttached) return 0f
@@ -134,7 +183,6 @@ fun Modifier.dragSelect(
             }
 
             coroutineScope {
-                // Auto-scroll: runs one frame at a time while a drag is active and the finger sits near an edge.
                 launch {
                     snapshotFlow { ds.active }.collectLatest { on ->
                         if (!on) return@collectLatest
@@ -150,8 +198,8 @@ fun Modifier.dragSelect(
                                     scrolling = true
                                     Haptics.fire(view, Hx.THRESHOLD)
                                 }
-                                listState.scrollBy(v * dt)
-                                updateRange() // the cards moved under the finger
+                                scrollNow(v * dt)
+                                updateRange()
                             } else {
                                 scrolling = false
                             }
@@ -161,13 +209,14 @@ fun Modifier.dragSelect(
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    // Cancelled by a scroll, a sideways swipe on a card, or letting go early: those keep working as before.
                     val held = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
                     val c = ds.list
                     if (c == null || !c.isAttached) return@awaitEachGesture
                     val order = idsNow()
-                    ds.pointerY = c.localToWindow(held.position).y
-                    val first = indexAt(order, ds.pointerY)
+                    val winPos = c.localToWindow(held.position)
+                    ds.pointerX = winPos.x
+                    ds.pointerY = winPos.y
+                    val first = indexAt(order, ds.pointerX, ds.pointerY)
                     if (first < 0) return@awaitEachGesture
 
                     ds.anchor = first
@@ -180,13 +229,13 @@ fun Modifier.dragSelect(
 
                     try {
                         while (true) {
-                            // Initial pass: the list and the cards underneath see the moves as already used,
-                            // so the list does not scroll under the finger and the card does not get a tap.
                             val ev = awaitPointerEvent(PointerEventPass.Initial)
                             val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                             ch.consume()
                             if (!ch.pressed) break
-                            ds.pointerY = c.localToWindow(ch.position).y
+                            val p = c.localToWindow(ch.position)
+                            ds.pointerX = p.x
+                            ds.pointerY = p.y
                             updateRange()
                         }
                         Haptics.fire(view, Hx.DRAG_END)

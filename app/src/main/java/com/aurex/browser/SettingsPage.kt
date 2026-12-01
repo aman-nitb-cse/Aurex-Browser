@@ -17,7 +17,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.imeAnimationTarget
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.layout.Layout
@@ -30,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.shape.CircleShape
@@ -39,8 +43,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,7 +67,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.heightIn
@@ -85,11 +91,18 @@ private val cGray = Color(0xFF8E8E93)
 private val PAGE_TITLES = listOf(
     "Appearance", "Toolbar", "Gestures", "Downloads", "Media",
     "Privacy", "Menu", "General", "Search engine", "About", "Open-source credits",
-    "Language", "App language", "Website language"
+    "Language", "App language", "Website language",
+    "Privacy dashboard", "Filter lists", "Site permissions", "DNS & security",
+    "SponsorBlock", "Passwords"
 )
 
 /** Where the back arrow of a settings page leads. */
-private fun backOf(p: Int): Int = when (p) { 10 -> 9; 12, 13 -> 11; else -> -1 }
+private fun backOf(p: Int): Int = when (p) {
+    10 -> 9
+    12, 13 -> 11
+    14, 15, 16, 17 -> 5
+    else -> -1
+}
 
 private const val AUTHOR_NAME = "AMAN"
 private const val AUTHOR_URL = "https://github.com/aman-nitb-cse"
@@ -193,7 +206,7 @@ private fun SGroup(header: String? = null, footer: String? = null, build: SBuild
                     if (liquidScroll != null) Modifier.liquidScrollCard(liquidScroll, edgeScale = 0.032f, edgeTilt = 2.4f)
                     else Modifier
                 )
-                .groupedSurface(RoundedCornerShape(22.dp), reactive = true)
+                .groupedSurface(CardShape, reactive = true)
         ) {
             shown.forEachIndexed { n, i ->
                 val (inset, content) = b.items[i]
@@ -314,50 +327,32 @@ private fun SSeg(title: String, options: List<String>, selected: Int, onSelect: 
     }
 }
 
+/** Universal compact inline navigation header: title sits right next to the `<` back button. */
 @Composable
-private fun SearchButton(onSearch: (() -> Unit)?) {
-    if (onSearch == null) {
-        Spacer(Modifier.size(40.dp))
-        return
-    }
-    Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
-        GlassIconButton(
-            AppleIcons.Search, "Search settings", onSearch,
-            size = 40.dp, iconSize = 19.dp, filled = false
-        )
-    }
-}
-
-/** Compact iOS navigation bar: glass back button; large title on the root, inline title below it. */
-@Composable
-private fun SHeader(title: String, root: Boolean, onBack: () -> Unit, onSearch: (() -> Unit)? = null) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
-        Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
-                GlassIconButton(
-                    AppleIcons.ArrowBack, "Back", onBack,
-                    size = 40.dp, iconSize = 19.dp, filled = false
-                )
-            }
-            if (!root) {
-                Text(
-                    title, color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center, maxLines = 1,
-                    modifier = Modifier.weight(1f)
-                )
-                SearchButton(onSearch)
-            } else {
-                Spacer(Modifier.weight(1f))
-                SearchButton(onSearch)
-            }
-        }
-        if (root) {
-            Text(
-                "Settings", color = TextPrimary, fontSize = 32.sp,
-                fontWeight = FontWeight.Bold, letterSpacing = 0.4.sp,
-                modifier = Modifier.padding(start = 6.dp, top = 2.dp, bottom = 10.dp)
+private fun SHeader(title: String, root: Boolean, onBack: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
+            GlassIconButton(
+                AppleIcons.ArrowBack, "Back", onBack,
+                size = 44.dp, iconSize = 20.dp, filled = false
             )
         }
+        Spacer(Modifier.width(12.dp))
+        Text(
+            if (root) "Settings" else title,
+            color = TextPrimary,
+            fontSize = if (root) 24.sp else 21.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.2.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -372,9 +367,10 @@ private fun SettingsScroll(content: @Composable ColumnScope.() -> Unit) {
     val liquidScroll = rememberGlassScrollState()
     val scrolled by remember { androidx.compose.runtime.derivedStateOf { scroll.value > 8 } }
     CompositionLocalProvider(LocalLiquidScroll provides liquidScroll) {
-    Box(Modifier.fillMaxSize()) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Column(
             Modifier
+                .widthIn(max = 680.dp)
                 .fillMaxSize()
                 .liquidOverscrollJelly()
                 .liquidScrollTrack(liquidScroll)
@@ -409,28 +405,37 @@ private fun appVersion(): String {
 
 // ── Entry ────────────────────────────────────────────────────────────────────
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
     // -1 = root list, 0..10 = a section (same numbering the old tabs used).
-    var page by remember { mutableIntStateOf(if (s.settingsTab in 1..10) s.settingsTab else -1) }
+    var page by remember { mutableIntStateOf(if (s.settingsTab in 1..PAGE_TITLES.lastIndex) s.settingsTab else -1) }
     var confirmClear by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
     // Search is the standard floating button (same as Downloads); results show while it holds a query.
     var query by remember { mutableStateOf("") }
-    // Bumped to fold the floating button back into a circle once a result was opened.
+    var pwQuery by remember { mutableStateOf("") }
+    var pwUnlocked by remember { mutableStateOf(false) }
+    // Bumped to fold the floating button back into a circle once a result was opened or search context switched.
     var fabKey by remember { mutableIntStateOf(0) }
     val searchState = rememberSearchFabState()
-    val searching = query.isNotBlank()
+    val inPasswords = page == 19
+    val searching = !inPasswords && query.isNotBlank()
 
     val spView = androidx.compose.ui.platform.LocalView.current
     fun go(p: Int) {
         if (p != page) {
             Haptics.fire(spView, if (p < page) Hx.WINDOW_CLOSE else Hx.TICK)
+            if ((p == 19) != (page == 19)) {
+                searchState.expanded = false
+                if (p == 19) query = "" else { pwQuery = ""; pwUnlocked = false }
+                fabKey++
+            }
         }
         page = p
         s.settingsTab = if (p < 0) 0 else p
     }
-    fun endSearch() { query = ""; searchState.expanded = false; fabKey++ }
+    fun endSearch() { query = ""; pwQuery = ""; searchState.expanded = false; fabKey++ }
     BackHandler(enabled = page >= 0) { go(backOf(page)) }
 
     val parentBackdrop = LocalGlassBackdrop.current
@@ -438,12 +443,12 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
     Box(
         Modifier
             .fillMaxSize()
-            .edgeSwipeBack(enabled = s.swipeEdgeBack && !searching) {
+            .edgeSwipeBack(enabled = s.swipeEdgeBack && !searching && !searchState.expanded) {
                 if (page >= 0) go(backOf(page)) else onClose()
             }
             .closeSearchOnEmptyTap(searchState)
     ) {
-        GlassBackdropHost(settingsBackdrop, Modifier.fillMaxSize().imePadding()) {
+        GlassBackdropHost(settingsBackdrop, Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.imeAnimationTarget)) {
         Column(Modifier.fillMaxSize()) {
             if (searching) {
                 SettingsSearchView(
@@ -462,13 +467,13 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                         fadeIn(tween(130)) togetherWith fadeOut(tween(100))
                     } else {
                         val push = targetState > initialState
-                        val ease = androidx.compose.animation.core.CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+                        val slideSpec = AurexMotion.SlideInSpring
                         if (push) {
-                            (slideInHorizontally(tween(175, easing = ease)) { it } + fadeIn(tween(110))) togetherWith
-                                (slideOutHorizontally(tween(175, easing = ease)) { -it / 5 } + fadeOut(tween(95)))
+                            (slideInHorizontally(slideSpec) { it } + fadeIn(tween(140, easing = AurexMotion.EaseApple))) togetherWith
+                                (slideOutHorizontally(slideSpec) { -it / 4 } + fadeOut(tween(115, easing = AurexMotion.EaseExit)))
                         } else {
-                            (slideInHorizontally(tween(175, easing = ease)) { -it / 5 } + fadeIn(tween(110))) togetherWith
-                                (slideOutHorizontally(tween(175, easing = ease)) { it } + fadeOut(tween(95)))
+                            (slideInHorizontally(slideSpec) { -it / 4 } + fadeIn(tween(145, easing = AurexMotion.EaseApple))) togetherWith
+                                (slideOutHorizontally(slideSpec) { it } + fadeOut(tween(110, easing = AurexMotion.EaseExit)))
                         }
                     }
                 },
@@ -487,7 +492,7 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                         2 -> SwipeSettings(s)
                         3 -> DownloadSettings(s)
                         4 -> MediaSettings(s)
-                        5 -> PrivacySettings(s, onClearData = { confirmClear = true })
+                        5 -> PrivacySettings(s, onClearData = { confirmClear = true }, open = { go(it) })
                         6 -> MenuSettings(s)
                         7 -> GeneralSettings(s, onReset = { confirmReset = true })
                         9 -> AboutSettings(s, onClose) { go(10) }
@@ -495,6 +500,17 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                         11 -> LanguageSettings(s) { go(it) }
                         12 -> AppLanguageSettings()
                         13 -> WebLanguageSettings(s)
+                        14 -> PrivacyDashboardSettings(s)
+                        15 -> FilterListsSettings(s)
+                        16 -> SitePermissionsSettings(s)
+                        17 -> DnsSecuritySettings(s)
+                        18 -> SponsorBlockSettings(s)
+                        19 -> PasswordsSettings(
+                            s = s,
+                            searchQuery = pwQuery,
+                            onUnlockChanged = { pwUnlocked = it },
+                            onOpenSite = { url -> onClose(); s.newTab(url) }
+                        )
                         else -> SearchSettings(s)
                     }
                 }
@@ -510,13 +526,15 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                 strength = 0.62f,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
-            key(fabKey) {
-                StandardSearchFab(
-                    query = query,
-                    onQuery = { query = it },
-                    placeholder = "Search settings",
-                    state = searchState
-                )
+            if (!inPasswords || pwUnlocked) {
+                key(fabKey, inPasswords) {
+                    StandardSearchFab(
+                        query = if (inPasswords) pwQuery else query,
+                        onQuery = { if (inPasswords) pwQuery = it else query = it },
+                        placeholder = if (inPasswords) "Search saved logins" else "Search settings",
+                        state = searchState
+                    )
+                }
             }
         }
     }
@@ -579,7 +597,7 @@ private fun SettingsSearchView(
                         SearchSection(PAGE_TITLES[p], { open(p) }) {
                             when (p) {
                                 0 -> AppearanceSettings(s)
-                                5 -> PrivacySettings(s, onClearData)
+                                5 -> PrivacySettings(s, onClearData, open)
                                 3 -> DownloadSettings(s)
                                 4 -> MediaSettings(s)
                                 2 -> SwipeSettings(s)
@@ -656,8 +674,13 @@ private fun SearchResultsHost(q: String, sections: @Composable () -> Unit) {
 @Composable
 private fun SettingsRoot(s: BrowserState, open: (Int) -> Unit) {
     val style = LocalGlassStyle.current
+    val sbCtx = androidx.compose.ui.platform.LocalContext.current
     val themeName = listOf("Auto", "Light", "Dark").getOrElse(s.themeMode) { "Auto" }
-    val engineName = ENGINES[s.engine.coerceIn(0, ENGINES.lastIndex)].name
+    val allSearchEngines = remember(CustomSearchEngines.version) { CustomSearchEngines.all(sbCtx) }
+    val engineName = allSearchEngines[s.engine.coerceIn(0, allSearchEngines.lastIndex)].name
+    val sbVer = SponsorBlock.version
+    val sbCfg = remember(sbVer) { SponsorBlock.config(sbCtx) }
+    val sbStatus = if (sbCfg.enabled) "On · ${sbCfg.activeCount()}" else "Off"
     val swipesOn = listOf(
         s.swipeLinkTabSwitch, s.swipeTabClose, s.swipeDownloadDelete,
         s.holdTabsNewTab, s.holdMenuSettings, s.swipeDlRightDelete
@@ -682,10 +705,17 @@ private fun SettingsRoot(s: BrowserState, open: (Int) -> Unit) {
             nav("Menu", AppleIcons.MoreVert, cGray, "${s.menuPinned.size}") { open(6) }
             nav("Gestures", AppleIcons.Swipe, cOrange, "$swipesOn on") { open(2) }
         }
+        val pwCount = remember(PasswordVault.version) { PasswordVault.all(sbCtx).size }
         SGroup {
             nav("Privacy", AppleIcons.Shield, cGreen, if (s.adblock) "Adblock on" else "Adblock off") { open(5) }
+            row(INSET_ICON, "Passwords vault autofill biometric generator breach csv keystore passkey credentials") {
+                SRow("Passwords", AppleIcons.Lock, cBlue, if (pwCount > 0) "$pwCount saved" else null, chevron = true) { open(19) }
+            }
             nav("Downloads", AppleIcons.Download, cBlue, if (s.videoDownload) null else "Video off") { open(3) }
             nav("Media", AppleIcons.PlayCircle, cRed) { open(4) }
+            row(INSET_ICON, "SponsorBlock sponsor selfpromo intro outro preview filler whitelist import export seekbar youtube") {
+                SRow("SponsorBlock", AppleIcons.Bolt, cGreen, sbStatus, chevron = true) { open(18) }
+            }
         }
         SGroup {
             nav("Search engine", AppleIcons.Search, cIndigo, engineName) { open(8) }
@@ -840,28 +870,37 @@ private class Credit(val name: String, val what: String, val license: String, va
 private val CREDIT_ENGINES = listOf(
     Credit("Ghost-Downloader-3", "Multi-thread dynamic chunk splitting, stall-watchdog & checkpoint resume design", "GPL-3.0", "https://github.com/XiaoYouChR/Ghost-Downloader-3"),
     Credit("Super-Video-Downloader", "HLS/DASH stream extraction, website video sniffing & remux architecture", "MIT", "https://github.com/alexch33/super-video-downloader"),
+    Credit("SponsorBlock", "Crowdsourced YouTube sponsor, intro, outro & filler segment skipping", "LGPL-3.0", "https://sponsor.ajay.app"),
     Credit("yt-dlp", "Universal video & audio extraction engine", "Unlicense", "https://github.com/yt-dlp/yt-dlp"),
     Credit("youtubedl-android", "Runs yt-dlp inside Android (JunkFood02, yausername)", "GPL-3.0", "https://github.com/JunkFood02/youtubedl-android"),
-    Credit("FFmpeg", "HDR merging, MP3/audio conversion and codec remuxing", "LGPL / GPL", "https://ffmpeg.org"),
-    Credit("Python", "Runtime that powers yt-dlp", "PSF", "https://www.python.org"),
+    Credit("FFmpeg & FFprobe", "Lossless HLS/TS remuxing, HDR merging & MP3/audio conversion", "LGPL / GPL", "https://ffmpeg.org"),
+    Credit("Python", "Embedded runtime powering yt-dlp", "PSF", "https://www.python.org"),
+    Credit("QuickJS", "Lightweight JavaScript engine bundled for yt-dlp signature extraction", "MIT", "https://bellard.org/quickjs/"),
     Credit("Chromium", "Web rendering engine behind Android System WebView", "BSD-3-Clause", "https://www.chromium.org")
 )
 
 private val CREDIT_LIBS = listOf(
-    Credit("AndroidX Media3 (ExoPlayer)", "Built-in adaptive video player & Picture-in-Picture engine", "Apache-2.0", "https://github.com/androidx/media"),
-    Credit("Jetpack Compose & AndroidX", "Liquid Glass UI, activities, WebKit and lifecycle", "Apache-2.0", "https://developer.android.com/jetpack"),
-    Credit("OkHttp", "HTTP/2 video streaming pool, multi-thread downloader & sniffer", "Apache-2.0", "https://github.com/square/okhttp"),
+    Credit("AndroidX Media3 (ExoPlayer)", "Zero-buffer local playback, adaptive HLS/DASH streaming & Picture-in-Picture", "Apache-2.0", "https://github.com/androidx/media"),
+    Credit("Jetpack Compose & AndroidX", "120 FPS Liquid Glass UI, WebKit, Core KTX and lifecycle", "Apache-2.0", "https://developer.android.com/jetpack"),
+    Credit("OkHttp", "Parallel HTTP/1.1 multi-part downloader, HTTP/2 streaming pool & DoH client", "Apache-2.0", "https://github.com/square/okhttp"),
     Credit("Google ML Kit Translate", "On-device offline translation for 36 app languages", "Google APIs ToS", "https://developers.google.com/ml-kit/language/translation"),
-    Credit("Apache Commons Compress", "Archive extraction for bundled downloader packages", "Apache-2.0", "https://commons.apache.org/proper/commons-compress/"),
+    Credit("Jackson Databind", "JSON parsing for the bundled video extraction engine", "Apache-2.0", "https://github.com/FasterXML/jackson-databind"),
+    Credit("Apache Commons Compress", "ZIP archive extraction for bundled downloader packages", "Apache-2.0", "https://commons.apache.org/proper/commons-compress/"),
     Credit("Kotlin & Coroutines", "Language and structured async concurrency", "Apache-2.0", "https://github.com/Kotlin/kotlinx.coroutines")
 )
 
 private val CREDIT_LISTS = listOf(
     Credit("EasyList & EasyPrivacy", "Ad and tracker filter rules", "GPL-3.0 / CC BY-SA", "https://easylist.to"),
-    Credit("uBlock Origin filters (uAssets)", "Filters, badware and unbreak lists", "GPL-3.0", "https://github.com/uBlockOrigin/uAssets"),
+    Credit("uBlock Origin filters (uAssets)", "Filters, privacy, badware, quick-fixes and unbreak lists", "GPL-3.0", "https://github.com/uBlockOrigin/uAssets"),
     Credit("AdGuard filters", "Base and Mobile Ads lists", "GPL-3.0", "https://github.com/AdguardTeam/AdguardFilters"),
-    Credit("StevenBlack hosts", "Unified blocklist, also the adult-site list", "MIT", "https://github.com/StevenBlack/hosts"),
+    Credit("StevenBlack hosts", "Unified ad/malware blocklist and adult-site filter", "MIT", "https://github.com/StevenBlack/hosts"),
     Credit("Peter Lowe's ad-server list", "Ad-server host list (pgl.yoyo.org)", "Free to use", "https://pgl.yoyo.org/adservers/")
+)
+
+private val CREDIT_SERVICES = listOf(
+    Credit("Cloudflare 1.1.1.1 (DoH)", "Encrypted DNS-over-HTTPS resolver", "Public DNS", "https://1.1.1.1"),
+    Credit("Quad9 (DoH)", "Security-focused encrypted DNS with malware blocking", "Non-profit", "https://www.quad9.net"),
+    Credit("AdGuard DNS (DoH)", "Privacy-preserving encrypted DNS resolver", "Public DNS", "https://adguard-dns.io")
 )
 
 @Composable
@@ -904,6 +943,12 @@ private fun CreditsSettings(s: BrowserState, onClose: () -> Unit) {
         ) {
             CREDIT_LISTS.forEach { c -> row(key = c.name + " " + c.license) { CreditRow(c) { inApp(it) } } }
         }
+        SGroup(
+            header = "Privacy & DNS services",
+            footer = "Optional encrypted DNS-over-HTTPS resolvers used only when enabled in DNS & security."
+        ) {
+            CREDIT_SERVICES.forEach { c -> row(key = c.name + " " + c.license) { CreditRow(c) { inApp(it) } } }
+        }
         Text(
             "Each project belongs to its authors and stays under its own license. Tap a row to open it.",
             color = TextTertiary, fontSize = 12.sp, textAlign = TextAlign.Center,
@@ -918,11 +963,14 @@ private fun CreditsSettings(s: BrowserState, onClose: () -> Unit) {
 private fun AppearanceSettings(s: BrowserState) {
     val appCtx = androidx.compose.ui.platform.LocalContext.current
     SettingsScroll {
-        SGroup {
+        SGroup(header = "Theme") {
             seg("Theme", listOf("Auto", "Light", "Dark"), s.themeMode) { s.themeMode = it; s.save() }
             seg("Dark websites", listOf("Auto", "Always", "Off"), s.darkWeb) { s.setDarkWebMode(it) }
         }
-        SGroup {
+        SGroup(header = "Display") {
+            sw("Compact interface", s.compactUi, "Slimmer toolbar and tighter layout") {
+                s.compactUi = it; s.save()
+            }
             slider(
                 "Glass tint", "${((1f - s.glass) * 100).toInt()}%",
                 s.glass, 0.35f..1f,
@@ -938,7 +986,19 @@ private fun AppearanceSettings(s: BrowserState) {
             sw("Favorites", s.showHomeSites) { s.showHomeSites = it; s.save() }
             sw("Recent sites", s.showRecent) { s.showRecent = it; s.save() }
         }
-        SGroup {
+        SGroup(header = "Feel") {
+            seg("Haptic feedback", listOf("Off", "Light", "Medium", "Strong"), s.hapticLevel) { lvl ->
+                s.hapticLevel = lvl
+                s.haptics = lvl > 0
+                Haptics.applyIntensity(lvl)
+                Haptics.enabled = lvl > 0
+                s.save()
+            }
+            sw("Reduced motion", s.reducedMotion, "Lighter blur and minimal animations") { on ->
+                s.reducedMotion = on
+                PerfTier.applyReducedMotion(on)
+                s.save()
+            }
             sw("Dynamic Island", s.dynamicIsland) { on ->
                 s.dynamicIsland = on
                 NotifIsland.enabled = on
@@ -950,7 +1010,6 @@ private fun AppearanceSettings(s: BrowserState) {
                     NotifIsland.openLiveUpdatesSettings(appCtx)
                 }
             }
-            sw("Haptic feedback", s.haptics) { s.haptics = it; s.save() }
         }
     }
 }
@@ -970,37 +1029,6 @@ private fun ToolbarSettings(s: BrowserState) {
             .fillMaxSize()
             .onGloballyPositioned { pageOrigin = it.positionInRoot() }
     ) {
-        // Debug builds: play back a toolbox drag & drop so the placement logic
-        // can be verified without touching the screen.
-        LaunchedEffect(s.debugTrayDrag) {
-            val raw = s.debugTrayDrag ?: return@LaunchedEffect
-            val id = raw.substringBefore(":")
-            val side = raw.substringAfter(":", "left")
-            delay(700)
-            val tray = edit.trayOrigins[id]
-            if (tray != null) {
-                edit.beginTrayDrag(
-                    id = id,
-                    at = tray.center,
-                    items = chosen,
-                    rows = s.toolbarRows,
-                    leftOfLink = s.toolbarLeft
-                )
-                delay(250)
-                // Left half of the address lands before the link, right half after.
-                val box = edit.addressBounds
-                val target = if (side == "right") box.right - box.width * 0.2f
-                else box.left + box.width * 0.2f
-                edit.moveTrayDrag(Offset(target, box.center.y))
-                delay(250)
-                edit.finishTrayDrag()?.let { drop ->
-                    s.addToolbarControl(drop.id, drop.index, drop.leftOfLink, drop.lower)
-                    s.barVisible = true
-                }
-            }
-            s.debugTrayDrag = null
-        }
-
         SettingsScroll {
             SGroup(
                 header = "Preview",
@@ -1069,12 +1097,21 @@ private fun ToolbarSettings(s: BrowserState) {
                 }
             }
 
-            SGroup(header = "Behavior") {
+            SGroup(
+                header = "Behavior",
+                footer = if (s.overlayToolbar) "Toolbar floats over pages and auto-hides smoothly on scroll."
+                else "Pages stay docked cleanly next to the toolbar with zero overlap."
+            ) {
                 seg("Toolbar position", listOf("Bottom", "Top"), if (s.barTop) 1 else 0) {
-                    s.barTop = (it == 1); s.barVisible = true; s.save()
+                    s.barTop = (it == 1); s.barVisible = true; s.save(); s.syncToolbarViewport()
                 }
-                sw("Auto-hide on scroll", s.autoHide) {
-                    s.autoHide = it; s.barVisible = true; s.save()
+                sw("Floating toolbar", s.overlayToolbar, "Overlap website content") {
+                    s.overlayToolbar = it; s.barVisible = true; s.save(); s.syncToolbarViewport()
+                }
+                if (s.overlayToolbar) {
+                    sw("Auto-hide on scroll", s.autoHide) {
+                        s.autoHide = it; s.barVisible = true; s.save()
+                    }
                 }
             }
         }
@@ -1265,14 +1302,59 @@ private fun DownloadSettings(s: BrowserState) {
                 }
             }
         }
-        SGroup(footer = if (mediaVisible) "Visible in Downloads/AurexBrowser." else "Hidden from Gallery & File Manager.") {
+        val dlVer = DlPrefs.version
+        val maxConc = remember(dlVer) { DlPrefs.maxConcurrent(ctx) }
+        val wifiOnly = remember(dlVer) { DlPrefs.wifiOnly(ctx) }
+        val speedCap = remember(dlVer) { DlPrefs.speedLimitKbps(ctx) }
+        val schedMode = remember(dlVer) { DlPrefs.scheduleMode(ctx) }
+        val autoRetry = remember(dlVer) { DlPrefs.autoRetry(ctx) }
+        val freeBytes = remember(dlVer) { DownloadTools.freeBytes(ctx) }
+
+        SGroup(
+            header = "Queue & speed",
+            footer = if (wifiOnly) "Queued downloads pause on mobile data and resume automatically on Wi-Fi."
+            else "Tap values to cycle simultaneous downloads, speed cap, or download schedule."
+        ) {
+            act("Simultaneous downloads", AppleIcons.Download, cBlue, value = "$maxConc") {
+                DlPrefs.setMaxConcurrent(ctx, DlPrefs.nextConcurrent(maxConc))
+                s.downloads.onSettingsChanged()
+            }
+            act("Speed limit", AppleIcons.Speed, cTeal, value = DlPrefs.speedLimitLabel(speedCap)) {
+                DlPrefs.setSpeedLimitKbps(ctx, DlPrefs.nextSpeedLimit(speedCap))
+            }
+            act("Download schedule", AppleIcons.History, cIndigo, value = DlPrefs.scheduleLabel(schedMode)) {
+                DlPrefs.setScheduleMode(ctx, DlPrefs.nextScheduleMode(schedMode))
+                s.downloads.onSettingsChanged()
+            }
+            sw("Wi-Fi only", wifiOnly, "Queue downloads until Wi-Fi connects") {
+                DlPrefs.setWifiOnly(ctx, it)
+                s.downloads.onSettingsChanged()
+            }
+            sw("Auto-retry on drop", autoRetry, "Reconnect automatically on network drops") {
+                DlPrefs.setAutoRetry(ctx, it)
+            }
+        }
+        SGroup(
+            header = "Storage",
+            footer = (if (mediaVisible) "Visible in Downloads/AurexBrowser." else "Hidden from Gallery & File Manager.") +
+                " " +
+                (if (s.deleteLocalFiles) "Deleting removes local files too." else "Deleting keeps saved files on device.") +
+                (if (freeBytes >= 0L) " · ${formatBytes(freeBytes)} free." else "")
+        ) {
             sw("Files visibility", mediaVisible) {
                 mediaVisible = it; MediaVisibility.set(ctx, it)
             }
+            sw("Delete local files", s.deleteLocalFiles, "Also delete from device storage") {
+                s.deleteLocalFiles = it; s.save()
+            }
+            act("Open downloads folder", AppleIcons.FolderZip, cBlue) {
+                if (!DownloadTools.openDownloadsFolder(ctx)) s.notify("Open Files → Downloads/AurexBrowser")
+            }
         }
         SGroup {
-            act("Clear finished", AppleIcons.DeleteSweep, cGray) { s.downloads.clearFinished() }
+            act("Resume all", AppleIcons.PlayArrow, cGreen) { s.downloads.resumeAll() }
             act("Pause all", AppleIcons.Pause, cOrange) { s.downloads.pauseAll() }
+            act("Clear finished", AppleIcons.DeleteSweep, cGray) { s.downloads.clearFinished(s.deleteLocalFiles) }
         }
     }
 }
@@ -1280,15 +1362,18 @@ private fun DownloadSettings(s: BrowserState) {
 // ── Privacy ──────────────────────────────────────────────────────────────────
 
 @Composable
-private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit) {
+private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit, open: (Int) -> Unit = {}) {
     val siteHost = s.currentSiteHost()
-    val filterStatus = when {
-        s.blocker.updating -> "Updating…"
-        s.blocker.lastUpdate == 0L -> "Not yet"
-        else -> android.text.format.DateUtils.getRelativeTimeSpanString(s.blocker.lastUpdate).toString()
-    }
+    val dohName = DOH_PROVIDERS.getOrNull(s.dohMode)?.name?.substringBefore(' ') ?: "System"
+    val permCount = remember(s.sitePrivacy.version) { s.sitePrivacy.allRules().size }
     SettingsScroll {
-        SGroup(header = "Blocking") {
+        SGroup {
+            nav("Privacy dashboard", AppleIcons.Shield, cGreen, "${s.blocked} blocked") { open(14) }
+            nav("Filter lists", AppleIcons.Article, cBlue, "${s.blocker.ruleCount}") { open(15) }
+            nav("Site permissions", AppleIcons.Security, cPurple, if (permCount > 0) "$permCount" else null) { open(16) }
+            nav("DNS & security", AppleIcons.Lock, cTeal, dohName) { open(17) }
+        }
+        SGroup(header = "Protection") {
             sw("Adblock", s.adblock) {
                 s.adblock = it; s.applySettings(); s.save()
             }
@@ -1297,6 +1382,12 @@ private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit) {
             }
             sw("Block 3rd-party cookies", !s.thirdPartyCookies) {
                 s.thirdPartyCookies = !it; s.applySettings(); s.save()
+            }
+            sw("HTTPS-Only Mode", s.httpsOnly) {
+                s.httpsOnly = it; s.save()
+            }
+            sw("Fingerprinting protection", s.fingerprintShield) {
+                s.fingerprintShield = it; s.applySettings(); s.save()
             }
             if (siteHost.isNotEmpty()) {
                 sw("Trust " + siteHost, s.isSiteTrusted(siteHost)) {
@@ -1308,7 +1399,7 @@ private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit) {
             }
         }
         SGroup(
-            header = "Security",
+            header = "Locks & content",
             footer = "Protected by phone lock · ${s.adultBlocked} adult blocked"
         ) {
             sw("Lock private tabs", s.incognitoLock) { s.toggleIncognitoLock(it) }
@@ -1319,12 +1410,6 @@ private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit) {
             act("Update site list", value = "${AdultFilter.size}") {
                 AdultFilter.loadBigList(true); s.notify("Updating the adult-site list")
             }
-        }
-        SGroup(header = "Filters") {
-            info("Threats blocked", "${s.blocked}")
-            info("Popups & redirects", "${s.popupsBlocked + s.redirectsBlocked}")
-            info("Filter rules", "${s.blocker.ruleCount}")
-            act("Update now", value = filterStatus) { s.updateFilters() }
         }
         SGroup(header = "Data") {
             act("Clear cache", AppleIcons.DeleteSweep, cGray) { s.clearCache() }
@@ -1339,6 +1424,11 @@ private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit) {
 @Composable
 private fun SwipeSettings(s: BrowserState) {
     SettingsScroll {
+        SGroup(header = "Webpage") {
+            sw("Pull to refresh", s.pullToRefresh, "Pull down at top of page to reload") {
+                s.pullToRefresh = it; s.save()
+            }
+        }
         SGroup(header = "Toolbar") {
             sw("Swipe address bar", s.swipeLinkTabSwitch, "Switch tabs") {
                 s.swipeLinkTabSwitch = it; s.save()
@@ -1358,7 +1448,11 @@ private fun SwipeSettings(s: BrowserState) {
                 s.holdMenuSettings = it; s.save()
             }
         }
-        SGroup(header = "Downloads", footer = "Permanently removes the file with no confirmation.") {
+        SGroup(
+            header = "Downloads",
+            footer = if (s.deleteLocalFiles) "Deletes the item and local file with no confirmation."
+            else "Removes from the list only; saved file stays in local storage."
+        ) {
             sw("Swipe right to delete", s.swipeDlRightDelete) {
                 s.swipeDlRightDelete = it; s.save()
             }
@@ -1389,7 +1483,7 @@ private fun MenuSettings(s: BrowserState) {
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .groupedSurface(RoundedCornerShape(22.dp))
+                        .groupedSurface(CardShape)
                         .padding(16.dp)
                 ) {
                     Text("Nothing here yet.", color = TextTertiary, fontSize = 15.sp)
@@ -1411,7 +1505,7 @@ private fun MenuSettings(s: BrowserState) {
                                 onReorder = { from, to -> s.movePinned(pinned[from], to - from) },
                                 modifier = Modifier.fillMaxWidth()
                             ) { _, dragging, handleMod ->
-                                val cardShape = RoundedCornerShape(18.dp)
+                                val cardShape = CardShape
                                 SwipeActionRow(
                                     enabled = reorder.activeIndex < 0,
                                     deleteOn = true,
@@ -1420,7 +1514,7 @@ private fun MenuSettings(s: BrowserState) {
                                     onDelete = { s.togglePinned(action) },
                                     onShare = {},
                                     onShareBlocked = {},
-                                    cornerDp = 18.dp,
+                                    cornerDp = 26.dp,
                                     deleteIcon = AppleIcons.VisibilityOff,
                                     deleteDesc = "Hide"
                                 ) {
@@ -1539,8 +1633,13 @@ private fun MenuSettings(s: BrowserState) {
 
 @Composable
 private fun MediaSettings(s: BrowserState) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val siteQualities = remember(s.siteQualityVersion) { SiteQualityPrefs.allHosts(ctx) }
+    val curHost = SiteQualityPrefs.canonicalHost(s.tabs.getOrNull(s.current)?.url)
+    val curHostQ = remember(s.siteQualityVersion, curHost) { SiteQualityPrefs.forHost(ctx, curHost) }
+
     SettingsScroll {
-        SGroup {
+        SGroup(header = "Playback") {
             sw("Floating media button", s.mediaFab) {
                 s.mediaFab = it; s.save()
             }
@@ -1550,8 +1649,139 @@ private fun MediaSettings(s: BrowserState) {
             sw("Auto picture-in-picture", s.autoPip) {
                 s.autoPip = it; s.save()
             }
+            sw("Auto fullscreen landscape", s.autoLandscape) {
+                s.autoLandscape = it; s.save()
+            }
             sw("Autoplay", s.autoplay) {
                 s.autoplay = it; s.applySettings(); s.save()
+            }
+        }
+        val style = LocalGlassStyle.current
+        val ytQ = remember(s.siteQualityVersion) { SiteQualityPrefs.forHost(ctx, "youtube.com") }
+        SGroup(
+            header = "Video quality",
+            footer = when (s.defaultVideoQuality) {
+                SiteQualityPrefs.BEST -> "Best selects the highest resolution available (up to 4K). Per-website rules override default."
+                0 -> "Auto adapts to your connection. Tap a preset or website below to lock its resolution."
+                else -> "Applies automatically on YouTube & streaming sites. Per-website rules override default."
+            }
+        ) {
+            row(INSET, "Preferred resolution Best Auto 4K 1440p 1080p 720p 480p 360p video quality") {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Squircle(AppleIcons.HighQuality, cBlue)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Preferred resolution", color = TextPrimary, fontSize = 16.sp, letterSpacing = (-0.3).sp)
+                            Text(
+                                if (s.defaultVideoQuality == SiteQualityPrefs.BEST) "Select highest quality available"
+                                else if (s.defaultVideoQuality == 0) "Automatic per network"
+                                else "Default target · ${SiteQualityPrefs.labelOf(s.defaultVideoQuality)}",
+                                color = TextSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            SiteQualityPrefs.labelOf(s.defaultVideoQuality),
+                            color = style.accent,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        SiteQualityPrefs.PRESETS.forEach { preset ->
+                            val sel = s.defaultVideoQuality == preset
+                            Box(
+                                Modifier
+                                    .clip(Capsule)
+                                    .background(
+                                        if (sel) style.accent else TextPrimary.copy(alpha = 0.09f),
+                                        Capsule
+                                    )
+                                    .border(
+                                        0.7.dp,
+                                        if (sel) Color.White.copy(alpha = 0.35f) else Separator,
+                                        Capsule
+                                    )
+                                    .clickableHaptic(kind = Hx.TICK) {
+                                        s.defaultVideoQuality = preset
+                                        SiteQualityPrefs.setDefaultQuality(ctx, preset)
+                                        s.save()
+                                        s.onVideoQualityChanged()
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    SiteQualityPrefs.labelOf(preset),
+                                    color = if (sel) Color.White else TextPrimary,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (siteQualities.none { it.first == "youtube.com" }) {
+                act(
+                    "youtube.com",
+                    AppleIcons.Video,
+                    cRed,
+                    value = if (ytQ > 0) SiteQualityPrefs.labelOf(ytQ) else "Default"
+                ) {
+                    val next = SiteQualityPrefs.nextPreset(ytQ)
+                    SiteQualityPrefs.setForHost(ctx, "youtube.com", next)
+                    s.siteQualityVersion++
+                    s.onVideoQualityChanged()
+                }
+            }
+            if (curHost.isNotEmpty() && curHost != "youtube.com" && siteQualities.none { it.first == curHost }) {
+                act(
+                    curHost,
+                    AppleIcons.Video,
+                    cTeal,
+                    value = if (curHostQ > 0) SiteQualityPrefs.labelOf(curHostQ) else "Default"
+                ) {
+                    val next = SiteQualityPrefs.nextPreset(curHostQ)
+                    SiteQualityPrefs.setForHost(ctx, curHost, next)
+                    s.siteQualityVersion++
+                    s.onVideoQualityChanged()
+                }
+            }
+            siteQualities.forEach { (host, q) ->
+                act(
+                    host,
+                    AppleIcons.Video,
+                    if (host == "youtube.com") cRed else cTeal,
+                    value = SiteQualityPrefs.labelOf(q)
+                ) {
+                    val next = SiteQualityPrefs.nextPreset(q)
+                    SiteQualityPrefs.setForHost(ctx, host, next)
+                    s.siteQualityVersion++
+                    s.onVideoQualityChanged()
+                }
+            }
+            if (siteQualities.isNotEmpty()) {
+                act("Reset per-website quality", destructive = true) {
+                    SiteQualityPrefs.clearAllHosts(ctx)
+                    s.siteQualityVersion++
+                    s.onVideoQualityChanged()
+                    s.notify("Per-website video qualities reset")
+                }
             }
         }
     }
@@ -1562,8 +1792,16 @@ private fun MediaSettings(s: BrowserState) {
 @Composable
 private fun SearchSettings(s: BrowserState) {
     val style = LocalGlassStyle.current
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val ver = CustomSearchEngines.version
+    val customEngines = remember(ver) { CustomSearchEngines.customList(ctx) }
+    val allEngines = remember(ver) { CustomSearchEngines.all(ctx) }
+    var showAdd by remember { mutableStateOf(false) }
+    var newName by remember { mutableStateOf("") }
+    var newUrl by remember { mutableStateOf("") }
+
     SettingsScroll {
-        SGroup {
+        SGroup(header = "Built-in") {
             ENGINES.forEachIndexed { i, eng ->
                 row(58.dp, eng.name + " search engine") {
                     Row(
@@ -1586,7 +1824,96 @@ private fun SearchSettings(s: BrowserState) {
                 }
             }
         }
+        SGroup(
+            header = "Custom search engines",
+            footer = "Use %s where the search query goes (e.g. https://kagi.com/search?q=%s)."
+        ) {
+            customEngines.forEachIndexed { ci, eng ->
+                val idx = ENGINES.size + ci
+                row(58.dp, eng.name + " custom search engine") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickableHaptic { s.engine = idx; s.save() }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SearchEngineIcon(eng.name, 30.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(eng.name, color = TextPrimary, fontSize = 15.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(hostOf(eng.url), color = TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (s.engine == idx) {
+                            Icon(AppleIcons.Check, null, tint = style.accent, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        GlassIconButton(
+                            AppleIcons.Close, "Remove engine",
+                            onClick = {
+                                if (s.engine == idx) { s.engine = 0; s.save() }
+                                else if (s.engine > idx) { s.engine = (s.engine - 1).coerceAtLeast(0); s.save() }
+                                CustomSearchEngines.remove(ctx, eng.name)
+                            },
+                            size = 28.dp, iconSize = 14.dp, filled = false
+                        )
+                    }
+                }
+            }
+            if (showAdd) {
+                row(INSET, "Add custom search engine") {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            Modifier.fillMaxWidth().glassTile(RoundedCornerShape(12.dp), 0.12f).padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            if (newName.isEmpty()) Text("Name (e.g. Kagi, Perplexity)", color = TextTertiary, fontSize = 14.sp)
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = newName,
+                                onValueChange = { newName = it },
+                                singleLine = true,
+                                textStyle = androidx.compose.ui.text.TextStyle(color = TextPrimary, fontSize = 14.sp),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(style.accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        Box(
+                            Modifier.fillMaxWidth().glassTile(RoundedCornerShape(12.dp), 0.12f).padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            if (newUrl.isEmpty()) Text("https://example.com/search?q=%s", color = TextTertiary, fontSize = 14.sp)
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = newUrl,
+                                onValueChange = { newUrl = it },
+                                singleLine = true,
+                                textStyle = androidx.compose.ui.text.TextStyle(color = TextPrimary, fontSize = 14.sp),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(style.accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                            GlassPillButton("Cancel", onClick = { showAdd = false; newName = ""; newUrl = "" })
+                            GlassPillButton("Add", onClick = {
+                                if (CustomSearchEngines.add(ctx, newName, newUrl)) {
+                                    val updated = CustomSearchEngines.all(ctx)
+                                    s.engine = (updated.lastIndex).coerceAtLeast(0)
+                                    s.save()
+                                    showAdd = false; newName = ""; newUrl = ""
+                                    s.notify("Search engine added")
+                                } else {
+                                    s.notify("Enter a valid name and search URL")
+                                }
+                            }, accent = true)
+                        }
+                    }
+                }
+            } else {
+                act("Add custom search engine", AppleIcons.Add, cBlue) { showAdd = true }
+            }
+        }
     }
+    if (s.engine > allEngines.lastIndex) { s.engine = 0; s.save() }
 }
 
 @Composable
@@ -1625,45 +1952,163 @@ fun SearchEngineIcon(name: String, size: Dp = 32.dp) {
 
 @Composable
 private fun GeneralSettings(s: BrowserState, onReset: () -> Unit) {
-    val version = appVersion()
     val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
     var logBusy by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { s.refreshDefaults() }
-    SettingsScroll {
-        SGroup {
-            act(
-                "Default browser",
-                AppleIcons.Home,
-                cBlue,
-                value = if (s.isDefaultBrowser) "Default" else "Set default"
-            ) { s.requestDefaultBrowser() }
+    var cacheBytes by remember { mutableLongStateOf(-1L) }
+    var benchBusy by remember { mutableStateOf(false) }
+    var benchReport by remember { mutableStateOf<BenchmarkReport?>(null) }
+
+    LaunchedEffect(Unit) {
+        s.refreshDefaults()
+        cacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            CacheManager.cacheSizeBytes(ctx)
         }
-        SGroup(header = "Browsing") {
-            sw("Open links in apps", s.openInApps) {
-                s.openInApps = it; s.save()
+    }
+
+    val memSnap = remember(s.tabs.size) { MemoryWatchdog.snapshot(ctx) }
+    val coldText = if (StartupTimer.firstFrameMs > 0L) "${StartupTimer.firstFrameMs} ms" else "—"
+
+    Box(Modifier.fillMaxSize()) {
+        SettingsScroll {
+            SGroup {
+                act(
+                    "Default browser",
+                    AppleIcons.Home,
+                    cBlue,
+                    value = if (s.isDefaultBrowser) "Default" else "Set default"
+                ) { s.requestDefaultBrowser() }
             }
-            sw("Data saver", s.blockImages, "Block images") {
-                s.blockImages = it; s.applySettings(); s.save()
+            SGroup(header = "Browsing") {
+                sw("Open links in apps", s.openInApps) {
+                    s.openInApps = it; s.save()
+                }
+                sw("Data saver", s.blockImages, "Block images") {
+                    s.blockImages = it; s.applySettings(); s.save()
+                }
+                sw("Network-aware loading", s.networkAware, "Save mobile data & use offline cache") {
+                    s.networkAware = it; s.save()
+                }
+                sw("Desktop site", s.desktop) { s.toggleDesktop() }
             }
-            sw("Desktop site", s.desktop) { s.toggleDesktop() }
-        }
-        SGroup(header = "Support") {
-            act("Copy log", AppleIcons.Copy, cBlue, value = if (logBusy) "Collecting…" else null) {
-                if (!logBusy) {
-                    logBusy = true
-                    AppLog.collect(ctx) { text ->
-                        logBusy = false
-                        s.notify(if (AppLog.copy(ctx, text)) "Log copied" else "Couldn't copy the log")
+            SGroup(header = "Tabs") {
+                seg("New tab opens", listOf("Start page", "Search", "Custom"), s.newTabBehavior) { m ->
+                    s.newTabBehavior = m
+                    s.save()
+                }
+                if (s.newTabBehavior == NewTabModes.CUSTOM_URL) {
+                    row(INSET, "Custom new tab URL homepage") {
+                        val style = LocalGlassStyle.current
+                        var draftUrl by remember(s.newTabCustomUrl) { mutableStateOf(s.newTabCustomUrl) }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .glassTile(RoundedCornerShape(12.dp), 0.12f)
+                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                            ) {
+                                if (draftUrl.isEmpty()) Text("https://example.com", color = TextTertiary, fontSize = 13.5.sp)
+                                androidx.compose.foundation.text.BasicTextField(
+                                    value = draftUrl,
+                                    onValueChange = { draftUrl = it },
+                                    singleLine = true,
+                                    textStyle = androidx.compose.ui.text.TextStyle(color = TextPrimary, fontSize = 13.5.sp),
+                                    cursorBrush = androidx.compose.ui.graphics.SolidColor(style.accent),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            GlassPillButton("Save", onClick = {
+                                val cleaned = draftUrl.trim()
+                                s.newTabCustomUrl = if (cleaned.isNotEmpty() && !cleaned.contains("://")) "https://$cleaned" else cleaned
+                                s.save()
+                                s.notify("New tab URL saved")
+                            }, accent = true)
+                        }
+                    }
+                }
+                val closeDays = listOf(0, 1, 7, 30)
+                val closeIdx = closeDays.indexOf(s.autoCloseTabsDays).coerceAtLeast(0)
+                seg("Auto-close inactive", listOf("Off", "1d", "7d", "30d"), closeIdx) {
+                    s.autoCloseTabsDays = closeDays[it]
+                    s.save()
+                    if (s.autoCloseTabsDays > 0) s.pruneInactiveTabs(force = true)
+                }
+                act("Sleep idle tabs", AppleIcons.DarkMode, cIndigo, value = "${s.tabs.count { it.web != null }} active") {
+                    s.suspendAllIdleTabs()
+                }
+            }
+            SGroup(
+                header = "Performance",
+                footer = "Tier: ${PerfTier.label()} · Cold start: $coldText · RAM: ${memSnap.appMb} MB · ${NetworkAdvisor.statusLabel(ctx)}"
+            ) {
+                act(
+                    "Smart clean cache",
+                    AppleIcons.DeleteSweep,
+                    cTeal,
+                    value = if (cacheBytes >= 0L) formatBytes(cacheBytes) else "…"
+                ) {
+                    scope.launch {
+                        val freed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            CacheManager.cleanSmart(ctx)
+                        }
+                        cacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            CacheManager.cacheSizeBytes(ctx)
+                        }
+                        s.notify(if (freed > 1024L) "Freed ${formatBytes(freed)} cache" else "Cache is already clean")
+                    }
+                }
+                act(
+                    "Run quick benchmark",
+                    AppleIcons.Speed,
+                    cGreen,
+                    value = if (benchBusy) "Running…" else coldText
+                ) {
+                    if (!benchBusy) {
+                        benchBusy = true
+                        scope.launch {
+                            val rep = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                PerfBenchmark.run(ctx, s)
+                            }
+                            benchBusy = false
+                            benchReport = rep
+                        }
                     }
                 }
             }
-            act("Clear log", AppleIcons.DeleteSweep, cGray) { AppLog.clear(); s.notify("Log cleared") }
+            SGroup(header = "Support") {
+                act("Copy log", AppleIcons.Copy, cBlue, value = if (logBusy) "Collecting…" else null) {
+                    if (!logBusy) {
+                        logBusy = true
+                        AppLog.collect(ctx) { text ->
+                            logBusy = false
+                            s.notify(if (AppLog.copy(ctx, text)) "Log copied" else "Couldn't copy the log")
+                        }
+                    }
+                }
+                act("Clear log", AppleIcons.DeleteSweep, cGray) { AppLog.clear(); s.notify("Log cleared") }
+            }
+            SGroup {
+                act("Reset all settings", AppleIcons.Refresh, cRed, destructive = true, onClick = onReset)
+            }
         }
-        SGroup {
-            act("Reset all settings", AppleIcons.Refresh, cRed, destructive = true, onClick = onReset)
-        }
-        SGroup {
-            info("Version", version.ifBlank { "Aurex" })
+
+        benchReport?.let { rep ->
+            GlassConfirmDialog(
+                title = "Device benchmark",
+                message = rep.toCopyText().removePrefix("=== Aurex Performance Benchmark ===\n"),
+                confirmLabel = "Copy",
+                onConfirm = {
+                    s.copy(rep.toCopyText())
+                    benchReport = null
+                },
+                onDismiss = { benchReport = null }
+            )
         }
     }
 }

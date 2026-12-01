@@ -2,6 +2,7 @@ package com.aurex.browser
 
 import android.content.Context
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -76,7 +77,7 @@ object YtDlpEngine {
         private set
 
     /** Time (ms) of the last successful update check, 0 = never. */
-    var lastChecked by mutableStateOf(0L)
+    var lastChecked by mutableLongStateOf(0L)
         private set
 
     /** Why the engine cannot start on this phone ("" = no known problem). Shown in Settings. */
@@ -340,7 +341,7 @@ object YtDlpEngine {
             val c1 = openGet(DIRECT_URL, false)
             first = c1
             val location = c1.getHeaderField("Location") ?: return null
-            val tag = Regex("""/download/([^/]+)/yt-dlp""").find(location)?.groupValues?.get(1)
+            val tag = GH_TAG_RE.find(location)?.groupValues?.get(1)
             if (tag != null && tag == prefs.getString(KEY_DIRECT_TAG, null)) return "current"
             val c2 = openGet(location, true)
             second = c2
@@ -733,8 +734,34 @@ object YtDlpEngine {
         /** Direct M4A/AAC audio stream URL & headers when available (enables 1-sec native Ghost M4A download!). */
         val directM4aUrl: String? = null,
         val directM4aHeaders: Map<String, String> = emptyMap(),
-        val directM4aExactBytes: Long = -1L
+        val directM4aExactBytes: Long = -1L,
+        val bestAudioExt: String = "",
+        val audioBitrateKbps: Double = 0.0
     )
+
+    /** Accurate final file-size prediction for M4A / MP3 audio downloads (never uses video size!). */
+    fun predictAudioBytes(media: ResolvedMedia, quality: YtQuality): Long {
+        val dur = media.durationSec
+        return when (quality) {
+            YtQuality.M4A -> {
+                if (media.directM4aExactBytes > 0L) media.directM4aExactBytes
+                else if (media.audioBytes > 0L) media.audioBytes
+                else if (dur > 0.0) {
+                    val kbps = media.audioBitrateKbps.takeIf { it in 32.0..512.0 } ?: 128.0
+                    (dur * kbps * 1000.0 / 8.0).toLong()
+                } else 0L
+            }
+            YtQuality.MP3 -> {
+                if (media.bestAudioExt.equals("mp3", ignoreCase = true) && media.audioBytes > 0L) {
+                    media.audioBytes
+                } else if (dur > 0.0) {
+                    // Matches `--audio-quality 192K` target bitrate + ~1.5% MP3/ID3 framing overhead
+                    (dur * 192_000.0 / 8.0 * 1.015).toLong()
+                } else media.audioBytes.coerceAtLeast(0L)
+            }
+            else -> media.audioBytes.coerceAtLeast(0L)
+        }
+    }
 
     private class Cached(val at: Long, val media: ResolvedMedia)
     private val resolveCache = java.util.concurrent.ConcurrentHashMap<String, Cached>()
@@ -811,8 +838,11 @@ object YtDlpEngine {
         if (a > 0) return a
         val b = f.optLong("filesize_approx", 0L)
         if (b > 0) return b
-        val tbr = f.optDouble("tbr", 0.0)
-        return if (!tbr.isNaN() && tbr > 0 && dur > 0) (tbr * 1000.0 / 8.0 * dur).toLong() else 0L
+        val isAudioOnly = (f.str("vcodec") ?: "") == "none"
+        val abr = f.optDouble("abr", 0.0).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+        val tbr = f.optDouble("tbr", 0.0).takeIf { !it.isNaN() && it > 0.0 } ?: 0.0
+        val br = if (isAudioOnly && abr > 0.0) abr else if (tbr > 0.0) tbr else abr
+        return if (br > 0.0 && dur > 0.0) (br * 1000.0 / 8.0 * dur).toLong() else 0L
     }
 
     private fun org.json.JSONObject.str(k: String): String? =
@@ -1070,8 +1100,6 @@ object YtDlpEngine {
         )
         val ua = root.optJSONObject("http_headers")?.str("User-Agent")
         // video-only streams are joined with the best audio: its size belongs to the predicted total
-        val audioSize = bestAudio?.let { sizeOf(it, dur) } ?: 0L
-        vOnlyHeights.forEach { h -> val v = sizes[h] ?: 0L; if (v > 0) sizes[h] = v + audioSize }
         val m4aCandidate = bestAudio?.takeIf {
             val ext = it.str("ext").orEmpty()
             val ac = it.str("acodec").orEmpty()
@@ -1079,6 +1107,15 @@ object YtDlpEngine {
             !proto.contains("m3u8") && (ext == "m4a" || ac.startsWith("mp4a") || ac.startsWith("aac")) &&
                 it.str("url")?.startsWith("http") == true
         }
+        val audioSize = (m4aCandidate?.let { sizeOf(it, dur) }?.takeIf { it > 0L })
+            ?: bestAudio?.let { sizeOf(it, dur) }
+            ?: 0L
+        val audioBr = bestAudio?.let {
+            val abr = it.optDouble("abr", 0.0).takeIf { v -> !v.isNaN() && v > 0.0 } ?: 0.0
+            val tbr = it.optDouble("tbr", 0.0).takeIf { v -> !v.isNaN() && v > 0.0 } ?: 0.0
+            if (abr > 0.0) abr else tbr
+        } ?: 0.0
+        vOnlyHeights.forEach { h -> val v = sizes[h] ?: 0L; if (v > 0) sizes[h] = v + audioSize }
         return ResolvedMedia(
             root.str("title").orEmpty(), choices, ua,
             allHeights.toList().sortedDescending(), sizes,
@@ -1086,7 +1123,9 @@ object YtDlpEngine {
             hdrHeights = hdrHeights.toList().sortedDescending(),
             directM4aUrl = m4aCandidate?.str("url"),
             directM4aHeaders = m4aCandidate?.let { headersOf(it) } ?: emptyMap(),
-            directM4aExactBytes = m4aCandidate?.optLong("filesize", -1L)?.takeIf { it > 0L } ?: -1L
+            directM4aExactBytes = m4aCandidate?.optLong("filesize", -1L)?.takeIf { it > 0L } ?: -1L,
+            bestAudioExt = bestAudio?.str("ext").orEmpty().lowercase(),
+            audioBitrateKbps = audioBr
         )
     }
 
@@ -1100,7 +1139,9 @@ object YtDlpEngine {
         ua: String? = null,
         referer: String? = null,
         profile: Int = 0,
-        height: Int = 0
+        height: Int = 0,
+        maxConn: Int = 0,
+        limitRateKbps: Int = 0
     ): YoutubeDLRequest {
         val hdr = MediaTools.isHdr(height)
         val height = MediaTools.plainHeight(height)
@@ -1114,11 +1155,13 @@ object YtDlpEngine {
         val ig = isMetaUrl(url)
         val fragThreads = when {
             ig -> "1"
+            maxConn > 0 -> maxConn.coerceIn(1, 16).toString()
             PerfTier.low -> "4"
             PerfTier.balanced -> "8"
             else -> "16"
         }
         r.addOption("--concurrent-fragments", fragThreads)
+        if (limitRateKbps > 0) r.addOption("--limit-rate", "${limitRateKbps}K")
         if (!ig) r.addOption("--http-chunk-size", "10M")
         r.addOption("--retries", if (ig) "1" else "5")
         r.addOption("--fragment-retries", if (ig) "1" else "10")
@@ -1179,7 +1222,7 @@ object YtDlpEngine {
                 r.addOption("-f", "ba/b")
                 r.addOption("-x")
                 r.addOption("--audio-format", "mp3")
-                r.addOption("--audio-quality", "0")
+                r.addOption("--audio-quality", "192K")
             }
             YtQuality.M4A -> {
                 r.addOption("-f", "ba[ext=m4a]/ba/b")
@@ -1256,6 +1299,9 @@ object YtDlpEngine {
         Regex("""^https?://([a-z0-9-]+\.)*(ok\.ru|odnoklassniki\.ru)/[^#]*[?&](st\.)?mvId=-?\d+""", RegexOption.IGNORE_CASE)
     )
 
+    private val GH_TAG_RE = Regex("""/download/([^/]+)/yt-dlp""")
+    private val LINKER_EXE_RE = Regex("""/([^/"]+)":""")
+    private val LINKER_MISSING_LIB_RE = Regex("""library "([^"]+)" not found""")
     private val OK_HOST = Regex("""^https?://([a-z0-9-]+\.)*(ok\.ru|odnoklassniki\.ru)(/|$|\?)""", RegexOption.IGNORE_CASE)
     private val OK_ID_QUERY = Regex("""[?&](?:st\.)?mvId=(-?\d+)""", RegexOption.IGNORE_CASE)
     private val OK_ID_PATH = Regex("""/(?:video|videoembed|web-api/video/moviePlayer)/(-?\d+)""", RegexOption.IGNORE_CASE)
@@ -1286,7 +1332,7 @@ object YtDlpEngine {
 
     /** Adult / video sites that offer several qualities and are covered by the engine. */
     private val QUALITY_HOSTS = Regex(
-        """^https?://([a-z0-9-]+\.)*(xhamster\d*\.(com|desktop)|xham\w*\.\w+|xvideos\.com|xnxx\.com|pornhub\.com|redtube\.com|youporn\.com|spankbang\.com|eporner\.com|tube8\.com|txxx\.com|hqporner\.com)/""",
+        """^https?://([a-z0-9-]+\.)*(xhamster\d*\.(com|desi|desktop)|xham\w*\.\w+|xvideos\d*\.com|xnxx\d*\.com|pornhub\.(com|org)|redtube\.com|youporn\.com|spankbang\.(com|party)|eporner\.com|tube8\.com|txxx\.com|hqporner\.com|perverzija\.com|porntrex\.com|beeg\.com|tnaflix\.com|thumbzilla\.com|sxyprn\.(com|net)|noodlemagazine\.com|missav\.(ws|ai|com)|jable\.tv|hanime\.tv|rule34video\.com|faphouse\.com|motherless\.com|thisvid\.com|pornone\.com|4tube\.com|drtuber\.com)/""",
         RegexOption.IGNORE_CASE
     )
 
@@ -1403,9 +1449,9 @@ object YtDlpEngine {
     /** The linker's message names the file and the reason; show both in a short line. */
     private fun linkErrorText(text: String): String {
         val one = text.lines().firstOrNull { it.contains("CANNOT LINK EXECUTABLE", ignoreCase = true) } ?: text
-        val exe = Regex("""/([^/"]+)":""").find(one)?.groupValues?.get(1) ?: "engine"
+        val exe = LINKER_EXE_RE.find(one)?.groupValues?.get(1) ?: "engine"
         val reason = one.substringAfter("\": ", "").trim()
-        val missing = Regex("""library "([^"]+)" not found""").find(reason)?.groupValues?.get(1)
+        val missing = LINKER_MISSING_LIB_RE.find(reason)?.groupValues?.get(1)
         val why = when {
             missing != null -> "missing $missing"
             reason.isNotBlank() -> reason.take(110)

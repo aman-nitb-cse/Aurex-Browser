@@ -66,6 +66,7 @@ object AppleIcons {
         s("M4 9.8v4.4h3.4L12 18V6L7.4 9.8z", "M15.4 9.2a4 4 0 0 1 0 5.6", "M18.2 6.6a8 8 0 0 1 0 10.8")
     }
     val Add = icon("Add") { s("M12 5v14M5 12h14") }
+    val Remove = icon("Remove") { s("M5 12h14") }
     /** Gear: eight trapezoid teeth joined by arcs, hub circle in the middle. */
     val Settings = icon("Gear") {
         fun pt(deg: Double, r: Double) = "${12 + r * cos(Math.toRadians(deg))},${12 + r * sin(Math.toRadians(deg))}"
@@ -184,4 +185,12 @@ object AppleIcons {
     val DragHandle = icon("DragHandle") { s("M5 8h14", "M5 12h14", "M5 16h14") }
     val ChevronUp = icon("ChevronUp") { s("M6.5 14.5L12 9l5.5 5.5") }
     val ChevronDown = icon("ChevronDown") { s("M6.5 9.5L12 15l5.5-5.5") }
+    /** Vertical swap arrows (↓↑) used by the Split-Screen floating pill. */
+    val SwapVert = icon("SwapVert") { s("M8 4.5v15", "M4.8 16.3L8 19.5l3.2-3.2", "M16 19.5v-15", "M12.8 7.7L16 4.5l3.2 3.2") }
+    /** Horizontal swap arrows (←→) used by landscape Split-Screen. */
+    val SwapHoriz = icon("SwapHoriz") { s("M19.5 8h-15", "M7.7 4.8L4.5 8l3.2 3.2", "M4.5 16h15", "M16.3 12.8L19.5 16l-3.2 3.2") }
+    val SkipPrevious = icon("SkipPrevious") { f("M18.2 5.4v13.2a.8.8 0 0 1-1.25.66L8.2 12.66a.8.8 0 0 1 0-1.32l8.75-6.6a.8.8 0 0 1 1.25.66z", rr(5f, 5f, 2.4f, 14f, 1.1f)) }
+    val SkipNext = icon("SkipNext") { f("M5.8 5.4v13.2a.8.8 0 0 0 1.25.66l8.75-6.6a.8.8 0 0 0 0-1.32l-8.75-6.6a.8.8 0 0 0-1.25.66z", rr(16.6f, 5f, 2.4f, 14f, 1.1f)) }
+    val Shuffle = icon("Shuffle") { s("M17.5 4.5l3 3-3 3", "M3.5 16.5h3.2c1.6 0 2.9-.8 3.8-2.1l3.2-4.8c.9-1.3 2.2-2.1 3.8-2.1h3", "M17.5 13.5l3 3-3 3", "M3.5 7.5h3.2c1.2 0 2.2.5 3 1.4", "M13.8 14.8c.8 1.1 2 1.7 3.5 1.7h3.2") }
+    val QueueMusic = icon("QueueMusic") { s("M4 6.5h11", "M4 11.5h11", "M4 16.5h7", "M18.5 17.5V9.5l3.5-1"); f(circ(16.5f, 17.5f, 2.2f)) }
 }

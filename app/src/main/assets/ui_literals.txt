@@ -1,23 +1,16 @@
 User-Agent
-Mozilla/5.0 AurexBrowser/2.0
 If-Modified-Since
 EEE, dd MMM yyyy HH:mm:ss 'GMT'
 Mozilla/5.0 AurexBrowser
 MM-dd HH:mm:ss.SSS
 Crash
-uncaught exception in thread 
 App
-start ·   · Android  ()
-Aurex/
- (code ) · updated 
 Device
 Android
- · API  · patch 
 ROM build
 ABIs
  · 64-bit:  · 32-bit: 
 Page size
- MB total ·  MB free
 Free storage
 Locale
 Video download
@@ -27,17 +20,11 @@ none recorded
 Native lib dir
 Engine executables
 Engine folder
-present ( KB)
-Package 
- files · usr/lib has  entries
-yt-dlp folder
 TIMEOUT: no answer from the engine within 20 s
 skipped (video download is off)
 \n--- Engine test ---\n
 \n--- Events (newest last) ---\n
 Aurex log
-M, a, 0 1,0 ,0 a, 0 1,0 ,0z
-M, h a, 0 0 1 , v a, 0 0 1 , h a, 0 0 1 , v a, 0 0 1 ,z
 Download
 Refresh
 Shield
@@ -55,7 +42,6 @@ Share
 Speaker
 Add
 Gear
-LLL
 History
 Info
 Exclaim
@@ -70,7 +56,6 @@ Globe
 House
 Repeat
 Lock
-Photo
 Quality4K
 Fullscreen
 Folder
@@ -156,7 +141,6 @@ Desktop site on
 Mobile site on
 Reader mode applied
 Open a webpage first to capture a screenshot
-Long screenshot is off on Instagram / Facebook to keep your account safe
 Webpage
 Saved to Pictures/AurexBrowser
 Save failed
@@ -189,8 +173,6 @@ Download started · adaptive speed
 Adult content blocked
 Redirect blocked · 
 Blocked an ad redirect
-Blocked an app launch
-No app can open this link
 No app can open  links
 Page could not be loaded
 Secure connection failed
@@ -254,10 +236,8 @@ Could not decrypt a stream segment
 Open 
 Share  files
 Share 
-Download progress
  min left
 Preparing download…
-Getting things ready
 Downloading
 + more
 Downloading  files
@@ -328,14 +308,11 @@ Normal  
 Private  
 No normal tabs
 No private tabs
-Tap + to open a new normal tab.
-Tap + to open a new private tab.
 Close tab
 Aurex
 Private
 Start page
 Close all tabs?
-Every open tab will be closed and a fresh start page will open.
 Close all
 Done
 Bookmarks
@@ -391,7 +368,6 @@ Track 
 The site refused this stream (it is protected or has expired).
 This link is not a playable video file.
 Network problem. Check the connection and retry.
-This phone can't decode this video (an unsupported codec, or too sharp). Play a lower quality, such as 4K or FHD.
 Sleep timer - paused
 Brightness %
 Volume %
@@ -409,14 +385,9 @@ no tap
 8K Ultra HD
 Ultra HD
 Quad HD
-Full HD
 Standard
 Data saver
-Best quality
 Download quality
-Choose a resolution
-Checking qualities…
-largest first
 Always best quality
 Size unknown
 Close search
@@ -433,7 +404,6 @@ App language
 Website language
 Search settings
 Clear browsing data?
-History, cookies, cache and form data. Bookmarks, downloads and your Instagram / Facebook login stay (a fresh login on a "new device" can lock the account).
 Reset all settings?
 Every preference returns to its default. Browsing data is kept.
 Reset
@@ -446,16 +416,13 @@ Adblock off
 Video off
 Aurex · Built by  
 Auto · 
-App language on Auto follows your device language. Website language on Auto follows the app language. Pick a language to set either one on its own.
 Device language: 
 Your device language () isn't available yet, English is used
 Auto Device language
-Sites that offer several languages show this one. Reload a page to see it. A site's own language switch always wins. Download is optional: it saves the app's language pack (about 30 MB) for offline use.
 Auto App language
 Same as the app language: 
 Version 
 Updates
-Updates come from the GitHub releases of the project. Checking contacts api.github.com only.
 Check for updates
 Checking…
 Aurex is up to date
@@ -463,33 +430,20 @@ Couldn't check for updates
 Check automatically
 Developer
 Open source
-Aurex is open source. Bug reports, ideas and pull requests are welcome.
 Source code
 Report an issue
-Telegram community
-Aurex stands on the shoulders of these open-source projects.
-Video & audio extraction engine
 Unlicense
 Runs yt-dlp inside Android (JunkFood02, yausername)
 GPL-3.0
 FFmpeg
-Merging, converting and HDR handling
 LGPL / GPL
 Python
-Runtime that yt-dlp runs on
 Chromium
-The web engine behind Android System WebView
 BSD-3-Clause
 AndroidX Media3 (ExoPlayer)
-Built-in video player
 Apache-2.0
 Jetpack Compose & AndroidX
-The whole interface, activities, WebKit
-Material Icons
-Part of the icon set
-Networking, list and thumbnail downloads
 Kotlin & Coroutines
-Language and async runtime
 EasyList & EasyPrivacy
 Ad and tracker filter rules
 GPL-3.0 / CC BY-SA
@@ -510,33 +464,24 @@ Each project belongs to its authors and stays under its own license. Tap a row t
 Theme
 Dark websites
 Always
-Clear to tinted glass.
 Transparency
 Text size
 Favorites
 Recent sites
 Haptic feedback
-Haptic strength
 Medium
-Strong
 Preview
-Drag a control onto the bar, or tap one to add it. The menu stays fixed.
 Open a tab to preview the toolbar.
 Every control is on the bar.
 Available · max  icons on the bar
 Behavior
 Auto-hide on scroll
 Never
-Finds videos on the pages you open and saves them with the built-in engine.
-Off: the video engine is not loaded, pages are not scanned for videos and no download buttons appear, so it uses no memory. Normal file downloads still work.
-Off · saves memory
-Parallel ranges and HLS are handled automatically.
 Skip the quality sheet
 Video engine
 Version
 Last checked
 Auto-update
-Every 6 hours in the background
 Problem
 Repair engine
 Repairing…
@@ -547,81 +492,46 @@ Video engine updated
 Video engine is up to date
 Finish or pause the running downloads first
 Couldn't update · check your connection
-All downloaded files (PDF, APK, videos, music, images and more) are saved in your phone's Downloads folder, so File Manager and Gallery can show them (a copy is kept in Downloads/AurexBrowser).
-Hidden from File Manager and Gallery. Files stay private in the Downloads list here.
 Files visibility
 Visible in Downloads
 Hidden
-Files are saved in the app's Download folder.
 Updating…
 Not yet
 Blocking
 Adblock
-Ads, trackers and YouTube ads
 Popup & redirect blocker
-Logins and payments keep working
 Trust 
 Allow popups on this site
 Clear trusted sites
 Block 3rd-party cookies
-Some logins may break
 Private tabs
 Lock private tabs
-Ask for the phone lock
 Adult content
  blocked · turning off asks for your phone lock
 Block adult content
-Adult sites, searches, leak and illegal adult sites, SafeSearch
 Update site list
 Updating the adult-site list
 Filters
-Lists update every 2 days.
-Threats blocked
-Popups & redirects
-Filter rules
 Data
 Clear cache
 Clear cookies & site data
 Clear browsing data
-Shortcuts on the toolbar buttons.
-Swipe the address bar
-Left or right switches tabs
 Swipe up on Tabs
-Closes the current tab
 Swipe up on Downloads
-Deletes the latest download
 Press and hold
-Press and hold a toolbar button.
-Hold Tabs for a new tab
-Opens a new tab with the keyboard ready to type
-Hold the menu for Settings
-The three-dot button opens Settings
 Downloads list
-Swipe a download in the Downloads list. Delete also removes the file, with no confirmation.
 Swipe right to delete
-Deletes the download and its file
-Swipe left to share
-Shares the finished file
-In menu
-Long-press a row to reorder.
 Nothing here yet.
 Hide
 Show all
 Reset to default
-Picture-in-picture starts when you leave the app during playback.
 Floating media button
-Play and picture-in-picture over a video
 Background playback
-Keep playing when you leave
 Auto picture-in-picture
 Autoplay
-Videos start without a tap
-Used from the address bar and start page.
  search engine
 Browsing
-Block images to save data
 Support
-Copies device info, the state of the video engine and recent errors (no cookies, no page addresses beyond the site and path). Paste it into a bug report.
 Copy log
 Collecting…
 Log copied
@@ -630,11 +540,7 @@ Clear log
 Log cleared
 Reset all settings
 Getting ready…
-Scrolling for you · touch the page to take over
 Your turn · scroll down, then tap Done
-Filling in the gaps…
-Joining the pieces…
-%.1f screens captured
 Maximum length reached
 Auto-scroll
 I'll scroll
@@ -650,7 +556,6 @@ Unlock
 Back to normal tabs
 Blocked by the adult
 Cancel editing
-Search or enter address
 Release to remove
 Download video
 Open in player
@@ -671,11 +576,9 @@ Maps
 News
 Amazon
 Stack Overflow
-Liquid glass browser
 Where to next?
 Private by design. Fast by default.
 Search with 
-or type a URL
  hosts ·  tab
 Shield on
 Recent
@@ -764,7 +667,6 @@ unable to resolve host
 timed out
 Dynamic Island
 Allow Live Updates
-Live status-bar Dynamic Island pill for active downloads and media playback.
 Night mode
 Night mode on · Extra dim
 Night mode off
@@ -795,12 +697,10 @@ Adult popup blocked
 Blocked an app redirect
 Toolbar position
 Open links in apps
-Launch UPI, WhatsApp, Telegram, Play Store and app links
 Delete all finished downloads?
 All completed and failed files will be permanently deleted from local storage.
 Delete all
 No app installed to open this link
-Open link
 Open link in new tab
 Open link in background tab
 Copy link address
@@ -810,13 +710,11 @@ Open image in new tab
 Copy image link
 Share image link
 Opened in background tab
-Place the address bar at the bottom or top of the screen.
 Default browser
 Set default
 Default
 Aurex is now your default browser
 Choose Aurex Browser as your default browser
-Open web links directly in Aurex Browser.
 Downloads ~30 MB once per language for offline use.
 Reload a page to apply.
 Telegram
@@ -831,9 +729,321 @@ Hold Tabs for new tab
 Hold menu for Settings
 Navigation
 Lists
-Swipe delete permanently removes downloaded files.
-Bookmarks & history swipe
-Downloads swipe to delete
-Downloads swipe to share
 Block images
 Permanently removes the file with no confirmation.
+Split screen
+Exit split
+Split
+Exit split screen
+Open in split screen
+Grid
+List
+Auto-close inactive
+Sleep idle tabs
+Tab pinned
+Tab unpinned
+Pin tab
+Unpin tab
+Sleep tab
+Tab suspended
+New group
+New tab group
+Edit group
+Group name
+Group by domain
+Merge duplicates
+Recently closed
+Saved sessions
+Session name…
+No matching tabs
+Empty group
+No recently closed tabs.
+No saved sessions yet.
+Tab restored
+Recently closed cleared
+No web tabs to save
+No duplicate tabs found
+No matching domains to group
+All background tabs are already asleep
+Suspended to save RAM
+PINNED
+GROUP
+None
+Privacy dashboard
+Site permissions
+DNS & security
+HTTPS-Only Mode
+Fingerprinting protection
+Global Privacy Control (GPC)
+Locks & content
+Protection
+Certificate & TLS
+Ad & tracker blocking
+Fingerprinting shield
+Clear site cookies
+PERMISSIONS
+Camera
+Microphone
+Notifications
+Ask
+Allow
+Block
+Remember for this site
+Back to safety
+Continue anyway (once)
+Suspicious site blocked
+Connection is not secure
+Security certificate warning
+Dangerous site warning
+Ads blocked
+Trackers
+Popups & jumps
+Threats
+TOP BLOCKED DOMAINS
+RECENT BLOCKED REQUESTS
+Privacy stats reset
+Update frequency
+Daily
+2 days
+Weekly
+BUILT-IN LISTS
+CUSTOM FILTER LISTS
++ Add URL
+Add filter list
+TRANSPARENCY
+Auto-reset unused permissions
+Reset all
+DNS-OVER-HTTPS (DOH)
+Save DoH URL
+Android Private DNS (DoT/DoH)
+CLEAR ON EXIT
+Clear history on exit
+Clear cookies on exit
+Clear cache on exit
+Search tabs
+Group
+Pin
+Unpin
+Remove from group
+Create a new group to organize selected tabs.
+Selected tabs are active or already asleep
+No web links to share
+Audio-only mode · tap pill to restore video
+Floating toolbar
+Overlap website content
+Storage
+Delete local files
+Also delete from device storage
+Keep saved files in local memory
+Download options
+Download settings
+Clear finished downloads?
+Clear list
+Remove download?
+Recent download removed · local file kept
+Completed and failed items will be cleared from the list. Saved files stay in local storage.
+They will be removed from the list only. Saved files stay in local storage.
+Deletes the item and local file with no confirmation.
+Removes from the list only; saved file stays in local storage.
+Tap for 1x
+Playback
+Auto fullscreen landscape
+SponsorBlock
+Auto-skip sponsored segments
+Video quality
+Preferred resolution
+Reset per-website quality
+Per-website video qualities reset
+Load .srt / .vtt
+Change .srt / .vtt
+Subtitles loaded
+Unsupported subtitle file
+Sync
+White
+Yellow
+Cyan
+Soft
+Enable SponsorBlock
+Segments skipped
+Time saved
+Auto-skip
+Manual skip
+Seekbar only
+Self-promotion
+Interaction reminder
+Intermission / Intro
+Endcards / Credits
+Preview / Recap
+Filler tangent
+Non-music section
+Show skip toast
+Seekbar segment markers
+Skip once per video
+Skip on YouTube Shorts
+Minimum segment duration
+Add whitelisted channel
+Whitelist channel
+Export settings to file
+Import settings from file
+Copy settings JSON
+Paste & import JSON
+Import SponsorBlock JSON
+SponsorBlock API server
+API server
+Clear segment cache
+Reset skip statistics
+Reset SponsorBlock defaults
+Reset SponsorBlock?
+SponsorBlock settings exported
+SponsorBlock settings imported
+Invalid SponsorBlock JSON
+Invalid SponsorBlock JSON file
+SponsorBlock cache cleared
+SponsorBlock stats reset
+SponsorBlock reset to defaults
+Undo skip
+Best
+Select highest quality available
+Automatic per network
+Queue & speed
+Simultaneous downloads
+Speed limit
+Unlimited
+Wi-Fi only
+Queue downloads until Wi-Fi connects
+Auto-retry on drop
+Reconnect automatically on network drops
+Open downloads folder
+Waiting for Wi-Fi…
+Queued…
+Videos
+Audio
+Images
+Docs
+Archives
+Apps
+Link in clipboard
+SHA-256
+Verify
+Match ✓
+Mismatch ✗
+Already downloaded · saving copy
+SHA-256 verified · Match
+SHA-256 mismatch!
+Read aloud
+Stop reading
+Save offline
+Saved offline
+Print / PDF
+Page zoom
+Custom search engines
+Add custom search engine
+Search engine added
+Link you copied
+Export bookmarks (.html)
+Import bookmarks (.html)
+Clear offline pages
+Bookmark folder
+No offline pages
+Saved to offline reading list
+Offline reading list cleared
+Bookmarks exported (.html)
+Reader mode closed
+Read aloud stopped
+Passwords
+Unlock Passwords
+Vault locked
+Unlock with biometrics
+Weak
+Reused
+Breached
+Password generator
+Regenerate
+No saved passwords yet
+Check compromised passwords
+Offer to save passwords
+Autofill suggestions
+Biometric before autofill
+Android Autofill service
+Reset never-saved sites
+Import passwords (.csv)
+Export passwords (.csv)
+Export unencrypted passwords?
+Check for compromised passwords?
+Save password?
+Update saved password?
+Strong password
+Not now
+Add login
+Edit login
+Strong
+Offline pages
+Offline
+Vault
+Fill from Vault
+Fill
+Generate
+Open site
+Delete all saved passwords
+Delete all saved passwords?
+Password vault cleared
+Tap a login field first, then fill
+Username or email (optional)
+Display
+Feel
+Reduced motion
+Lighter blur and minimal animations
+Search saved logins
+Network-aware loading
+Save mobile data & use offline cache
+Performance
+Smart clean cache
+Run quick benchmark
+Running…
+Device benchmark
+Cache is already clean
+Tab recovered from renderer crash
+Recovered tab after low memory
+Page renderer crashed · Tap Retry to recover
+Tab paused to save memory · Tap Retry to reload
+Compact interface
+Slimmer toolbar and tighter layout
+New tab opens
+Custom
+Site view
+Always Desktop
+Always Mobile
+New tab URL saved
+Download schedule
+Night (12–6 AM)
+Charging only
+Scheduled · 12:00 AM
+Waiting for charger…
+Initializing…
+Assembling video…
+Finalizing MP4…
+Finalizing…
+Extracting audio…
+Merging audio & video…
+Tap values to cycle simultaneous downloads, speed cap, or download schedule.
+Initializing
+Merging
+Finishing
+Verified ✓
+Privacy & DNS services
+Optional encrypted DNS-over-HTTPS resolvers used only when enabled in DNS & security.
+Pull to refresh
+Pull down at top of page to reload
+Swap
+Close split
+Shuffle
+Queue
+Up next
+Downloaded Audio
+Repeat 1
+YouTube Audio
+Loading…
+Blocked background popup download
+Blocked drive-by ad download
+Confirm app package download
+APK download cancelled

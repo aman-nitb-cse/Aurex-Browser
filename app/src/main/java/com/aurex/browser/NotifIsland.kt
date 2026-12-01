@@ -218,7 +218,7 @@ object NotifIsland {
         if (osFamily != OsFamily.HYPEROS || Build.VERSION.SDK_INT < 33) return
         runCatching {
             val pct = progress.coerceIn(0, 100)
-            val hex = String.format("#%06X", accent and 0xFFFFFF)
+            val hex = String.format(java.util.Locale.US, "#%06X", accent and 0xFFFFFF)
             val island = JSONObject().apply {
                 put("islandProperty", 1)
                 put("smallIslandArea", JSONObject().apply {
