@@ -283,7 +283,11 @@ enum class MenuAction(val id: String, val label: String) {
 
     companion object {
         fun byId(id: String): MenuAction? = values().firstOrNull { it.id == id }
-        val defaultPinned = listOf("downloads", "tabs", "newtab", "screenshot", "bookmark", "settings")
+        val defaultPinned = listOf(
+            "newtab", "private", "history",
+            "bookmark", "downloads", "find", "desktop", "darksite",
+            "share", "reader", "split", "screenshot", "add_home", "passwords", "settings"
+        )
     }
 }
 
@@ -654,7 +658,7 @@ try{
      var el=ev.target;
      if(el&&el.nodeType===3)el=el.parentElement;
      var steps=0;
-     while(el&&el.nodeType===1&&steps<20){
+     while(el&&el.nodeType===1&&steps<8){
       steps++;
       var tn=el.tagName;
       if(tn==='CANVAS'||tn==='TEXTAREA'||el.isContentEditable){blk=true;break;}
@@ -663,6 +667,7 @@ try{
       if(role==='slider'||role==='dialog'||(el.getAttribute&&el.getAttribute('aria-modal')==='true')){blk=true;break;}
       if(el!==document.documentElement&&el!==document.body){
        if(el.scrollTop>1&&el.scrollHeight>el.clientHeight+2){blk=true;break;}
+       if(el.clientHeight<=0){el=el.parentElement;continue;}
        var cs=getComputedStyle(el);
        if(cs){
         var ob=cs.overscrollBehaviorY||cs.overscrollBehavior||'';
@@ -3204,7 +3209,7 @@ private const val YT_BACKGROUND_JS = """(function(){
 if(window.__lqBg)return;window.__lqBg=1;
 function keep(){
   try{
-    if(window.__lqNoBg||window.__aurexExplicitUserPause)return;
+    if(window.__aurexBgOff||window.__lqNoBg||window.__aurexExplicitUserPause)return;
     var v=document.querySelector('video.html5-main-video,video');
     if(!v)return;
     if(document.hidden&&v.paused){v.play().catch(function(){});}
@@ -3237,22 +3242,26 @@ var bgT=0;try{new MutationObserver(function(){if(!document.hidden||bgT)return;bg
  */
 private const val AUREX_YT_VISIBILITY_JS = """(function(){
 if(window.__aurexVis)return;window.__aurexVis=1;
+var origH=Object.getOwnPropertyDescriptor(Document.prototype,'hidden');
+var origWH=Object.getOwnPropertyDescriptor(Document.prototype,'webkitHidden');
+var origVS=Object.getOwnPropertyDescriptor(Document.prototype,'visibilityState');
+var origWVS=Object.getOwnPropertyDescriptor(Document.prototype,'webkitVisibilityState');
 try{
 Object.defineProperty(Document.prototype,'hidden',
-{get:function(){return false;},configurable:true,enumerable:true});
+{get:function(){return window.__aurexBgOff?(origH&&origH.get?origH.get.call(this):false):false;},configurable:true,enumerable:true});
 Object.defineProperty(Document.prototype,'webkitHidden',
-{get:function(){return false;},configurable:true,enumerable:true});
+{get:function(){return window.__aurexBgOff?(origWH&&origWH.get?origWH.get.call(this):false):false;},configurable:true,enumerable:true});
 Object.defineProperty(Document.prototype,'visibilityState',
-{get:function(){return 'visible';},configurable:true,enumerable:true});
+{get:function(){return window.__aurexBgOff?(origVS&&origVS.get?origVS.get.call(this):'visible'):'visible';},configurable:true,enumerable:true});
 Object.defineProperty(Document.prototype,'webkitVisibilityState',
-{get:function(){return 'visible';},configurable:true,enumerable:true});
+{get:function(){return window.__aurexBgOff?(origWVS&&origWVS.get?origWVS.get.call(this):'visible'):'visible';},configurable:true,enumerable:true});
 }catch(e){}
 var BLOCKED=['visibilitychange','webkitvisibilitychange','mozvisibilitychange','blur','pagehide'];
 function wrapAddListener(proto){
 var orig=proto.addEventListener;
 if(!orig||orig.__aurexWrapped)return;
 var wrapped=function(type,fn,opts){
-if(BLOCKED.indexOf(type)>=0)return;
+if(!window.__aurexBgOff&&BLOCKED.indexOf(type)>=0)return;
 return orig.call(this,type,fn,opts);
 };
 wrapped.__aurexWrapped=true;
@@ -3261,6 +3270,7 @@ proto.addEventListener=wrapped;
 try{wrapAddListener(Document.prototype);}catch(e){}
 try{wrapAddListener(Window.prototype);}catch(e){}
 function captureBlock(e){
+if(window.__aurexBgOff)return;
 try{e.stopImmediatePropagation();e.preventDefault();}catch(ex){}
 }
 var origDA=EventTarget.prototype.addEventListener;
@@ -3501,8 +3511,8 @@ class BrowserState(private val act: Activity) {
     private val httpsTriedUpgrade = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** Permanently on (the switch was removed): the adult filter always asks for the phone lock before it is turned off. */
     var adultLocked by mutableStateOf(true)
-    /** Switching to a private tab asks for the phone lock (biometric, or PIN / pattern / password). On by default. */
-    var incognitoLock by mutableStateOf(prefs.getBoolean("incognitoLock", true))
+    /** Switching to a private tab asks for the phone lock (biometric, or PIN / pattern / password). Opt-in by default. */
+    var incognitoLock by mutableStateOf(prefs.getBoolean("incognitoLock", false))
     /** True after the phone lock was passed for this private visit; cleared once the person is back on normal tabs. */
     var privateUnlocked by mutableStateOf(false)
     private var privateAuthBusy = false
@@ -3552,6 +3562,8 @@ class BrowserState(private val act: Activity) {
     var textZoom by mutableIntStateOf(prefs.getInt("textZoom", 100))
     var backgroundPlay by mutableStateOf(prefs.getBoolean("backgroundPlay", true))
     var autoPip by mutableStateOf(prefs.getBoolean("autoPip", true))
+    /** Auto PiP (both System PiP & In-App Mini-PiP) is only meaningful while Background playback is enabled. */
+    val effectiveAutoPip: Boolean get() = backgroundPlay && autoPip
     /** Auto-skip YouTube sponsors, intros, outros & self-promos via SponsorBlock (SHA-256 prefix API). */
     var sponsorBlock by mutableStateOf(SponsorBlock.isEnabled(act))
         private set
@@ -3648,12 +3660,12 @@ class BrowserState(private val act: Activity) {
     }
 
     // Swipe controls preferences
-    var swipeTabClose by mutableStateOf(prefs.getBoolean("swipeTabClose", true))
-    var swipeDownloadDelete by mutableStateOf(prefs.getBoolean("swipeDownloadDelete", true))
+    var swipeTabClose by mutableStateOf(prefs.getBoolean("swipeTabClose", false))
+    var swipeDownloadDelete by mutableStateOf(prefs.getBoolean("swipeDownloadDelete", false))
     /** Skip the quality sheet and always download the highest quality. */
     var alwaysBestQuality by mutableStateOf(prefs.getBoolean("dlAlwaysBest", false))
     /** When true, deleting a download from Aurex also deletes the saved file from local device storage. */
-    var deleteLocalFiles by mutableStateOf(prefs.getBoolean("dlDeleteLocalFile", true))
+    var deleteLocalFiles by mutableStateOf(prefs.getBoolean("dlDeleteLocalFile", false))
     var swipeLinkTabSwitch by mutableStateOf(prefs.getBoolean("swipeLinkTabSwitch", true))
     /** Downloads list: swipe a download to the right to delete it (and its file), no confirmation. */
     var swipeDlRightDelete by mutableStateOf(prefs.getBoolean("swipeDlDelete", true))
@@ -3701,6 +3713,7 @@ class BrowserState(private val act: Activity) {
 
     // Right-side menu (width locked to fixed 240dp)
     val menuPinned = mutableStateListOf<String>()
+    private var menuLoaded = false
 
     // Debug-build test hooks (set from MainActivity intent extras only when debuggable).
     /** In-app updates from GitHub Releases (see [Updater]). */
@@ -3794,8 +3807,8 @@ class BrowserState(private val act: Activity) {
     init {
         markLive(this)
         refreshDefaults()
-        loadLibrary()
         loadMenu()
+        loadLibrary()
         loadTabMeta()
         AurexDns.configure(dohMode, dohCustomUrl)
         sitePrivacy.pruneUnusedPermissions(permAutoResetDays)
@@ -3929,16 +3942,27 @@ private val EMPTY_GIF = byteArrayOf(
 
     private fun loadMenu() {
         val raw = prefs.getString("menuPinned", null)
-        val ids = raw?.split(',')?.map { it.trim() }?.filter { MenuAction.byId(it) != null }
-            ?: MenuAction.defaultPinned
+        val userEdited = prefs.getBoolean("menuUserEdited", false)
+        val parsed = raw?.split(',')?.map { it.trim() }?.filter { MenuAction.byId(it) != null }
+        // Auto-seed defaults on fresh install AND auto-heal previously corrupted empty saves from before menuLoaded guard.
+        val ids = when {
+            parsed == null -> MenuAction.defaultPinned
+            parsed.isEmpty() && !userEdited -> MenuAction.defaultPinned
+            else -> parsed
+        }
         menuPinned.clear()
         ids.distinct().forEach { menuPinned.add(it) }
+        menuLoaded = true
+        if (raw == null || (parsed != null && parsed.isEmpty() && !userEdited)) {
+            prefs.edit().putString("menuPinned", menuPinned.joinToString(",")).apply()
+        }
     }
 
     fun isPinned(action: MenuAction): Boolean = action.id in menuPinned
 
     fun togglePinned(action: MenuAction) {
         if (action.id in menuPinned) menuPinned.remove(action.id) else menuPinned.add(action.id)
+        prefs.edit().putBoolean("menuUserEdited", true).apply()
         save()
     }
 
@@ -3949,12 +3973,20 @@ private val EMPTY_GIF = byteArrayOf(
         if (i == j) return
         val id = menuPinned.removeAt(i)
         menuPinned.add(j, id)
+        prefs.edit().putBoolean("menuUserEdited", true).apply()
+        save()
+    }
+
+    fun showAllMenu() {
+        MenuAction.values().forEach { if (!isPinned(it)) menuPinned.add(it.id) }
+        prefs.edit().putBoolean("menuUserEdited", true).apply()
         save()
     }
 
     fun resetMenu() {
         menuPinned.clear()
         MenuAction.defaultPinned.forEach { menuPinned.add(it) }
+        prefs.edit().putBoolean("menuUserEdited", false).apply()
         save()
     }
 
@@ -4073,7 +4105,6 @@ private val EMPTY_GIF = byteArrayOf(
             .putInt("toolbarTop", toolbarTop)
             .putString("toolbarItems", toolbarItems.joinToString(","))
             .putInt("toolbarLeft", toolbarLeft.coerceIn(0, minOf(toolbarItems.size, TOOLBAR_TOP_CAP)))
-            .putString("menuPinned", menuPinned.joinToString(","))
             .putBoolean("desktop", desktop).putBoolean("js", jsEnabled)
             .putBoolean("noimg", blockImages).putInt("engine", engine)
             .putBoolean("autoplay", autoplay)
@@ -4095,6 +4126,9 @@ private val EMPTY_GIF = byteArrayOf(
             .putInt("autoCloseTabsDays", autoCloseTabsDays)
             .putFloat("splitRatio", splitRatio.coerceIn(0.25f, 0.75f))
             .putFloat("miniPipWidthFrac", miniPipWidthFrac.coerceIn(0f, 1f))
+        if (menuLoaded) {
+            ed.putString("menuPinned", menuPinned.joinToString(","))
+        }
         if (bookmarksDirty && libraryLoaded) {
             bookmarksDirty = false
             ed.putString("bookmarks", encodeBookmarks(bookmarks))
@@ -4711,6 +4745,79 @@ private val EMPTY_GIF = byteArrayOf(
      * Keeps ONLY the active tab (and any actively playing media tab) at foreground renderer priority;
      * pauses idle background tabs so JS timers & animations never drain CPU/battery on low-end phones.
      */
+    @Volatile private var appInBackground = false
+
+    /** Applies the Background Playback toggle immediately across all open tabs without requiring reload. */
+    fun updateBackgroundPlay(enabled: Boolean) {
+        backgroundPlay = enabled
+        save()
+        val bgOffFlag = if (enabled) "false" else "true"
+        val cur = tabs.getOrNull(current)
+        val splitSec = splitSecondaryTab
+        if (!enabled && miniPipTabId >= 0) {
+            exitMiniPip(returnToTab = false, pauseVideo = true)
+        }
+        tabs.forEach { t ->
+            val w = t.web ?: return@forEach
+            val aw = w as? AurexWebView
+            val inVisiblePip = pipMode && t === cur
+            val visibleNow = (t === cur) || (t === splitSec) || inVisiblePip
+            runCatching {
+                w.evaluateJavascript(
+                    "(function(){try{window.__aurexBgOff=$bgOffFlag;" +
+                        (if (!enabled) "window.__aurexBgTransitionUntil=0;" else "window.__lqNoBg=false;") +
+                        "}catch(e){}})()",
+                    null
+                )
+            }
+            if (!enabled) {
+                if (!inVisiblePip) aw?.backgroundMediaActive = false
+                if (!visibleNow && (t.videoPlaying || t.audioPlaying || aw?.isMediaPlaying == true)) {
+                    pauseTabMedia(t)
+                }
+            } else {
+                if (t.videoPlaying || t.audioPlaying) aw?.backgroundMediaActive = true
+                val u = t.url
+                if (u.contains("youtube.com") || u.contains("youtu.be") || u.contains("youtube-nocookie.com")) {
+                    runCatching {
+                        w.evaluateJavascript(YT_BACKGROUND_JS, null)
+                        w.evaluateJavascript(AUREX_YT_VISIBILITY_JS, null)
+                    }
+                }
+            }
+        }
+        if (!enabled) {
+            BrowserMediaService.live?.dismissNow()
+        }
+        syncTabActivity()
+    }
+
+    /** Called from MainActivity.onResume(): restores foreground WebView state & clears background pause latch. */
+    fun onAppForegrounded() {
+        appInBackground = false
+        tabs.getOrNull(current)?.web?.evaluateJavascript(
+            "(function(){try{window.__lqNoBg=false;window.__aurexBgOff=${!backgroundPlay};}catch(e){}})()",
+            null
+        )
+        syncTabActivity()
+    }
+
+    /** Called from MainActivity.onUserLeaveHint() when neither PiP nor Background Playback is enabled. */
+    fun pauseActiveMediaForBackground() {
+        if (backgroundPlay || pipMode || pipEntering) return
+        tabs.forEach { t ->
+            val aw = t.web as? AurexWebView
+            if (t.videoPlaying || t.audioPlaying || aw?.backgroundMediaActive == true || aw?.isMediaPlaying == true) {
+                pauseTabMedia(t)
+            }
+        }
+        if (miniPipTabId >= 0) {
+            miniPipPlaying = false
+            miniPipBuffering = false
+        }
+        BrowserMediaService.live?.dismissNow()
+    }
+
     fun syncTabActivity() {
         val active = tabs.getOrNull(current)
         val now = System.currentTimeMillis()
@@ -4719,8 +4826,11 @@ private val EMPTY_GIF = byteArrayOf(
             val w = t.web ?: return@forEach
             val splitSec = splitSecondaryTab
             val miniPip = miniPipTab
-            val keepAwake = (t === active) || (t === splitSec) || (t === miniPip) || t.videoPlaying || t.videoPaused || t.audioPlaying || t.audioPaused || (t === mediaTab) ||
-                ((w as? AurexWebView)?.backgroundMediaActive == true)
+            val bgMediaKept = backgroundPlay && (
+                t.videoPlaying || t.videoPaused || t.audioPlaying || t.audioPaused ||
+                (t === mediaTab) || ((w as? AurexWebView)?.backgroundMediaActive == true)
+            )
+            val keepAwake = (t === active) || (t === splitSec) || (t === miniPip) || bgMediaKept
             runCatching {
                 if (keepAwake) {
                     w.onResume()
@@ -4737,20 +4847,46 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
-    /** Called from MainActivity.onStop(): pauses all non-media WebViews so backgrounded tabs never heat the phone. */
+    /** Called from MainActivity.onStop(): pauses all non-media WebViews AND halts media when Background Playback is OFF. */
     fun onAppBackgrounded(keepMedia: Boolean) {
+        appInBackground = true
+        if (!keepMedia) {
+            if (miniPipTabId >= 0) {
+                miniPipPlaying = false
+                miniPipBuffering = false
+            }
+            BrowserMediaService.live?.dismissNow()
+        }
         tabs.forEach { t ->
             val w = t.web ?: return@forEach
-            val isPipOwner = ((pipMode || pipEntering) && t === tabs.getOrNull(current)) || (t.id == miniPipTabId)
+            val aw = w as? AurexWebView
+            val isSysPipOwner = (pipMode || pipEntering) && t === tabs.getOrNull(current)
             val activeMedia = keepMedia && (
-                isPipOwner || t.videoPlaying || t.audioPlaying || (t === mediaTab && backgroundPlay) ||
-                (w as? AurexWebView)?.backgroundMediaActive == true
+                isSysPipOwner ||
+                (backgroundPlay && (t.videoPlaying || t.audioPlaying || t === mediaTab || t.id == miniPipTabId || aw?.backgroundMediaActive == true)) ||
+                (!backgroundPlay && isSysPipOwner)
             )
             if (!activeMedia) {
-                runCatching {
-                    w.onPause()
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                val hadMedia = t.videoPlaying || t.audioPlaying || aw?.backgroundMediaActive == true || aw?.isMediaPlaying == true
+                if (hadMedia) {
+                    pauseTabMedia(t)
+                    // Give Chromium's renderer IPC ~120ms to execute video.pause() cleanly before suspending JS timers!
+                    w.postDelayed({
+                        if (appInBackground && t.web === w) {
+                            runCatching {
+                                w.onPause()
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                                }
+                            }
+                        }
+                    }, 120L)
+                } else {
+                    runCatching {
+                        w.onPause()
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                        }
                     }
                 }
             }
@@ -5461,9 +5597,9 @@ private val EMPTY_GIF = byteArrayOf(
      *  - Audio playing -> Audio Pill (Spotify, SoundCloud, JioSaavn, etc.; requires `backgroundPlay` + >= 0.6s stable playback)
      */
     fun canAutoMiniPip(t: Tab?): Boolean {
-        if (t == null || pipMode || inlinePlayer || splitActive) return false
+        if (!backgroundPlay || t == null || pipMode || inlinePlayer || splitActive) return false
         val now = System.currentTimeMillis()
-        if (autoPip && isVideoPlayingTab(t) && (t.videoAudible || YtDlpEngine.isQualitySite(t.url))) {
+        if (effectiveAutoPip && isVideoPlayingTab(t) && (t.videoAudible || YtDlpEngine.isQualitySite(t.url))) {
             if (now < pipTrustUntil) return true
             val stableSince = t.videoPlayingStableSince
             val playedFor = if (stableSince > 0L) now - stableSince else -1L
@@ -5504,6 +5640,12 @@ private val EMPTY_GIF = byteArrayOf(
         if (fromTab == null || fromTab.id == toTab?.id) return
         if (canAutoMiniPip(fromTab)) {
             enterMiniPip(fromTab)
+        } else if (!backgroundPlay) {
+            val aw = fromTab.web as? AurexWebView
+            if (fromTab.videoPlaying || fromTab.audioPlaying || aw?.backgroundMediaActive == true || aw?.isMediaPlaying == true) {
+                pauseTabMedia(fromTab)
+                if (mediaTab === fromTab) BrowserMediaService.live?.dismissNow()
+            }
         }
     }
 
@@ -5521,6 +5663,7 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     fun enterMiniPip(tab: Tab) {
+        if (!backgroundPlay) return
         val hasVid = isVideoPlayingTab(tab)
         val hasAud = !hasVid && isAudioPlayingTab(tab)
         if (!hasVid && !hasAud) return
@@ -5609,7 +5752,7 @@ private val EMPTY_GIF = byteArrayOf(
         }
         runCatching {
             w?.evaluateJavascript(
-                "(function(){try{window.__aurexBgTransitionUntil=0;window.__aurexExplicitUserPause=true;window.__lqNoBg=true;setTimeout(function(){window.__lqNoBg=false},4000);var p=window.__lqPip;if(p){p.pause&&p.pause();p.exitAudio&&p.exitAudio(true);}var ms=document.querySelectorAll('video,audio');for(var i=0;i<ms.length;i++){try{if(!ms[i].paused)ms[i].pause();}catch(e){}}}catch(e){}})()",
+                "(function(){try{window.__aurexBgTransitionUntil=0;window.__aurexExplicitUserPause=true;window.__lqNoBg=true;var p=window.__lqPip;if(p){p.pause&&p.pause();p.exitAudio&&p.exitAudio(true);}var mp=document.getElementById('movie_player');if(mp&&typeof mp.pauseVideo==='function'){try{mp.pauseVideo();}catch(e){}}var ms=document.querySelectorAll('video,audio');for(var i=0;i<ms.length;i++){try{if(!ms[i].paused)ms[i].pause();}catch(e){}}}catch(e){}})()",
                 null
             )
         }
@@ -5881,6 +6024,7 @@ private val EMPTY_GIF = byteArrayOf(
 
     /** Instant Audio-Only mode (exact System PiP Audio-Only logic: video hidden, audio keeps playing cleanly). */
     fun miniPipEnterAudioOnly() {
+        if (!backgroundPlay) return
         val t = miniPipTab ?: return
         val w = t.web ?: return
         val aw = w as? AurexWebView
@@ -7302,7 +7446,7 @@ private val EMPTY_GIF = byteArrayOf(
         adblock = true; popupBlock = true; httpsOnly = false; fingerprintShield = true; gpcEnabled = true
         dohMode = 0; dohCustomUrl = ""; AurexDns.configure(0, "")
         clearOnExitHistory = false; clearOnExitCookies = false; clearOnExitCache = false; permAutoResetDays = 30
-        dnt = true; thirdPartyCookies = false
+        dnt = true; thirdPartyCookies = false; incognitoLock = false
         accent = 0xFF0A84FF.toInt()
         glass = 0.86f; haptics = true; hapticLevel = 3; Haptics.applyIntensity(3)
         reducedMotion = false; PerfTier.applyReducedMotion(false)
@@ -7318,7 +7462,7 @@ private val EMPTY_GIF = byteArrayOf(
         toolbarRows = 0; toolbarItems = DEFAULT_TOOLBAR_ITEMS.split(','); toolbarLeft = 0; toolbarTop = -1
         tabViewMode = 0; autoCloseTabsDays = 0; splitRatio = 0.5f; miniPipWidthFrac = 0f; closeSplitScreen(); exitMiniPip(returnToTab = false, pauseVideo = true)
         mediaPlayerEnabled = true
-        alwaysBestQuality = false; swipeTabClose = true; swipeDownloadDelete = true; swipeLinkTabSwitch = true; deleteLocalFiles = true; DlPrefs.reset(act); downloads.onSettingsChanged()
+        alwaysBestQuality = false; swipeTabClose = false; swipeDownloadDelete = false; swipeLinkTabSwitch = true; deleteLocalFiles = false; DlPrefs.reset(act); downloads.onSettingsChanged()
         swipeDlRightDelete = true; swipeDlLeftShare = true; swipeTabCardClose = true; swipeLibraryActions = true; swipeEdgeBack = true; pullToRefresh = true
         holdTabsNewTab = true; holdMenuSettings = true; holdBookmarkList = true; holdNewTabPrivate = true; tabsBottom = false; quickTabCards = false; keepBackPageLoaded = true; StartWallpaper.clear(act)
         resetMenu()
@@ -8132,14 +8276,19 @@ private val EMPTY_GIF = byteArrayOf(
         // swipe up always hides it, swipe down brings it back (so a short page can never trap a hidden bar).
         // The listener only watches (returns false), the page still gets every touch.
         val dmDensity = act.resources.displayMetrics.density.coerceAtLeast(1f)
-        val swipeDistance = (40f * dmDensity).coerceAtLeast(android.view.ViewConfiguration.get(act).scaledTouchSlop * 3.2f)
-        val hideThreshPx = (48f * dmDensity).toInt().coerceAtLeast(48)
-        val showThreshPx = (32f * dmDensity).toInt().coerceAtLeast(32)
-        val minHideScrollY = (64f * dmDensity).toInt().coerceAtLeast(64)
-        val topRevealY = (8f * dmDensity).toInt().coerceAtLeast(8)
-        val minFlingStepPx = (6f * dmDensity).toInt().coerceAtLeast(6)
+        val swipeDistance = (34f * dmDensity).coerceAtLeast(android.view.ViewConfiguration.get(act).scaledTouchSlop * 2.6f)
+        val hideThreshPx = (36f * dmDensity).toInt().coerceAtLeast(36)
+        val showThreshPx = (24f * dmDensity).toInt().coerceAtLeast(24)
+        val minHideScrollY = (44f * dmDensity).toInt().coerceAtLeast(44)
+        val topRevealY = (10f * dmDensity).toInt().coerceAtLeast(10)
+        val minFlingStepPx = (5f * dmDensity).toInt().coerceAtLeast(5)
         var swipeX = 0f
         var swipeY = 0f
+        var touchAnchorX = 0f
+        var touchAnchorY = 0f
+        var lastTouchRawY = 0f
+        var downScrollY = 0
+        var swipeDirSign = 0
         var swipeDone = true
         var isFingerDown = false
         var scrollAccum = 0
@@ -8178,6 +8327,10 @@ private val EMPTY_GIF = byteArrayOf(
                     tab.lastTouchY = ev.y
                     tab.lastTouchViewH = v.height.toFloat()
                     swipeX = ev.rawX; swipeY = ev.rawY
+                    touchAnchorX = ev.rawX; touchAnchorY = ev.rawY
+                    lastTouchRawY = ev.rawY
+                    downScrollY = v.scrollY
+                    swipeDirSign = 0
                     swipeDone = false
                     isFingerDown = true
                     scrollAccum = 0
@@ -8285,26 +8438,38 @@ private val EMPTY_GIF = byteArrayOf(
                             }
                         }
                     }
-                    if (!swipeDone) {
-                        val dx = ev.rawX - swipeX
-                        val dy = ev.rawY - swipeY
-                        if (abs(dy) >= swipeDistance && abs(dy) > abs(dx) * 1.45f) {
-                            swipeDone = true
-                            val canAutoHide = autoHide && overlayToolbar
-                            // Fallback strictly for inner-CSS-scroll SPAs (Gemini, ChatGPT) & short non-scrolling pages;
-                            // native scrollable pages are driven solely by onScrollChangeListener so touch & scroll never fight.
-                            if (!scrolledInTouch && canAutoHide && !toolbarLocked && !tab.isHome && fullscreen == null && !inlinePlayer) {
-                                val dir = if (dy < 0f) 1 else -1
-                                val canNativeScroll = v.canScrollVertically(dir)
-                                val nowMs = android.os.SystemClock.uptimeMillis()
-                                if ((!canNativeScroll || (!barVisible && dy > 0f)) && nowMs - barToggledAt >= 260L) {
-                                    val next = dy > 0f
-                                    if (barVisible != next) {
-                                        barToggledAt = nowMs
-                                        barVisible = next
-                                        scrollAccum = 0
-                                    }
+                    if (!swipeDone && ev.pointerCount == 1) {
+                        val stepY = ev.rawY - lastTouchRawY
+                        lastTouchRawY = ev.rawY
+                        val curSign = if (stepY < -1.5f) -1 else if (stepY > 1.5f) 1 else swipeDirSign
+                        if (curSign != 0 && swipeDirSign != 0 && curSign != swipeDirSign) {
+                            // Finger reversed direction mid-gesture: re-anchor so scrolling down then up works in one motion!
+                            touchAnchorX = ev.rawX
+                            touchAnchorY = ev.rawY
+                            downScrollY = v.scrollY
+                        }
+                        swipeDirSign = curSign
+                        val dx = ev.rawX - touchAnchorX
+                        val dy = ev.rawY - touchAnchorY
+                        val canAutoHide = autoHide && overlayToolbar
+                        // Universal inner-CSS-scroll & short-page fallback (Bing, DuckDuckGo, Brave, Startpage,
+                        // Perplexity, Google AI Overview, ChatGPT): fires whenever finger moved >= swipeDistance
+                        // vertically while root WebView.scrollY stayed flat (meaning an inner CSS container is scrolling!).
+                        if (canAutoHide && !toolbarLocked && !tab.isHome && fullscreen == null && !inlinePlayer &&
+                            abs(dy) >= swipeDistance && abs(dy) > abs(dx) * 1.35f
+                        ) {
+                            val nativeMoved = scrolledInTouch || abs(v.scrollY - downScrollY) >= 6
+                            val next = dy > 0f
+                            val nowMs = android.os.SystemClock.uptimeMillis()
+                            if ((!nativeMoved || (!barVisible && next)) && nowMs - barToggledAt >= 180L) {
+                                if (barVisible != next) {
+                                    barToggledAt = nowMs
+                                    barVisible = next
+                                    scrollAccum = 0
                                 }
+                                touchAnchorX = ev.rawX
+                                touchAnchorY = ev.rawY
+                                downScrollY = v.scrollY
                             }
                         }
                     }
@@ -8314,10 +8479,10 @@ private val EMPTY_GIF = byteArrayOf(
         }
         setOnScrollChangeListener { _, _, y, _, oldY ->
             val nowMs = android.os.SystemClock.uptimeMillis()
-            // Ignore synthetic Chromium scroll-clamp events right after layout / viewport changes
-            if (nowMs - lastResizeAt < 300L) return@setOnScrollChangeListener
             val dy = y - oldY
             if (dy == 0) return@setOnScrollChangeListener
+            // Ignore only tiny synthetic scroll-clamp jitter right after viewport resize (never block real user scrolling!)
+            if (nowMs - lastResizeAt < 160L && !isFingerDown && abs(dy) < 16) return@setOnScrollChangeListener
             if (y > 0 || oldY > 0 || abs(dy) >= 4) lastNonTopScrollAt = nowMs
             if (abs(dy) >= 4) scrolledInTouch = true
             val canAutoHide = autoHide && overlayToolbar
@@ -8327,7 +8492,7 @@ private val EMPTY_GIF = byteArrayOf(
             if (dy > 0) {
                 if (scrollAccum < 0) scrollAccum = 0
                 scrollAccum = (scrollAccum + dy).coerceAtMost(hideThreshPx * 4)
-                if (barVisible && scrollAccum >= hideThreshPx && y > minHideScrollY && nowMs - barToggledAt >= 260L) {
+                if (barVisible && scrollAccum >= hideThreshPx && y > minHideScrollY && nowMs - barToggledAt >= 180L) {
                     barToggledAt = nowMs
                     barVisible = false
                     scrollAccum = 0
@@ -8335,7 +8500,7 @@ private val EMPTY_GIF = byteArrayOf(
             } else {
                 if (scrollAccum > 0) scrollAccum = 0
                 scrollAccum = (scrollAccum + dy).coerceAtLeast(-showThreshPx * 4)
-                if (!barVisible && (scrollAccum <= -showThreshPx || y <= topRevealY) && nowMs - barToggledAt >= 260L) {
+                if (!barVisible && (scrollAccum <= -showThreshPx || y <= topRevealY) && nowMs - barToggledAt >= 180L) {
                     barToggledAt = nowMs
                     barVisible = true
                     scrollAccum = 0
@@ -8762,6 +8927,7 @@ private val EMPTY_GIF = byteArrayOf(
                     val nextBase = url.substringBefore('#')
                     tab.url = url
                     if (prevBase.isNotEmpty() && prevBase != nextBase) {
+                        barVisible = true
                         tab.activeMedia = null
                         tab.ptrDomBlocked = false
                         tab.hasGoogleVideo = false
@@ -10090,11 +10256,13 @@ private val EMPTY_GIF = byteArrayOf(
         runCatching { act.startService(mediaIntent(tab, true)) }
     }
 
-    fun startMediaService(tab: Tab? = null) {
+    fun startMediaService(tab: Tab? = null, force: Boolean = false) {
+        val target = tab ?: tabs.getOrNull(current)
+        if (!force && !backgroundPlay && !pipMode && !pipEntering && target?.id != miniPipTabId) return
         runCatching {
-            mediaTab = tab ?: tabs.getOrNull(current)
+            mediaTab = target
             MediaNotif.start(act.applicationContext) { mediaWeb() }
-            val intent = mediaIntent(tab ?: tabs.getOrNull(current), true)
+            val intent = mediaIntent(target, true)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 act.startForegroundService(intent)
             } else {

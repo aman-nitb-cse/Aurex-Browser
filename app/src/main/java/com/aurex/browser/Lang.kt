@@ -309,7 +309,7 @@ object AppLang {
             activeGlossary = if (code == "en") emptyMap() else loadGlossary(code)
             cache = if (code == "en") emptyMap() else loadCache(code)
             applyWebLocale()
-            // Upgrade pack quietly whenever new strings arrive OR the translation schema improved (e.g. v3.1.0 fixes!)
+            // Upgrade pack quietly whenever new strings arrive OR the translation schema improved (e.g. v3.1.1 fixes!)
             val schemaOutdated = p.getInt(P_SCHEMA + code, 0) < PACK_SCHEMA
             if (code != "en" && (schemaOutdated || p.getInt(P_READY + code, 0) != order.size)) {
                 val run = newRun(code)

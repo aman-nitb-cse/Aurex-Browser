@@ -130,47 +130,47 @@ object Haptics {
             return runCatching {
                 val c = VibrationEffect.startComposition()
                 when (kind) {
-                    // Whisper-light micro-contact on drag start / subtle ticks
-                    Hx.PRESS -> c.addPrimitive(lowTickId, clampAmp(0.66f * scale))
-                    Hx.TICK -> c.addPrimitive(tickId, clampAmp(0.84f * scale))
-                    // Crisp, clean single mechanical click for taps & rows
-                    Hx.TAP -> c.addPrimitive(clickId, clampAmp(0.94f * scale))
+                    // Crisp micro-contact on drag start / subtle ticks
+                    Hx.PRESS -> c.addPrimitive(lowTickId, clampAmp(0.78f * scale))
+                    Hx.TICK -> c.addPrimitive(tickId, clampAmp(0.94f * scale))
+                    // Strong, punchy single mechanical click for taps & rows
+                    Hx.TAP -> c.addPrimitive(clickId, clampAmp(1.00f * scale))
                     // Distinct physical switch latch: crisp rise into solid snap
                     Hx.TOGGLE_ON -> {
-                        c.addPrimitive(lowTickId, clampAmp(0.50f * scale))
+                        c.addPrimitive(lowTickId, clampAmp(0.64f * scale))
                         c.addPrimitive(clickId, clampAmp(1.00f * scale), 18)
                     }
-                    // Damped switch release: firm click settling into soft micro-tick
+                    // Damped switch release: firm click settling into crisp micro-tick
                     Hx.TOGGLE_OFF -> {
-                        c.addPrimitive(clickId, clampAmp(0.76f * scale))
-                        c.addPrimitive(lowTickId, clampAmp(0.42f * scale), 16)
+                        c.addPrimitive(clickId, clampAmp(0.90f * scale))
+                        c.addPrimitive(lowTickId, clampAmp(0.56f * scale), 16)
                     }
-                    // Airy bloom matching spring window reveal
+                    // Crisp bloom matching spring window reveal
                     Hx.WINDOW_OPEN -> {
-                        c.addPrimitive(lowTickId, clampAmp(0.46f * scale))
-                        c.addPrimitive(clickId, clampAmp(0.88f * scale), 20)
+                        c.addPrimitive(lowTickId, clampAmp(0.62f * scale))
+                        c.addPrimitive(clickId, clampAmp(1.00f * scale), 20)
                     }
-                    // Grounded soft settle on sheet/panel close
-                    Hx.WINDOW_CLOSE -> c.addPrimitive(thudId, clampAmp(0.56f * scale))
+                    // Grounded tactile settle on sheet/panel close
+                    Hx.WINDOW_CLOSE -> c.addPrimitive(thudId, clampAmp(0.76f * scale))
                     // Firm pickup & grounded drop for card drag-to-reorder
-                    Hx.DRAG_START -> c.addPrimitive(clickId, clampAmp(0.96f * scale))
-                    Hx.DRAG_END -> c.addPrimitive(thudId, clampAmp(0.74f * scale))
+                    Hx.DRAG_START -> c.addPrimitive(clickId, clampAmp(1.00f * scale))
+                    Hx.DRAG_END -> c.addPrimitive(thudId, clampAmp(0.88f * scale))
                     // Razor-sharp detent crossing (swipe-to-delete, slider endpoints, pull-to-dismiss)
                     Hx.THRESHOLD -> c.addPrimitive(clickId, clampAmp(1.00f * scale))
                     // Deep long-press confirmation
                     Hx.HOLD -> {
-                        c.addPrimitive(thudId, clampAmp(0.86f * scale))
-                        c.addPrimitive(clickId, clampAmp(0.96f * scale), 52)
+                        c.addPrimitive(thudId, clampAmp(0.98f * scale))
+                        c.addPrimitive(clickId, clampAmp(1.00f * scale), 50)
                     }
                     // Ascending positive double-cadence (download done, save, verify match)
                     Hx.SUCCESS -> {
-                        c.addPrimitive(tickId, clampAmp(0.72f * scale))
-                        c.addPrimitive(clickId, clampAmp(1.00f * scale), 52)
+                        c.addPrimitive(tickId, clampAmp(0.86f * scale))
+                        c.addPrimitive(clickId, clampAmp(1.00f * scale), 50)
                     }
                     // Grounded warning double-pulse (destructive confirm, delete)
                     Hx.WARN -> {
-                        c.addPrimitive(clickId, clampAmp(0.94f * scale))
-                        c.addPrimitive(thudId, clampAmp(0.84f * scale), 50)
+                        c.addPrimitive(clickId, clampAmp(1.00f * scale))
+                        c.addPrimitive(thudId, clampAmp(0.94f * scale), 48)
                     }
                     // Distinct triple-staccato rejection cadence
                     Hx.ERROR -> {

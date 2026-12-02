@@ -385,6 +385,9 @@ fun MainScreen(s: BrowserState) {
         }
     }
 
+    androidx.compose.runtime.SideEffect {
+        pageBackdrop.allowScrollSnapshots = s.barVisible || editing || quickTabs || menu || s.toolbarLocked
+    }
     androidx.compose.runtime.CompositionLocalProvider(
         LocalGlassBackdrop provides pageBackdrop
     ) {
@@ -1546,7 +1549,7 @@ private fun BrowserChrome(
         if (PerfTier.low) tween(110) else spring(dampingRatio = 0.84f, stiffness = 540f),
         label = "chromeVisibility"
     )
-    val showFullBar by remember { derivedStateOf { visibleAnimState.value > 0.01f } }
+    val barInteractive = !hidden || editing
 
     fun submit() {
         if (field.text.isNotBlank()) s.load(tab, field.text)
@@ -1554,8 +1557,10 @@ private fun BrowserChrome(
         keyboard?.hide()
     }
 
+    // Keep ToolbarBar composed in the tree and slide/fade purely on GPU (zero composition jank on scroll hide/show!)
+    androidx.compose.runtime.CompositionLocalProvider(LocalWindowInteractive provides barInteractive) {
     Box(Modifier.fillMaxWidth(), contentAlignment = if (s.barTop) Alignment.TopCenter else Alignment.BottomCenter) {
-        if (showFullBar || editing) Box(
+        Box(
             Modifier
                 .widthIn(max = 780.dp)
                 .fillMaxWidth()
@@ -1690,6 +1695,7 @@ private fun BrowserChrome(
                 }
             }
         }
+    }
     }
 }
 

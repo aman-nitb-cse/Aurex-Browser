@@ -142,8 +142,8 @@ private class SBuilder {
 
     fun info(title: String, value: String) = row(INSET, "$title $value") { SRow(title, value = value) }
 
-    fun sw(title: String, checked: Boolean, sub: String? = null, onChange: (Boolean) -> Unit) =
-        row(INSET, title + " " + sub.orEmpty()) { SSwitch(title, checked, onChange, sub) }
+    fun sw(title: String, checked: Boolean, sub: String? = null, enabled: Boolean = true, onChange: (Boolean) -> Unit) =
+        row(INSET, title + " " + sub.orEmpty()) { SSwitch(title, checked, onChange, sub, enabled) }
 
     fun seg(title: String, options: List<String>, selected: Int, onSelect: (Int) -> Unit) =
         row(INSET, title + " " + options.joinToString(" ")) { SSeg(title, options, selected, onSelect) }
@@ -298,11 +298,15 @@ private fun SRow(
 }
 
 @Composable
-private fun SSwitch(title: String, checked: Boolean, onChange: (Boolean) -> Unit, sub: String? = null) {
+private fun SSwitch(title: String, checked: Boolean, onChange: (Boolean) -> Unit, sub: String? = null, enabled: Boolean = true) {
     Row(
         Modifier
             .fillMaxWidth()
-            .clickableHaptic(kind = if (checked) Hx.TOGGLE_OFF else Hx.TOGGLE_ON) { onChange(!checked) }
+            .then(
+                if (enabled) Modifier.clickableHaptic(kind = if (checked) Hx.TOGGLE_OFF else Hx.TOGGLE_ON) { onChange(!checked) }
+                else Modifier
+            )
+            .graphicsLayer { if (!enabled) alpha = 0.44f }
             .heightIn(min = 46.dp)
             .padding(horizontal = 16.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -1671,10 +1675,7 @@ private fun MenuSettings(s: BrowserState) {
 
         SGroup {
             if (rest.isNotEmpty()) {
-                act("Show all") {
-                    MenuAction.values().forEach { if (!s.isPinned(it)) s.menuPinned.add(it.id) }
-                    s.save()
-                }
+                act("Show all") { s.showAllMenu() }
             }
             act("Reset to default") { s.resetMenu() }
         }
@@ -1718,9 +1719,14 @@ private fun MediaSettings(s: BrowserState) {
                 s.mediaFab = it; s.save()
             }
             sw("Background playback", s.backgroundPlay) {
-                s.backgroundPlay = it; s.save()
+                s.updateBackgroundPlay(it)
             }
-            sw("Auto picture-in-picture", s.autoPip) {
+            sw(
+                "Auto picture-in-picture",
+                checked = s.effectiveAutoPip,
+                sub = if (s.backgroundPlay) null else "Requires Background playback",
+                enabled = s.backgroundPlay
+            ) {
                 s.autoPip = it; s.save()
             }
             sw("Auto fullscreen landscape", s.autoLandscape) {

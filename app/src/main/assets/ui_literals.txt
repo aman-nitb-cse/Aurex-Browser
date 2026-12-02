@@ -1289,3 +1289,7 @@ Web App
 Whitelisted 
 Zero out skipped segments & saved time
 · Sleeping
+Requires Background playback
+Turn on Background playback to use Picture-in-Picture
+Fill (Stretch)
+Aspect mode

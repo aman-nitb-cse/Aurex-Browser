@@ -119,11 +119,11 @@ class MainActivity : ComponentActivity() {
      * next app launch bring the picture back (see onResume).
      */
     private fun enterAudioMode() {
-        if (!::state.isInitialized) return
+        if (!::state.isInitialized || !state.backgroundPlay) return
         audioMode = true
         state.allowMediaResume()
         aurexWeb()?.let { it.backgroundMediaActive = true; it.pipLowPower = true; it.armBackgroundTransition() }
-        state.startMediaService()
+        state.startMediaService(force = true)
         moveTaskToBack(true)
         val dv = window?.decorView
         // Some launchers keep the PiP window after moveTaskToBack: send the task home as a fallback.
@@ -146,10 +146,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopForPipClose() {
-        state.tabs.getOrNull(state.current)?.web?.evaluateJavascript(
-            "window.__lqNoBg=true;setTimeout(function(){window.__lqNoBg=false},6000)", null
+        val cur = state.tabs.getOrNull(state.current)
+        (cur?.web as? AurexWebView)?.backgroundMediaActive = false
+        cur?.web?.evaluateJavascript(
+            "window.__aurexBgTransitionUntil=0;window.__aurexExplicitUserPause=true;window.__lqNoBg=true;setTimeout(function(){window.__lqNoBg=false},6000)", null
         )
         state.pipCommand("pause()")
+        if (!state.backgroundPlay) BrowserMediaService.live?.dismissNow()
     }
 
     override fun startActivity(intent: Intent?, options: Bundle?) {
@@ -240,7 +243,7 @@ class MainActivity : ComponentActivity() {
                 val vw        = pipTab?.videoWidth    ?: 0
                 val vh        = pipTab?.videoHeight   ?: 0
                 val inlineOn  = state.inlinePlayer
-                LaunchedEffect(vPlaying, vPaused, vw, vh, state.autoPip, state.current, state.miniPipTabId, state.miniPipAudioOnly, inlineOn, state.toolbarLocked) {
+                LaunchedEffect(vPlaying, vPaused, vw, vh, state.backgroundPlay, state.autoPip, state.current, state.miniPipTabId, state.miniPipAudioOnly, inlineOn, state.toolbarLocked) {
                     updatePipParams()
                     // Auto PiP arms itself once the video has played stably for AUTO_PIP_STABLE_MS
                     // (ads / previews never qualify), so the system flag is refreshed right after.
@@ -393,6 +396,10 @@ class MainActivity : ComponentActivity() {
     fun enterBrowserPip(): Boolean {
         if (Build.VERSION.SDK_INT < 26) return false
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        if (!state.backgroundPlay) {
+            state.notify("Turn on Background playback to use Picture-in-Picture")
+            return false
+        }
         val mini = state.miniPipTab
         if (!state.inlinePlayer && state.tabs.getOrNull(state.current)?.videoPlaying != true &&
             mini != null && !state.miniPipAudioOnly && state.miniPipHasVideo &&
@@ -460,11 +467,12 @@ class MainActivity : ComponentActivity() {
         // front of the page: that must NOT block PiP. MainScreen closes all of them the moment PiP starts
         // (pipEntering / pipMode), so the window shows the video and coming back lands on the video page.
         // The built-in player owns the video (the user chose to watch it): no ad / preview filtering, ready at once.
-        if (state.inlinePlayer) return state.autoPip && tab.videoPlaying
+        if (!state.effectiveAutoPip) return false
+        if (state.inlinePlayer) return tab.videoPlaying
         if (isPureAudioSite(tab.url)) return false
         val stableSince = tab.videoPlayingStableSince
         val stableEnough = stableSince > 0L && System.currentTimeMillis() - stableSince >= AUTO_PIP_STABLE_MS
-        return state.autoPip && tab.videoPlaying && stableEnough
+        return tab.videoPlaying && stableEnough
     }
 
     /**
@@ -477,7 +485,7 @@ class MainActivity : ComponentActivity() {
         if (suppressPip || isInPictureInPictureMode) return false
         val tab = pipTargetTab() ?: return false
         val playedFor = if (tab.videoPlayingStableSince > 0L) System.currentTimeMillis() - tab.videoPlayingStableSince else -1L
-        if (!(autoPipReady(tab) || (state.autoPip && tab.videoPlaying && playedFor >= 1_200L))) return false
+        if (!(autoPipReady(tab) || (state.effectiveAutoPip && tab.videoPlaying && playedFor >= 1_200L))) return false
         return enterBrowserPip()
     }
 
@@ -498,11 +506,16 @@ class MainActivity : ComponentActivity() {
         // Safety net for the FIRST leave: the strict 3 s clock may have been reset by a buffering gap or an
         // ad -> main video hand-over although the user has been watching. A video playing >= 1.2 s counts.
         // No toolbarLocked check: a panel / menu / address bar in front of the page is closed on PiP entry.
-        val autoEnter    = state.autoPip && tab.videoPlaying &&
+        val autoEnter    = state.effectiveAutoPip && tab.videoPlaying &&
             (autoPipReady(tab) || playedFor >= 1_200L)
-        // Hand-over to the background / PiP: let the page restart a system-paused video for 1.2 s.
-        if (tab.videoPlaying) aurexWeb()?.armBackgroundTransition(5_200L, forcePlaying = true)
-        if (autoEnter) enterBrowserPip()
+        // Hand-over to the background / PiP ONLY when PiP or Background playback is actually enabled!
+        if (autoEnter || state.backgroundPlay) {
+            if (tab.videoPlaying || tab.audioPlaying) aurexWeb()?.armBackgroundTransition(5_200L, forcePlaying = true)
+            if (autoEnter) enterBrowserPip()
+        } else {
+            // Neither PiP nor Background playback is enabled: pause media cleanly before Android stops the Activity.
+            state.pauseActiveMediaForBackground()
+        }
     }
 
     companion object {
@@ -640,7 +653,7 @@ class MainActivity : ComponentActivity() {
         if (::state.isInitialized) {
             BrowserState.markLive(state)
             state.pipMode = isInPictureInPictureMode
-            state.syncTabActivity()
+            state.onAppForegrounded()
             PlayerSync.onHostResumed()
             state.refreshDefaults()
             state.pruneInactiveTabs()

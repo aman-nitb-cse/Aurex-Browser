@@ -385,7 +385,7 @@ internal object DownloadTools {
             val req = okhttp3.Request.Builder()
                 .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "AurexBrowser/3.1.0")
+                .header("User-Agent", "AurexBrowser/3.1.1")
                 .build()
             githubApiClient.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null
