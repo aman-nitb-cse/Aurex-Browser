@@ -121,6 +121,7 @@ class PlayerActivity : ComponentActivity() {
     private lateinit var playerListener: Player.Listener
     private var hiResLoad = false
     private var hiResBytes = 0
+    private var backgroundPlay = true
     private var autoPip = true
     private var pipRequested = false
     private val pipModeState = mutableStateOf(false)
@@ -622,7 +623,8 @@ class PlayerActivity : ComponentActivity() {
         if (!isLocal) ensureNativeSession()
 
         val prefs = getSharedPreferences("liquid", Context.MODE_PRIVATE)
-        autoPip = prefs.getBoolean("autoPip", true)
+        backgroundPlay = prefs.getBoolean("backgroundPlay", true)
+        autoPip = backgroundPlay && prefs.getBoolean("autoPip", true)
         val accent = 0xFF0A84FF.toInt() // fixed Apple system blue
 
         val filter = IntentFilter().apply {
@@ -1549,6 +1551,7 @@ class PlayerActivity : ComponentActivity() {
     /** Left PiP button: the window goes away, the sound keeps playing (onStop does not pause while this is set). */
     private var audioOnly = false
     private fun enterAudioOnly() {
+        if (!backgroundPlay) return
         audioOnly = true
         if (!player.playWhenReady) player.play()
         moveTaskToBack(true)
@@ -1630,6 +1633,10 @@ class PlayerActivity : ComponentActivity() {
     private fun enterPip() {
         if (Build.VERSION.SDK_INT < 26) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        if (!backgroundPlay) {
+            Toast.makeText(this, AppLang.translate("Turn on Background playback to use Picture-in-Picture"), Toast.LENGTH_SHORT).show()
+            return
+        }
         if (!wantsPlay()) {
             Toast.makeText(this, AppLang.translate("Play the video first to enter Picture-in-Picture"), Toast.LENGTH_SHORT).show()
             return
@@ -1772,16 +1779,18 @@ private const val SPEED_MIN = 0.25f
 private val PLAYER_SPEEDS = listOf(0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
 private val SLEEP_OPTIONS = listOf(0, 5, 10, 15, 30, 45, 60, 90)
 /**
- * The picture modes the resize button cycles through (one tap = next mode). Only the two that really differ and keep
- * the picture undistorted: Fit (the whole video, bars where needed) and Crop (fills the screen, the edges are cut).
- * "Fill (stretch)" bends the picture, and "Fit width" / "Fit height" always end up the same as Fit or Crop depending
- * on how the phone is held, so they are not offered.
+ * Picture resize modes cycled by the top-right resize button and selectable in the More menu:
+ *  - Fit: whole video inside screen (letterbox/pillarbox as needed)
+ *  - Crop: fills screen preserving aspect ratio (trims edges)
+ *  - Fill (Stretch): stretches edge-to-edge to fill 100% of the screen
  */
 private const val RESIZE_FIT = 0
 private const val RESIZE_ZOOM = 1
+private const val RESIZE_FILL = 2
 private val ASPECTS = listOf(
     "Fit" to RESIZE_FIT,
-    "Crop" to RESIZE_ZOOM
+    "Crop" to RESIZE_ZOOM,
+    "Fill (Stretch)" to RESIZE_FILL
 )
 
 private enum class PlayerPanel { SPEED, QUALITY, AUDIO, SUBS, SLEEP, MORE }
@@ -2781,10 +2790,13 @@ internal fun PlayerScreen(
                     .clipToBounds(),
                 contentAlignment = Alignment.Center
             ) {
-                val surfaceModifier = if (videoW > 0 && videoH > 0 && maxWidth > 0.dp && maxHeight > 0.dp) {
+                val resizeMode = ASPECTS[aspectIndex].second
+                val surfaceModifier = if (resizeMode == RESIZE_FILL) {
+                    Modifier.fillMaxSize()
+                } else if (videoW > 0 && videoH > 0 && maxWidth > 0.dp && maxHeight > 0.dp) {
                     val vAr = videoW.toFloat() / videoH.toFloat()
                     val sAr = maxWidth.value / maxHeight.value
-                    val (tw, th) = if (fitMode) {
+                    val (tw, th) = if (resizeMode == RESIZE_FIT) {
                         if (vAr > sAr) maxWidth to (maxWidth / vAr) else (maxHeight * vAr) to maxHeight
                     } else {
                         if (vAr > sAr) (maxHeight * vAr) to maxHeight else maxWidth to (maxWidth / vAr)
@@ -2852,7 +2864,11 @@ internal fun PlayerScreen(
         if (!overlay && bridgeUp && bridgeImage != null) Image(
             bitmap = bridgeImage,
             contentDescription = null,
-            contentScale = if (ASPECTS[aspectIndex].second == RESIZE_ZOOM) ContentScale.Crop else ContentScale.Fit,
+            contentScale = when (ASPECTS[aspectIndex].second) {
+                RESIZE_ZOOM -> ContentScale.Crop
+                RESIZE_FILL -> ContentScale.FillBounds
+                else -> ContentScale.Fit
+            },
             modifier = Modifier.fillMaxSize().background(Color.Black).graphicsLayer {
                 scaleX = zoom; scaleY = zoom
                 translationY = shownShift
@@ -3084,7 +3100,11 @@ internal fun PlayerScreen(
                                 .then(if (aspectIndex != 0) Modifier.background(accent.copy(alpha = 0.28f), CircleShape) else Modifier)
                         ) {
                             Icon(
-                                if (aspectIndex == 0) AppleIcons.FitScreen else AppleIcons.Crop,
+                                when (ASPECTS[aspectIndex].second) {
+                                    RESIZE_ZOOM -> AppleIcons.Crop
+                                    RESIZE_FILL -> AppleIcons.Fullscreen
+                                    else -> AppleIcons.FitScreen
+                                },
                                 "Aspect mode",
                                 tint = if (aspectIndex != 0) brightAccent else Color.White,
                                 modifier = Modifier.size(18.dp)
@@ -3648,6 +3668,22 @@ internal fun PlayerScreen(
                                         verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         var idx = 0
+                                        PlayerStaggerRow(idx++) {
+                                            PanelRow(
+                                                "Aspect mode", aspectIndex != 0, ASPECTS[aspectIndex].first,
+                                                icon = when (ASPECTS[aspectIndex].second) {
+                                                    RESIZE_ZOOM -> AppleIcons.Crop
+                                                    RESIZE_FILL -> AppleIcons.Fullscreen
+                                                    else -> AppleIcons.FitScreen
+                                                }
+                                            ) {
+                                                val next = (aspectIndex + 1) % ASPECTS.size
+                                                if (screenLandscape) { aspectLand = next; aspectPrefs.edit().putInt("aspectLand", next).apply() }
+                                                else { aspectPort = next; aspectPrefs.edit().putInt("aspectPort", next).apply() }
+                                                zoom = 1f
+                                                hud = ASPECTS[next].first
+                                            }
+                                        }
                                         if (textOpts.isNotEmpty() || onPickSubFile != null) {
                                             PlayerStaggerRow(idx++) {
                                                 PanelRow(

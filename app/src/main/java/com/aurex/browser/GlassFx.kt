@@ -230,8 +230,26 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
         captureWebNow()
     }
 
-    private val webSettleRunnable = Runnable {
-        captureWebNow()
+    /** False while the floating toolbar is hidden and no popover is open -> skips GPU PixelCopy during scroll! */
+    @Volatile var allowScrollSnapshots: Boolean = true
+    @Volatile private var lastScrollEvtMs: Long = 0L
+    private var settleCheckPosted: Boolean = false
+
+    private val webSettleRunnable: Runnable = object : Runnable {
+        override fun run() {
+            settleCheckPosted = false
+            val w = attachedWeb ?: return
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.low || PerfTier.thermalWarm || isRecordingNow) return
+            if (liveWindows <= 0 && !allowScrollSnapshots) return
+            val settleMs = if (PerfTier.balanced) 420L else 360L
+            val sinceScroll = SystemClock.uptimeMillis() - lastScrollEvtMs
+            if (sinceScroll < settleMs) {
+                settleCheckPosted = true
+                w.postDelayed(this, (settleMs - sinceScroll).coerceAtLeast(60L))
+                return
+            }
+            captureWebNow()
+        }
     }
 
     /** Universal live pump: while ANY floating window is open over a WebView, keep rendering behind it LIVE! */
@@ -311,6 +329,7 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
         attachedWeb?.removeCallbacks(liveWebLoopRunnable)
         attachedWeb?.removeOnLayoutChangeListener(webLayoutListener)
         webSnapPosted = false
+        settleCheckPosted = false
         liveWebLoopPosted = false
         attachedWeb = web
         if (web == null) {
@@ -346,6 +365,7 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
         attachedWeb?.removeCallbacks(webSettleRunnable)
         attachedWeb?.removeCallbacks(liveWebLoopRunnable)
         webSnapPosted = false
+        settleCheckPosted = false
         liveWebLoopPosted = false
         webBitmap = null
         pixelCopyScratch = null
@@ -392,13 +412,25 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.low || PerfTier.thermalWarm || isRecordingNow) return
         if (activeConsumers <= 0 && !force) return
 
-        val settleMs = if (PerfTier.balanced) 280L else 210L
-        w.removeCallbacks(webSettleRunnable)
-        w.postDelayed(webSettleRunnable, settleMs)
-
-        if (settleOnly && liveWindows <= 0) return
-        if (webSnapPosted) return
         val now = SystemClock.uptimeMillis()
+        if (settleOnly) {
+            // Hot 120Hz WebView scroll path: 0 removeCallbacks, 0 PixelCopy stalls during scroll/fling!
+            lastScrollEvtMs = now
+            if (liveWindows <= 0 && !allowScrollSnapshots) return
+            if (!settleCheckPosted) {
+                settleCheckPosted = true
+                val settleMs = if (PerfTier.balanced) 420L else 360L
+                w.postDelayed(webSettleRunnable, settleMs)
+            }
+            return
+        }
+
+        if (!settleCheckPosted && (liveWindows > 0 || allowScrollSnapshots)) {
+            settleCheckPosted = true
+            val settleMs = if (PerfTier.balanced) 320L else 260L
+            w.postDelayed(webSettleRunnable, settleMs)
+        }
+        if (webSnapPosted) return
         val elapsed = now - lastWebSnapMs
         val throttleMs = when {
             liveWindows > 0 -> if (PerfTier.balanced) 650L else 480L
@@ -765,7 +797,7 @@ fun GlassBackdropHost(
                     val rw = size.width.roundToInt().coerceAtLeast(1)
                     val rh = size.height.roundToInt().coerceAtLeast(1)
                     val now = SystemClock.uptimeMillis()
-                    val minInterval = if (PerfTier.balanced) 80L else 55L
+                    val minInterval = if (PerfTier.balanced) 150L else 115L
                     val needFresh = !recGuard.hasRecorded ||
                         recGuard.lastW != rw || recGuard.lastH != rh ||
                         (now - recGuard.lastRecordMs) >= minInterval
@@ -793,7 +825,7 @@ fun GlassBackdropHost(
                         drawContent()
                         if (!recGuard.settlePosted) {
                             recGuard.settlePosted = true
-                            hostView.postDelayed(recGuard.settleRun, 95L)
+                            hostView.postDelayed(recGuard.settleRun, 130L)
                         }
                     }
                 } else {
@@ -1687,20 +1719,22 @@ fun Modifier.liquidScrollTrack(state: GlassScrollState): Modifier = composed {
                 source: NestedScrollSource
             ): Offset {
                 val dy = consumed.y
-                if (abs(dy) > 0.5f) {
-                    val norm = (dy / 90f).coerceIn(-1f, 1f)
-                    state.velocity = (state.velocity * 0.55f + norm * 0.45f).coerceIn(-1f, 1f)
-                    // Single vsync-locked decay loop: 1:1 locked to 60/90/120/144Hz display with 0 beat jitter!
+                if (abs(dy) > 1.5f) {
+                    val norm = (dy / 110f).coerceIn(-1f, 1f)
+                    val nextV = (state.velocity * 0.62f + norm * 0.38f).coerceIn(-1f, 1f)
+                    if (abs(nextV - state.velocity) >= 0.02f) {
+                        state.velocity = nextV
+                    }
                     if (state.decayJob?.isActive != true) {
                         state.decayJob = scope.launch {
                             var prevNs = 0L
-                            while (abs(state.velocity) > 0.006f) {
+                            while (abs(state.velocity) > 0.02f) {
                                 val dtSec = withFrameNanos { nowNs ->
-                                    val d = if (prevNs > 0L) ((nowNs - prevNs) / 1_000_000_000f).coerceIn(0.002f, 0.05f) else 0.0083f
+                                    val d = if (prevNs > 0L) ((nowNs - prevNs) / 1_000_000_000f).coerceIn(0.004f, 0.05f) else 0.016f
                                     prevNs = nowNs
                                     d
                                 }
-                                state.velocity *= kotlin.math.exp(-dtSec * 14f)
+                                state.velocity *= kotlin.math.exp(-dtSec * 16f)
                             }
                             state.velocity = 0f
                         }
@@ -1744,7 +1778,6 @@ fun Modifier.liquidScrollCard(
             }
         }
         .graphicsLayer {
-            val v = scrollState.velocity
             val vpTop = scrollState.viewportTop
             val vpBottom = scrollState.viewportBottom
             @Suppress("UNUSED_EXPRESSION")
@@ -1752,32 +1785,30 @@ fun Modifier.liquidScrollCard(
             var scale = 1f
             var cardAlpha = 1f
 
+            // Edge-only gentle settle (does NOT read velocity per-frame -> zero full-list layer invalidation jitter!)
             if (holder.valid && vpBottom > vpTop + 100f) {
-                val zone = 88.dp.toPx()
+                val zone = 72.dp.toPx()
                 val topOverlap = (vpTop - holder.top) / zone
                 val botOverlap = (holder.bottom - vpBottom) / zone
                 if (topOverlap > 0f) {
                     val t = topOverlap.coerceIn(0f, 1f)
                     val ease = t * t * (3f - 2f * t)
                     scale = 1f - edgeScale * ease
-                    cardAlpha = 1f - 0.10f * ease
+                    cardAlpha = 1f - 0.08f * ease
                     transformOrigin = TransformOrigin(0.5f, 1f)
                 } else if (botOverlap > 0f) {
                     val t = botOverlap.coerceIn(0f, 1f)
                     val ease = t * t * (3f - 2f * t)
                     scale = 1f - edgeScale * ease
-                    cardAlpha = 1f - 0.10f * ease
+                    cardAlpha = 1f - 0.08f * ease
                     transformOrigin = TransformOrigin(0.5f, 0f)
                 } else {
                     transformOrigin = TransformOrigin.Center
                 }
             }
-            val stretch = abs(v) * 0.008f
-            val sx = scale * (1f - stretch * 0.35f)
-            val sy = scale * (1f + stretch)
-            if (sx != 1f || sy != 1f) {
-                scaleX = sx
-                scaleY = sy
+            if (scale != 1f) {
+                scaleX = scale
+                scaleY = scale
             }
             if (cardAlpha < 0.999f) alpha = cardAlpha
         }

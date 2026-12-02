@@ -417,13 +417,13 @@ fun InlinePlayerHost(s: BrowserState) {
             },
             onRetry = {},
             onClose = { s.exitInlinePlayer() },
-            onPip = { if (!s.enterBrowserPip()) s.notify("Picture-in-picture is not available here") },
+            onPip = { if (!s.enterBrowserPip() && s.backgroundPlay) s.notify("Picture-in-picture is not available here") },
             onDownload = { s.downloadPlayingPage() },
             overlay = true,
             sponsorBlockEnabled = s.sponsorBlock,
             externalSkipEvent = s.inlineSkipEvent,
             onFit = { index, zoom ->
-                val mode = if (index == 1) "cover" else "contain"
+                val mode = when (index) { 1 -> "cover"; 2 -> "fill"; else -> "contain" }
                 s.pipCommand("fit('" + mode + "'," + String.format(java.util.Locale.US, "%.2f", zoom) + ")")
             }
         )

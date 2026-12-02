@@ -30,8 +30,8 @@ android {
         applicationId = "com.aurex.browser"
         minSdk = 24
         targetSdk = 35
-        versionCode = 7
-        versionName = "3.1.0"
+        versionCode = 8
+        versionName = "3.1.1"
         // Strip ~70 unused library locales (Aurex translates all 36 app languages on-device via MLKit).
         resourceConfigurations += listOf("en")
         // Lean 64-bit ARM64-only build (drops 32-bit armeabi-v7a & x86 native libs for maximum size reduction).

@@ -52,12 +52,12 @@ internal enum class SbCategory(
 ) {
     SPONSOR("sponsor", "Sponsor", "Paid promotions & sponsorships", 0xFF00D400, SbAction.SKIP),
     SELF_PROMO("selfpromo", "Self-promotion", "Merch, Patreon & unpaid plugs", 0xFFFFD60A, SbAction.SKIP),
-    INTERACTION("interaction", "Interaction reminder", "Like, subscribe & bell reminders", 0xFFCC00FF, SbAction.SKIP),
-    INTRO("intro", "Intermission / Intro", "Intro animations & pauses", 0xFF00D8E8, SbAction.SKIP),
-    OUTRO("outro", "Endcards / Credits", "Endcards, credits & sign-offs", 0xFF2B6CFF, SbAction.SKIP),
-    PREVIEW("preview", "Preview / Recap", "Quick recaps or hook previews", 0xFF32ADE6, SbAction.MANUAL),
+    INTERACTION("interaction", "Interaction reminder", "Like, subscribe & bell reminders", 0xFFCC00FF, SbAction.OFF),
+    INTRO("intro", "Intermission / Intro", "Intro animations & pauses", 0xFF00D8E8, SbAction.OFF),
+    OUTRO("outro", "Endcards / Credits", "Endcards, credits & sign-offs", 0xFF2B6CFF, SbAction.OFF),
+    PREVIEW("preview", "Preview / Recap", "Quick recaps or hook previews", 0xFF32ADE6, SbAction.OFF),
     FILLER("filler", "Filler tangent", "Off-topic jokes & tangents", 0xFF9B51E0, SbAction.OFF),
-    MUSIC_OFFTOPIC("music_offtopic", "Non-music section", "Non-music parts in music videos", 0xFFFF9F0A, SbAction.SKIP);
+    MUSIC_OFFTOPIC("music_offtopic", "Non-music section", "Non-music parts in music videos", 0xFFFF9F0A, SbAction.OFF);
 
     fun hexColor(): String = String.format(Locale.US, "#%06X", colorArgb and 0xFFFFFF)
 
@@ -451,7 +451,7 @@ internal object SponsorBlock {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             connectTimeout = 4_500
             readTimeout = 5_000
-            setRequestProperty("User-Agent", "AurexBrowser/3.1.0")
+            setRequestProperty("User-Agent", "AurexBrowser/3.1.1")
             setRequestProperty("Accept", "application/json")
         }
         return try {

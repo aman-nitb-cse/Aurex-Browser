@@ -199,7 +199,7 @@ class AdBlocker(private val ctx: Context) {
                     LISTS.forEach { url ->
                         runCatching {
                             val req = Request.Builder().url(url)
-                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/3.1.0")
+                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/3.1.1")
                                 .build()
                             http.newCall(req).execute().use { r ->
                                 if (r.isSuccessful) r.body?.string()?.let { out.append(it).append('\n') }
@@ -237,7 +237,7 @@ class AdBlocker(private val ctx: Context) {
     /** Downloads one list to disk (streamed, 304-aware). Returns true when new content was stored. */
     private fun download(url: String, f: File): Boolean {
         return try {
-            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/3.1.0")
+            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/3.1.1")
             if (f.exists() && f.length() > 2000) rb.header("If-Modified-Since", httpDate(f.lastModified()))
             http.newCall(rb.build()).execute().use { r ->
                 if (r.code == 304) {

@@ -1149,7 +1149,7 @@ class DownloadManager(private val ctx: Context) {
 
     /** Reads the user's preference: whether deleting from Downloads should also remove local device files. */
     fun deleteLocalFilesEnabled(): Boolean =
-        ctx.getSharedPreferences("liquid", Context.MODE_PRIVATE).getBoolean("dlDeleteLocalFile", true)
+        ctx.getSharedPreferences("liquid", Context.MODE_PRIVATE).getBoolean("dlDeleteLocalFile", false)
 
     /**
      * Delete button: stops the download if it is still running, removes the item from the list,
