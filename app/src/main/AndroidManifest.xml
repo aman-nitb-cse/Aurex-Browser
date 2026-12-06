@@ -24,6 +24,12 @@
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- Crisp haptic primitives (tick / click / thud) on phones with a haptic motor -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- On-demand local media permissions (requested only when the user enables local scanning in Aurex Player) -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
     <!-- Hardware is optional so the app installs on every phone/tablet. -->
     <uses-feature android:name="android.hardware.touchscreen"       android:required="false" />
@@ -60,6 +66,8 @@
         <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="smsto" /></intent>
         <intent><action android:name="android.intent.action.DIAL" /><data android:scheme="tel" /></intent>
         <intent><action android:name="android.intent.action.VIEW" /><data android:scheme="geo" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:mimeType="video/*" /></intent>
+        <intent><action android:name="android.intent.action.VIEW" /><data android:mimeType="audio/*" /></intent>
     </queries>
 
     <application
@@ -87,7 +95,7 @@
             android:windowSoftInputMode="adjustResize"
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
-            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|density|fontScale|uiMode">
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|density|fontScale|uiMode|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -116,14 +124,17 @@
             android:name=".PlayerActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:label="Aurex Video Player"
+            android:taskAffinity="com.aurex.browser.media"
+            android:label="Aurex Player"
+            android:icon="@mipmap/ic_media_launcher"
+            android:roundIcon="@mipmap/ic_media_launcher"
             android:screenOrientation="behind"
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
             android:theme="@style/Theme.Aurex.Player"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|fontScale|uiMode">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|fontScale|uiMode|layoutDirection">
             <!-- Scheme-less VIEW filter: required by Android / HyperOS / MIUI / One UI Settings -> Default Apps -> Play video -->
-            <intent-filter android:label="Aurex Video Player">
+            <intent-filter android:label="Aurex Player">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="video/*" />
@@ -139,13 +150,21 @@
                 <data android:mimeType="application/mp4" />
                 <data android:mimeType="application/x-matroska" />
             </intent-filter>
-            <!-- Open external videos (Files, Gallery, Telegram, WhatsApp, URLs) & set as Default video player -->
-            <intent-filter android:label="Aurex Video Player">
+            <!-- Local video files (Files, Gallery, Telegram, WhatsApp) separated cleanly from HTTP/BROWSABLE streams -->
+            <intent-filter android:label="Aurex Player">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="application/mp4" />
+                <data android:mimeType="application/x-matroska" />
+            </intent-filter>
+            <!-- Network video streams -->
+            <intent-filter android:label="Aurex Player">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" />
-                <data android:scheme="file" />
                 <data android:scheme="http" />
                 <data android:scheme="https" />
                 <data android:mimeType="video/*" />
@@ -155,8 +174,8 @@
                 <data android:mimeType="application/mp4" />
                 <data android:mimeType="application/x-matroska" />
             </intent-filter>
-            <!-- Appear in Android's Video Share sheet ("Play video in Aurex") -->
-            <intent-filter android:label="Play video in Aurex">
+            <!-- Appear in Android's Video Share sheet -->
+            <intent-filter android:label="Play in Aurex Player">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="video/*" />
@@ -168,20 +187,53 @@
         </activity>
 
         <activity
+            android:name=".MediaHubActivity"
+            android:exported="true"
+            android:label="Aurex Player"
+            android:icon="@mipmap/ic_media_launcher"
+            android:roundIcon="@mipmap/ic_media_launcher"
+            android:launchMode="singleTask"
+            android:taskAffinity="com.aurex.browser.media"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Aurex"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|density|fontScale|uiMode|layoutDirection" />
+
+        <!-- Opt-in native launcher icon for Aurex Player: renders full-bleed with ZERO white ring or parent badge on ALL Android OSes! -->
+        <activity-alias
+            android:name=".MediaPlayerAlias"
+            android:targetActivity=".MediaHubActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:label="Aurex Player"
+            android:icon="@mipmap/ic_media_launcher"
+            android:roundIcon="@mipmap/ic_media_launcher">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity
             android:name=".AudioPlayerActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:label="Aurex Audio Player"
+            android:taskAffinity="com.aurex.browser.media"
+            android:label="Aurex Player"
+            android:icon="@mipmap/ic_media_launcher"
+            android:roundIcon="@mipmap/ic_media_launcher"
+            android:resizeableActivity="true"
             android:theme="@style/Theme.Aurex.Player"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|fontScale|uiMode">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|fontScale|uiMode|layoutDirection">
             <!-- Default Music App eligibility in Android / HyperOS / One UI Settings -> Default Apps -> Music -->
-            <intent-filter android:label="Aurex Audio Player">
+            <intent-filter android:label="Aurex Player">
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.APP_MUSIC" />
             </intent-filter>
             <!-- Scheme-less VIEW filter: required by Android / HyperOS / MIUI Default Audio Player & File Managers -->
-            <intent-filter android:label="Aurex Audio Player">
+            <intent-filter android:label="Aurex Player">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="audio/*" />
@@ -190,22 +242,32 @@
                 <data android:mimeType="application/itunes" />
                 <data android:mimeType="application/flac" />
             </intent-filter>
-            <intent-filter android:label="Aurex Audio Player">
+            <!-- Local audio files separated cleanly from HTTP/BROWSABLE streams -->
+            <intent-filter android:label="Aurex Player">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="application/ogg" />
+                <data android:mimeType="application/x-ogg" />
+                <data android:mimeType="application/itunes" />
+                <data android:mimeType="application/flac" />
+            </intent-filter>
+            <!-- Network audio streams -->
+            <intent-filter android:label="Aurex Player">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="content" />
-                <data android:scheme="file" />
                 <data android:scheme="http" />
                 <data android:scheme="https" />
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="application/ogg" />
                 <data android:mimeType="application/x-ogg" />
-                <data android:mimeType="application/itunes" />
                 <data android:mimeType="application/flac" />
             </intent-filter>
             <!-- Appear in Android's Audio Share sheet (single & multiple audio files) -->
-            <intent-filter android:label="Play audio in Aurex">
+            <intent-filter android:label="Play in Aurex Player">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="audio/*" />
@@ -213,18 +275,24 @@
                 <data android:mimeType="application/x-ogg" />
                 <data android:mimeType="application/flac" />
             </intent-filter>
-            <intent-filter android:label="Play audio in Aurex">
+            <intent-filter android:label="Play in Aurex Player">
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="audio/*" />
                 <data android:mimeType="application/ogg" />
                 <data android:mimeType="application/x-ogg" />
+                <data android:mimeType="application/flac" />
             </intent-filter>
         </activity>
 
         <!-- Fix 5: Foreground media service for background playback (WakeLock + WifiLock). -->
         <service
             android:name=".BrowserMediaService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <service
+            android:name=".AudioPlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 

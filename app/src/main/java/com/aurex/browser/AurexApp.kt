@@ -36,6 +36,8 @@ class AurexApp : Application() {
             runCatching { cacheDir.listFiles { f -> f.name.startsWith("ytdlp_cookies_") }?.forEach { it.delete() } }
             runCatching { CacheManager.autoTrimIfNeeded(this) }
             runCatching { MediaVisibility.sync(this) }
+            runCatching { VideoVault.clearShareCache(this) }
+            runCatching { Favicons.cleanLegacyCaches(this) }
         }, "aurex-boot-io").apply { isDaemon = true; start() }
         // Tier-aware cold-start warmup:
         //  - LOW-end phones: skip eager warmup completely (yt-dlp unpacks on-demand when a video is downloaded).
@@ -61,6 +63,7 @@ class AurexApp : Application() {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || aggressive) {
             GlassBackdrop.trimAll()
             Favicons.trim(aggressive)
+            MediaThumbCache.trim(aggressive)
             AurexHttp.trim(); OkHttpStreamDataSource.trim()
             DownloadManager.trimSockets()
             BrowserState.onMemoryPressure(aggressive)
@@ -72,6 +75,7 @@ class AurexApp : Application() {
         super.onLowMemory()
         GlassBackdrop.trimAll()
         Favicons.trim(aggressive = true)
+        MediaThumbCache.trim(aggressive = true)
         AurexHttp.trim(); OkHttpStreamDataSource.trim()
         DownloadManager.trimSockets()
         BrowserState.onMemoryPressure(aggressive = true)

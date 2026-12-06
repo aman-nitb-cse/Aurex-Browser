@@ -1844,7 +1844,7 @@ internal fun SplitScreenView(
     LaunchedEffect(primary.id) { s.ensureLoaded(primary) }
     LaunchedEffect(secondary.id) { s.ensureLoaded(secondary) }
 
-    val frameBg = if (dark) Color.Black else Color(0xFFECEFF6)
+    val frameBg = if (dark) DaybreakWall.DarkBase else DaybreakWall.LightBase
 
     BoxWithConstraints(
         Modifier

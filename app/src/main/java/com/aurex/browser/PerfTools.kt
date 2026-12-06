@@ -9,7 +9,6 @@ import android.os.Build
 import android.os.Debug
 import android.os.SystemClock
 import java.io.File
-import java.util.Locale
 
 // ── 1. Cold-Start Telemetry ──────────────────────────────────────────────────
 
@@ -60,16 +59,22 @@ internal object NetworkAdvisor {
         val caps = cm.getNetworkCapabilities(net) ?: return false
         // VPN tun interfaces often report dummy low kernel link speeds (e.g. 100 kbps) even on fast Wi-Fi.
         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        if (Build.VERSION.SDK_INT >= 28 && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)) {
+            return true
+        }
         val downKbps = caps.linkDownstreamBandwidthKbps
-        return downKbps in 1..2_500
+        val upKbps = caps.linkUpstreamBandwidthKbps
+        return (downKbps in 1..4_000) || (upKbps in 1..600)
     }
 
-    /** True when background prefetches / warmups are safe without wasting mobile data or battery. */
+    /** True when the active link is slow, congested, or Android Data Saver is enabled. */
+    fun isSlowOrDataSaver(ctx: Context): Boolean = isDataSaverOn(ctx) || isSlowNetwork(ctx)
+
+    /** True when background prefetches / warmups are safe without wasting mobile data or slowing active browsing. */
     fun shouldPrefetch(ctx: Context, networkAware: Boolean): Boolean {
         if (!isOnline(ctx)) return false
         if (!networkAware) return true
-        if (isDataSaverOn(ctx)) return false
-        if (isMetered(ctx) && (PerfTier.low || isSlowNetwork(ctx))) return false
+        if (isSlowOrDataSaver(ctx)) return false
         return !isMetered(ctx)
     }
 
@@ -243,99 +248,5 @@ internal object CrashVault {
         if (text.isBlank()) return null
         val parts = text.split('|', limit = 3)
         return parts.getOrNull(2)?.takeIf { it.isNotBlank() } ?: text.take(120)
-    }
-}
-
-// ── 6. Lightweight Cross-Device Performance Benchmark ────────────────────────
-
-internal data class BenchmarkReport(
-    val device: String,
-    val tier: String,
-    val coldStartMs: Long,
-    val ramLine: String,
-    val tabsLine: String,
-    val cacheMb: String,
-    val network: String,
-    val cpuOpsPerMs: Int,
-    val filterChecksPerMs: Int,
-    val storageMbPerSec: Int,
-    val rendererRecoveries: Int
-) {
-    fun toCopyText(): String = buildString {
-        appendLine("=== Aurex Performance Benchmark ===")
-        appendLine("Device: $device · Tier: $tier")
-        appendLine("Cold start: ${if (coldStartMs > 0) "${coldStartMs} ms" else "N/A"}")
-        appendLine("Memory: $ramLine · Tabs: $tabsLine")
-        appendLine("Cache: $cacheMb · Network: $network")
-        appendLine("CPU score: $cpuOpsPerMs k-ops/ms")
-        appendLine("Adblock engine: $filterChecksPerMs URLs/ms")
-        appendLine("Storage I/O: $storageMbPerSec MB/s")
-        appendLine("Renderer recoveries: $rendererRecoveries")
-    }.trim()
-}
-
-internal object PerfBenchmark {
-    /** Runs a quick ~100ms off-main-thread benchmark for comparing Aurex across Android devices. */
-    fun run(ctx: Context, s: BrowserState): BenchmarkReport {
-        val app = ctx.applicationContext
-
-        // 1. CPU integer/bitmix throughput (~25ms)
-        val cpuStart = SystemClock.elapsedRealtimeNanos()
-        var acc = 0x9E3779B9L
-        val cpuIters = 250_000
-        for (i in 1..cpuIters) {
-            acc = (acc xor (i.toLong() * 0x5851F42D4C957F2DL))
-            acc = (acc shl 13) xor (acc ushr 7)
-        }
-        val cpuMs = ((SystemClock.elapsedRealtimeNanos() - cpuStart) / 1_000_000.0).coerceAtLeast(0.5)
-        val cpuKopsPerMs = ((cpuIters / 1000.0) / cpuMs).toInt().coerceAtLeast(1) + if (acc == 0L) 1 else 0
-
-        // 2. AdBlocker URL-filter matching throughput
-        val sampleUrls = arrayOf(
-            "https://doubleclick.net/gampad/ads?sz=300x250",
-            "https://www.google-analytics.com/analytics.js",
-            "https://en.wikipedia.org/wiki/Android",
-            "https://cdn.jsdelivr.net/npm/react/index.js",
-            "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js",
-            "https://github.com/aman-nitb-cse/Aurex-Browser"
-        )
-        val flStart = SystemClock.elapsedRealtimeNanos()
-        val flChecks = 2_400
-        var blockedHits = 0
-        for (i in 0 until flChecks) {
-            if (s.blocker.shouldBlock(sampleUrls[i % sampleUrls.size])) blockedHits++
-        }
-        val flMs = ((SystemClock.elapsedRealtimeNanos() - flStart) / 1_000_000.0).coerceAtLeast(0.5)
-        val filterPerMs = (flChecks / flMs).toInt().coerceAtLeast(1) + if (blockedHits < 0) 1 else 0
-
-        // 3. Local flash storage sequential 1 MB write + read speed
-        val tmp = File(app.cacheDir, "ax_bench_${System.nanoTime()}.tmp")
-        val payload = ByteArray(1024 * 1024) { (it and 0xFF).toByte() }
-        val ioStart = SystemClock.elapsedRealtimeNanos()
-        runCatching {
-            tmp.writeBytes(payload)
-            tmp.readBytes()
-        }
-        val ioSec = ((SystemClock.elapsedRealtimeNanos() - ioStart) / 1_000_000_000.0).coerceAtLeast(0.001)
-        runCatching { tmp.delete() }
-        val storageMbPerSec = (2.0 / ioSec).toInt().coerceIn(1, 5000)
-
-        val mem = MemoryWatchdog.snapshot(app)
-        val tabStats = s.tabMemoryStats()
-        val cacheBytes = CacheManager.cacheSizeBytes(app)
-
-        return BenchmarkReport(
-            device = "${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT})",
-            tier = PerfTier.label(),
-            coldStartMs = StartupTimer.firstFrameMs,
-            ramLine = "${mem.appMb} MB app · ${mem.availMb}/${mem.totalMb} MB free",
-            tabsLine = "${tabStats.activeWebViews} active / ${tabStats.sleepingTabs} sleeping",
-            cacheMb = String.format(Locale.US, "%.1f MB", cacheBytes / 1_048_576.0),
-            network = NetworkAdvisor.statusLabel(app),
-            cpuOpsPerMs = cpuKopsPerMs,
-            filterChecksPerMs = filterPerMs,
-            storageMbPerSec = storageMbPerSec,
-            rendererRecoveries = CrashVault.rendererRecoveries
-        )
     }
 }

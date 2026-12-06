@@ -24,8 +24,8 @@ object AurexHttp {
                 maxRequests = if (PerfTier.low) 20 else 48
                 maxRequestsPerHost = if (PerfTier.low) 6 else 12
             })
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .dns(AurexDns)
             .retryOnConnectionFailure(true)
             .build()

@@ -75,8 +75,6 @@ Startpage
 Ecosia
 Yahoo
 Toolbar can hold only  icons. Remove one first.
-No recent downloads to delete
-Recent download & local file deleted
 Tab closed
 Dark websites are off · turn them on in Settings
 Dark mode off for 
@@ -443,8 +441,6 @@ Never
 Skip the quality sheet
 Video engine
 Version
-Last checked
-Auto-update
 Problem
 Repair engine
 Repairing…
@@ -479,8 +475,6 @@ Data
 Clear cache
 Clear cookies & site data
 Clear browsing data
-Swipe up on Tabs
-Swipe up on Downloads
 Press and hold
 Downloads list
 Swipe right to delete
@@ -499,8 +493,6 @@ Copy log
 Collecting…
 Log copied
 Couldn't copy the log
-Clear log
-Log cleared
 Reset all settings
 Getting ready…
 Your turn · scroll down, then tap Done
@@ -688,7 +680,6 @@ Swipe address bar
 Switch tabs
 Delete latest
 Press & hold
-Hold menu for Settings
 Navigation
 Lists
 Block images
@@ -701,7 +692,6 @@ Open in split screen
 Grid
 List
 Auto-close inactive
-Sleep idle tabs
 Tab pinned
 Tab unpinned
 Pin tab
@@ -802,7 +792,6 @@ Download settings
 Clear finished downloads?
 Clear list
 Remove download?
-Recent download removed · local file kept
 Completed and failed items will be cleared from the list. Saved files stay in local storage.
 They will be removed from the list only. Saved files stay in local storage.
 Deletes the item and local file with no confirmation.
@@ -873,8 +862,6 @@ Speed limit
 Unlimited
 Wi-Fi only
 Queue downloads until Wi-Fi connects
-Auto-retry on drop
-Reconnect automatically on network drops
 Open downloads folder
 Waiting for Wi-Fi…
 Queued…
@@ -948,13 +935,9 @@ Feel
 Reduced motion
 Lighter blur and minimal animations
 Search saved logins
-Network-aware loading
-Save mobile data & use offline cache
 Performance
 Smart clean cache
-Run quick benchmark
 Running…
-Device benchmark
 Cache is already clean
 Tab recovered from renderer crash
 Recovered tab after low memory
@@ -1002,9 +985,6 @@ Blocked drive-by ad download
 Confirm app package download
 APK download cancelled
 Add to home screen
-Hold Bookmark for list
-Keep previous page on Back
-Avoid reloading pages when going back
 Tabs position
 Wallpaper
 Start page wallpaper
@@ -1052,9 +1032,7 @@ Add to home
 Reset toolbar
 Toolbar reset
 Find
-Hold + for Private tab
 Opens incognito with keyboard ready
-Aurex header
 Recent history
 Private bookmarks
 Manage
@@ -1071,7 +1049,6 @@ Added to Private bookmarks
 Enter a valid website link
 Frequently visited
 Remove from history
-Hold Tabs for full manager
 Tap opens quick tray · hold opens full screen
 Full tab manager
 Close quick tabs
@@ -1293,3 +1270,168 @@ Requires Background playback
 Turn on Background playback to use Picture-in-Picture
 Fill (Stretch)
 Aspect mode
+Local media access enabled
+Permission needed to scan device folders
+File deleted
+Could not delete file
+Access local videos & music
+Allow permission to browse videos and songs stored on your device. Aurex Downloads work even without it.
+Access local music & audio
+Allow permission to organize local MP3, M4A, FLAC & OGG files into folders and playlists.
+Allow local media
+Continue watching
+Folders
+All videos
+Songs
+Playlists
+Favorites
+Your playlists
++ New playlist
+New playlist
+Rename playlist
+Playlist name
+New playlist name
+Playlist created
+Playlist renamed
+Playlist deleted
+Playlist is empty
+Create playlists to organize your music your way.
+Scanning videos…
+Scanning audio…
+No videos here
+No videos found
+No matching videos
+No songs here
+No favorite songs yet
+No audio files found
+No matching songs
+No audio folders
+Sort by
+Newest
+Size
+Duration
+Play all
+Play as audio
+Add to Favorites
+Remove from Favorites
+Added to Favorites
+Removed from Favorites
+Add to playlist
+Remove from playlist
+Added to 
+Removed from 
+File info
+Delete file?
+Delete playlist?
+Add shortcut to Home screen?
+Add shortcut
+Search videos or folders
+Search songs or folders
+Resolution
+Format
+Modified
+Create
+Rename
+ left
+Series & playlists
+New video playlist
+Series or playlist name
+No episodes yet
+Hold any videos in All videos or Folders to add episodes here.
+Group web series episodes or movies into playlists for back-to-back playback.
+Delete without asking every time?
+Allow instant delete
+Delete this time only
+Lists & Media
+Swipe left to share
+Playlist
+Play all ()
+Deleted  files
+Delete  files?
+Removed  from 
+Hold any video and drag to select multiple files.
+Available in your App Drawer & Home screen as a standalone native app icon. You can hide it anytime.
+Add icon
+Hide icon
+Show in App Drawer & Home screen
+APKs
+Other
+No videos
+No audio
+No documents
+No images
+No archives
+No APKs
+No other files
+Try a different search or category.
+Aurex Player
+Videos, music & playlists
+Aurex Player app icon
+Aurex Player icon added to launcher
+Aurex Player icon hidden
+Aurex Player icon is active
+Add Aurex Player app icon?
+Adds a native full-bleed Aurex Player icon to your launcher — opens in its own window with no white border on any Android OS.
+Allow All files access once so Aurex Player can delete videos and songs instantly without Android asking every time.
+Applies to Start page, Downloads, Bookmarks, History & Aurex Player rows.
+Default video player
+Default audio player
+System default apps
+Not set
+Another app
+Aurex Player set as default video player
+Aurex Player set as default audio player
+Check Remember my choice / Always, then pick Aurex Player
+Tap Clear defaults in , then come back & tap again
+Set both Default video & Default audio player right here — works simultaneously on HyperOS & all Android phones.
+Player settings
+Remember
+Remember video speed
+Remember brightness
+Remember volume
+Resume playback
+Continue videos where you left off
+Keep playback speed across videos
+Keep player brightness across videos
+Keep player volume across videos
+Controls & gestures
+Double-tap seek
+Hold-to-speed
+Swipe gestures
+Brightness, volume & horizontal seek
+Match screen orientation to video
+Auto-play next
+Continue to next video in queue
+Reset player settings
+Player settings reset
+Minimize to PiP
+Hide & lock
+Hidden videos
+Unhide
+Delete permanently?
+Deleted permanently
+Enter Vault PIN
+Create Vault PIN
+Unlock your private hidden videos
+Enter at least 4 digits
+Incorrect PIN
+Keep pulling for hidden videos
+Release to unlock hidden videos
+No hidden videos yet
+Restored to Movies/Aurex
+Could not hide video
+Could not restore video
+Could not share video
+Hiding video…
+Video hidden · Long-pull to unlock
+Video hidden · Long-pull in Aurex Player to unlock
+Background glow
+Clock
+See All
+Show Less
+Recently visited
+Date
+Auto-detects dark sites and darkens light pages
+Image copied
+Could not copy image
+Embedded image

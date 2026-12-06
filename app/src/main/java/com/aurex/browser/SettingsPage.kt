@@ -93,14 +93,15 @@ private val PAGE_TITLES = listOf(
     "Privacy", "Menu", "General", "Search engine", "About", "Open-source credits",
     "Language", "App language", "Website language",
     "Privacy dashboard", "Filter lists", "Site permissions", "DNS & security",
-    "SponsorBlock", "Passwords"
+    "SponsorBlock", "Passwords", "Player settings"
 )
 
 /** Where the back arrow of a settings page leads. */
 private fun backOf(p: Int): Int = when (p) {
+    8, 12, 13 -> 7
     10 -> 9
-    12, 13 -> 11
-    14, 15, 16, 17 -> 5
+    14, 15, 16, 17, 19 -> 5
+    18 -> 4
     else -> -1
 }
 
@@ -414,6 +415,11 @@ private fun appVersion(): String {
 fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
     // -1 = root list, 0..19 = a section (same numbering the old tabs used).
     var page by remember { mutableIntStateOf(if (s.settingsTab in 1..PAGE_TITLES.lastIndex) s.settingsTab else -1) }
+    LaunchedEffect(s.settingsTab) {
+        if (s.settingsTab in 1..PAGE_TITLES.lastIndex && page != s.settingsTab) {
+            page = s.settingsTab
+        }
+    }
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { s.settingsTab = 0 }
     }
@@ -473,16 +479,16 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                 modifier = Modifier.fillMaxSize(),
                 transitionSpec = {
                     if (PerfTier.low) {
-                        fadeIn(tween(130)) togetherWith fadeOut(tween(100))
+                        fadeIn(tween(95)) togetherWith fadeOut(tween(75))
                     } else {
                         val push = targetState > initialState
                         val slideSpec = AurexMotion.SlideInSpring
                         if (push) {
-                            (slideInHorizontally(slideSpec) { it } + fadeIn(tween(140, easing = AurexMotion.EaseApple))) togetherWith
-                                (slideOutHorizontally(slideSpec) { -it / 4 } + fadeOut(tween(115, easing = AurexMotion.EaseExit)))
+                            (slideInHorizontally(slideSpec) { it / 2 } + fadeIn(tween(110, easing = AurexMotion.EaseApple))) togetherWith
+                                (slideOutHorizontally(slideSpec) { -it / 5 } + fadeOut(tween(85, easing = AurexMotion.EaseExit)))
                         } else {
-                            (slideInHorizontally(slideSpec) { -it / 4 } + fadeIn(tween(145, easing = AurexMotion.EaseApple))) togetherWith
-                                (slideOutHorizontally(slideSpec) { it } + fadeOut(tween(110, easing = AurexMotion.EaseExit)))
+                            (slideInHorizontally(slideSpec) { -it / 5 } + fadeIn(tween(110, easing = AurexMotion.EaseApple))) togetherWith
+                                (slideOutHorizontally(slideSpec) { it / 2 } + fadeOut(tween(85, easing = AurexMotion.EaseExit)))
                         }
                     }
                 },
@@ -500,13 +506,13 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                         1 -> ToolbarSettings(s)
                         2 -> SwipeSettings(s)
                         3 -> DownloadSettings(s)
-                        4 -> MediaSettings(s)
+                        4 -> MediaSettings(s, open = { go(it) })
                         5 -> PrivacySettings(s, onClearData = { confirmClear = true }, open = { go(it) })
                         6 -> MenuSettings(s)
-                        7 -> GeneralSettings(s, onReset = { confirmReset = true })
+                        7 -> GeneralSettings(s, onReset = { confirmReset = true }, open = { go(it) })
                         9 -> AboutSettings(s, onClose) { go(10) }
                         10 -> CreditsSettings(s, onClose)
-                        11 -> LanguageSettings(s) { go(it) }
+                        11 -> GeneralSettings(s, onReset = { confirmReset = true }, open = { go(it) })
                         12 -> AppLanguageSettings()
                         13 -> WebLanguageSettings(s)
                         14 -> PrivacyDashboardSettings(s)
@@ -520,6 +526,7 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                             onUnlockChanged = { pwUnlocked = it },
                             onOpenSite = { url -> onClose(); s.newTab(url) }
                         )
+                        20 -> PlayerSettings(s)
                         else -> SearchSettings(s)
                     }
                 }
@@ -584,7 +591,7 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
 // ── Settings search ──────────────────────────────────────────────────────────
 
 /** Pages searched, in the order their results appear (Toolbar and Menu are drag editors: their root rows lead there). */
-private val SEARCH_PAGES = listOf(0, 5, 3, 4, 2, 8, 7)
+private val SEARCH_PAGES = listOf(0, 5, 3, 4, 20, 2, 8, 7)
 
 @Composable
 private fun SettingsSearchView(
@@ -618,10 +625,11 @@ private fun SettingsSearchView(
                                 0 -> AppearanceSettings(s, onOpenWallpaper = onOpenWallpaper)
                                 5 -> PrivacySettings(s, onClearData, open)
                                 3 -> DownloadSettings(s)
-                                4 -> MediaSettings(s)
+                                4 -> MediaSettings(s, open)
+                                20 -> PlayerSettings(s)
                                 2 -> SwipeSettings(s)
                                 8 -> SearchSettings(s)
-                                else -> GeneralSettings(s, onReset)
+                                else -> GeneralSettings(s, onReset, open)
                             }
                         }
                     }
@@ -695,26 +703,56 @@ private fun SettingsRoot(s: BrowserState, open: (Int) -> Unit) {
     val style = LocalGlassStyle.current
     val sbCtx = androidx.compose.ui.platform.LocalContext.current
     val themeName = listOf("Auto", "Light", "Dark").getOrElse(s.themeMode) { "Auto" }
-    val allSearchEngines = remember(CustomSearchEngines.version) { CustomSearchEngines.all(sbCtx) }
-    val engineName = allSearchEngines[s.engine.coerceIn(0, allSearchEngines.lastIndex)].name
-    val sbVer = SponsorBlock.version
-    val sbCfg = remember(sbVer) { SponsorBlock.config(sbCtx) }
-    val sbStatus = if (sbCfg.enabled) "On · ${sbCfg.activeCount()}" else "Off"
     val swipesOn = listOf(
-        s.swipeLinkTabSwitch, s.swipeTabClose, s.swipeDownloadDelete,
-        s.holdTabsNewTab, s.holdMenuSettings, s.swipeDlRightDelete
+        s.pullToRefresh, s.swipeLinkTabSwitch, s.swipeDlRightDelete, s.swipeDlLeftShare
     ).count { it }
 
     SettingsScroll {
         SGroup {
-            row {
-                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    AurexLogo(52.dp)
-                    Spacer(Modifier.width(14.dp))
-                    Column {
-                        Text("Aurex", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                        Text("${s.blocked} threats blocked", color = TextSecondary, fontSize = 13.sp)
+            row(INSET_ICON, "Aurex Player Media Player local videos music audio songs folders playlists") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickableHaptic(kind = Hx.WINDOW_OPEN) {
+                            val launch = android.content.Intent(sbCtx, MediaHubActivity::class.java)
+                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            val opts = android.app.ActivityOptions.makeCustomAnimation(
+                                sbCtx, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit
+                            ).toBundle()
+                            runCatching { sbCtx.startActivity(launch, opts) }
+                                .onFailure { runCatching { sbCtx.startActivity(launch) } }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    androidx.compose.foundation.Image(
+                        painter = androidx.compose.ui.res.painterResource(R.drawable.ic_media_player_logo),
+                        contentDescription = "Aurex Player",
+                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
+                    )
+                    Spacer(Modifier.width(13.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Aurex Player",
+                            color = TextPrimary,
+                            fontSize = 16.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.25).sp
+                        )
+                        Text(
+                            "Videos, music & playlists",
+                            color = TextSecondary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
+                    Spacer(Modifier.width(8.dp))
+                    Icon(AppleIcons.ChevronRight, null, tint = TextTertiary, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -724,24 +762,23 @@ private fun SettingsRoot(s: BrowserState, open: (Int) -> Unit) {
             nav("Menu", AppleIcons.MoreVert, cGray, "${s.menuPinned.size}") { open(6) }
             nav("Gestures", AppleIcons.Swipe, cOrange, "$swipesOn on") { open(2) }
         }
-        val pwCount = remember(PasswordVault.version) { PasswordVault.all(sbCtx).size }
+        val pCfgRoot = remember(PlayerPrefs.version) { PlayerPrefs.config(sbCtx) }
         SGroup {
             nav("Privacy", AppleIcons.Shield, cGreen, if (s.adblock) "Adblock on" else "Adblock off") { open(5) }
-            row(INSET_ICON, "Passwords vault autofill biometric generator breach csv keystore passkey credentials") {
-                SRow("Passwords", AppleIcons.Lock, cBlue, if (pwCount > 0) "$pwCount saved" else null, chevron = true) { open(19) }
-            }
             nav("Downloads", AppleIcons.Download, cBlue, if (s.videoDownload) null else "Video off") { open(3) }
             nav("Media", AppleIcons.PlayCircle, cRed) { open(4) }
-            row(INSET_ICON, "SponsorBlock sponsor selfpromo intro outro preview filler whitelist import export seekbar youtube") {
-                SRow("SponsorBlock", AppleIcons.Bolt, cGreen, sbStatus, chevron = true) { open(18) }
+            row(INSET_ICON, "Player settings remember speed brightness volume resume double tap seek hold swipe gestures auto landscape next") {
+                SRow(
+                    "Player settings",
+                    AppleIcons.Video,
+                    cOrange,
+                    "${pCfgRoot.doubleTapSeekSec}s · ${PlayerPrefs.holdSpeedLabel(pCfgRoot.holdSpeed)}",
+                    chevron = true
+                ) { open(20) }
             }
         }
         SGroup {
-            nav("Search engine", AppleIcons.Search, cIndigo, engineName) { open(8) }
-            nav("Language", AppleIcons.Language, cBlue, AppLang.nameOfUi()) { open(11) }
             nav("General", AppleIcons.Settings, cGray) { open(7) }
-        }
-        SGroup {
             nav("About", AppleIcons.Info, cBlue) { open(9) }
         }
         Text(
@@ -761,18 +798,6 @@ private fun SettingsRoot(s: BrowserState, open: (Int) -> Unit) {
 /** "Auto · हिन्दी" while a setting is on Auto, else just the language. */
 private fun autoLabel(choice: String, name: String): String =
     if (choice == AppLang.AUTO) "Auto · $name" else name
-
-@Composable
-private fun LanguageSettings(s: BrowserState, open: (Int) -> Unit) {
-    SettingsScroll {
-        SGroup {
-            nav("App language", AppleIcons.Language, cBlue,
-                autoLabel(AppLang.uiChoice, AppLang.nameOfUi())) { open(12) }
-            nav("Website language", AppleIcons.Language, cTeal,
-                autoLabel(AppLang.web, AppLang.nameOfWeb())) { open(13) }
-        }
-    }
-}
 
 @Composable
 private fun AppLanguageSettings() {
@@ -1001,7 +1026,9 @@ private fun AppearanceSettings(s: BrowserState, onOpenWallpaper: () -> Unit) {
     SettingsScroll {
         SGroup(header = "Theme") {
             seg("Theme", listOf("Auto", "Light", "Dark"), s.themeMode) { s.themeMode = it; s.save() }
-            seg("Dark websites", listOf("Auto", "Always", "Off"), s.darkWeb) { s.setDarkWebMode(it) }
+            sw("Dark websites", s.darkWeb != DarkWebModes.OFF, "Auto-detects dark sites and darkens light pages") { on ->
+                s.setDarkWebMode(if (on) DarkWebModes.ON else DarkWebModes.OFF)
+            }
         }
         SGroup(header = "Display") {
             sw("Compact interface", s.compactUi, "Slimmer toolbar and tighter layout") {
@@ -1012,6 +1039,12 @@ private fun AppearanceSettings(s: BrowserState, onOpenWallpaper: () -> Unit) {
                 s.glass, 0.35f..1f,
                 onChange = { s.glass = it }, onFinish = { s.save() }
             )
+            val glowPct = (s.bgGlow * 100f).roundToInt()
+            slider(
+                "Background glow", if (glowPct <= 0) "Off" else "$glowPct%",
+                s.bgGlow, 0f..1f,
+                onChange = { s.bgGlow = it }, onFinish = { s.save() }
+            )
             slider(
                 "Text size", "${s.textZoom}%",
                 s.textZoom.toFloat(), 60f..180f, steps = 11,
@@ -1020,7 +1053,7 @@ private fun AppearanceSettings(s: BrowserState, onOpenWallpaper: () -> Unit) {
         }
         SGroup(
             header = "Start page",
-            footer = "Hold empty space on the home screen to shake and reposition bookmarks. Hold any item to edit or delete it."
+            footer = "Hold empty space on the start page to shake and rearrange or remove date, clock, bookmarks, and sections."
         ) {
             act(
                 "Wallpaper",
@@ -1028,7 +1061,8 @@ private fun AppearanceSettings(s: BrowserState, onOpenWallpaper: () -> Unit) {
                 cTeal,
                 value = if (hasWp) "Custom" else "None"
             ) { onOpenWallpaper() }
-            sw("Aurex header", s.showHomeBrand) { s.showHomeBrand = it; s.save() }
+            sw("Date", s.showHomeDate) { s.showHomeDate = it; s.save() }
+            sw("Clock", s.showHomeClock) { s.showHomeClock = it; s.save() }
             sw("Bookmarks", s.showHomeSites) { s.showHomeSites = it; s.save() }
             sw("Frequently visited", s.showHomeFrequent) { s.showHomeFrequent = it; s.save() }
             sw("Recent history", s.showRecent) { s.showRecent = it; s.save() }
@@ -1303,12 +1337,6 @@ private fun DownloadSettings(s: BrowserState) {
     val on = s.videoDownload
     // The engine is only touched while the switch is on (even reading its version loads the library).
     LaunchedEffect(on) { if (on) YtDlpEngine.loadState(ctx) }
-    var auto by remember { mutableStateOf(YtDlpEngine.autoUpdate(ctx)) }
-    val checked = YtDlpEngine.lastChecked
-    val checkedText = if (checked == 0L) "Never" else
-        android.text.format.DateUtils.getRelativeTimeSpanString(
-            checked, System.currentTimeMillis(), android.text.format.DateUtils.MINUTE_IN_MILLIS
-        ).toString()
     val updateValue = if (YtDlpEngine.updating) "Checking…" else YtDlpEngine.updateStatus.ifBlank { null }
     var mediaVisible by remember { mutableStateOf(MediaVisibility.isOn(ctx)) }
 
@@ -1324,19 +1352,8 @@ private fun DownloadSettings(s: BrowserState) {
         if (on) {
             SGroup(header = "Video engine") {
                 info("Version", YtDlpEngine.engineVersion.ifBlank { "…" })
-                info("Last checked", checkedText)
-                sw("Auto-update", auto) {
-                    auto = it; YtDlpEngine.setAutoUpdate(ctx, it)
-                }
                 if (YtDlpEngine.engineProblem.isNotBlank()) info("Problem", YtDlpEngine.engineProblem)
-                act("Repair engine", AppleIcons.Refresh, cBlue, value = if (YtDlpEngine.repairing) "Repairing…" else null) {
-                    if (!YtDlpEngine.repairing) {
-                        YtDlpEngine.repairNow(ctx) { ok ->
-                            s.notify(if (ok) "Video engine repaired" else "Couldn't repair · close and reopen Aurex, then try again")
-                        }
-                    }
-                }
-                act("Update now", AppleIcons.Refresh, cBlue, value = updateValue) {
+                act("Update engine", AppleIcons.Refresh, cBlue, value = updateValue) {
                     if (!YtDlpEngine.updating) {
                         YtDlpEngine.updateNow(ctx) { r ->
                             s.notify(
@@ -1350,6 +1367,13 @@ private fun DownloadSettings(s: BrowserState) {
                         }
                     }
                 }
+                act("Repair engine", AppleIcons.Refresh, cGray, value = if (YtDlpEngine.repairing) "Repairing…" else null) {
+                    if (!YtDlpEngine.repairing) {
+                        YtDlpEngine.repairNow(ctx) { ok ->
+                            s.notify(if (ok) "Video engine repaired" else "Couldn't repair · close and reopen Aurex, then try again")
+                        }
+                    }
+                }
             }
         }
         val dlVer = DlPrefs.version
@@ -1357,7 +1381,6 @@ private fun DownloadSettings(s: BrowserState) {
         val wifiOnly = remember(dlVer) { DlPrefs.wifiOnly(ctx) }
         val speedCap = remember(dlVer) { DlPrefs.speedLimitKbps(ctx) }
         val schedMode = remember(dlVer) { DlPrefs.scheduleMode(ctx) }
-        val autoRetry = remember(dlVer) { DlPrefs.autoRetry(ctx) }
         val freeBytes = remember(dlVer) { DownloadTools.freeBytes(ctx) }
 
         SGroup(
@@ -1380,9 +1403,6 @@ private fun DownloadSettings(s: BrowserState) {
                 DlPrefs.setWifiOnly(ctx, it)
                 s.downloads.onSettingsChanged()
             }
-            sw("Auto-retry on drop", autoRetry, "Reconnect automatically on network drops") {
-                DlPrefs.setAutoRetry(ctx, it)
-            }
         }
         SGroup(
             header = "Storage",
@@ -1401,11 +1421,6 @@ private fun DownloadSettings(s: BrowserState) {
                 if (!DownloadTools.openDownloadsFolder(ctx)) s.notify("Open Files → Downloads/AurexBrowser")
             }
         }
-        SGroup {
-            act("Resume all", AppleIcons.PlayArrow, cGreen) { s.downloads.resumeAll() }
-            act("Pause all", AppleIcons.Pause, cOrange) { s.downloads.pauseAll() }
-            act("Clear finished", AppleIcons.DeleteSweep, cGray) { s.downloads.clearFinished(s.deleteLocalFiles) }
-        }
     }
 }
 
@@ -1413,11 +1428,16 @@ private fun DownloadSettings(s: BrowserState) {
 
 @Composable
 private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit, open: (Int) -> Unit = {}) {
+    val pCtx = androidx.compose.ui.platform.LocalContext.current
     val siteHost = s.currentSiteHost()
     val dohName = DOH_PROVIDERS.getOrNull(s.dohMode)?.name?.substringBefore(' ') ?: "System"
     val permCount = remember(s.sitePrivacy.version) { s.sitePrivacy.allRules().size }
+    val pwCount = remember(PasswordVault.version) { PasswordVault.all(pCtx).size }
     SettingsScroll {
         SGroup {
+            row(INSET_ICON, "Passwords vault autofill biometric generator breach csv keystore passkey credentials") {
+                SRow("Passwords", AppleIcons.Lock, cBlue, if (pwCount > 0) "$pwCount saved" else null, chevron = true) { open(19) }
+            }
             nav("Privacy dashboard", AppleIcons.Shield, cGreen, "${s.blocked} blocked") { open(14) }
             nav("Filter lists", AppleIcons.Article, cBlue, "${s.blocker.ruleCount}") { open(15) }
             nav("Site permissions", AppleIcons.Security, cPurple, if (permCount > 0) "$permCount" else null) { open(16) }
@@ -1474,43 +1494,23 @@ private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit, open: (Int
 @Composable
 private fun SwipeSettings(s: BrowserState) {
     SettingsScroll {
-        SGroup(header = "Webpage") {
+        SGroup(header = "Browsing") {
             sw("Pull to refresh", s.pullToRefresh, "Pull down at top of page to reload") {
                 s.pullToRefresh = it; s.save()
             }
-        }
-        SGroup(header = "Toolbar") {
             sw("Swipe address bar", s.swipeLinkTabSwitch, "Switch tabs") {
                 s.swipeLinkTabSwitch = it; s.save()
             }
-            sw("Swipe up on Tabs", s.swipeTabClose, "Close tab") {
-                s.swipeTabClose = it; s.save()
-            }
-            sw("Swipe up on Downloads", s.swipeDownloadDelete, "Delete latest") {
-                s.swipeDownloadDelete = it; s.save()
-            }
-        }
-        SGroup(header = "Press & hold") {
-            sw("Hold Tabs for full manager", s.holdTabsNewTab, "Tap opens quick tray · hold opens full screen") {
-                s.holdTabsNewTab = it; s.save()
-            }
-            sw("Hold menu for Settings", s.holdMenuSettings) {
-                s.holdMenuSettings = it; s.save()
-            }
-            sw("Hold Bookmark for list", s.holdBookmarkList) {
-                s.holdBookmarkList = it; s.save()
-            }
-            sw("Hold + for Private tab", s.holdNewTabPrivate, "Opens incognito with keyboard ready") {
-                s.holdNewTabPrivate = it; s.save()
-            }
         }
         SGroup(
-            header = "Downloads",
-            footer = if (s.deleteLocalFiles) "Deletes the item and local file with no confirmation."
-            else "Removes from the list only; saved file stays in local storage."
+            header = "Lists & Media",
+            footer = "Applies to Start page, Downloads, Bookmarks, History & Aurex Player rows."
         ) {
             sw("Swipe right to delete", s.swipeDlRightDelete) {
                 s.swipeDlRightDelete = it; s.save()
+            }
+            sw("Swipe left to share", s.swipeDlLeftShare) {
+                s.swipeDlLeftShare = it; s.save()
             }
         }
     }
@@ -1685,8 +1685,27 @@ private fun MenuSettings(s: BrowserState) {
 // ── Media ────────────────────────────────────────────────────────────────────
 
 @Composable
-private fun MediaSettings(s: BrowserState) {
+private fun MediaSettings(s: BrowserState, open: (Int) -> Unit = {}) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
+    var mediaAppIcon by remember { mutableStateOf(MediaHubStore.isAppIconEnabled(ctx)) }
+    var defTick by remember { mutableIntStateOf(0) }
+    val owner = ctx as? androidx.lifecycle.LifecycleOwner
+    androidx.compose.runtime.DisposableEffect(owner) {
+        if (owner == null) {
+            onDispose {}
+        } else {
+            val obs = androidx.lifecycle.LifecycleEventObserver { _, ev ->
+                if (ev == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                    mediaAppIcon = MediaHubStore.isAppIconEnabled(ctx)
+                    defTick++
+                }
+            }
+            owner.lifecycle.addObserver(obs)
+            onDispose { owner.lifecycle.removeObserver(obs) }
+        }
+    }
+    val defVidLabel = remember(defTick) { MediaHubStore.defaultMediaStatusLabel(ctx, isVideo = true) }
+    val defAudLabel = remember(defTick) { MediaHubStore.defaultMediaStatusLabel(ctx, isVideo = false) }
     val siteQualities = remember(s.siteQualityVersion) { SiteQualityPrefs.allHosts(ctx) }
     val curHost = SiteQualityPrefs.canonicalHost(s.tabs.getOrNull(s.current)?.url)
     val curHostQ = remember(s.siteQualityVersion, curHost) { SiteQualityPrefs.forHost(ctx, curHost) }
@@ -1694,12 +1713,34 @@ private fun MediaSettings(s: BrowserState) {
     SettingsScroll {
         SGroup(
             header = "System integration",
-            footer = "Set Aurex as your default Video or Music player in Android Settings, or share any video/audio to play in Aurex."
+            footer = "Set both Default video & Default audio player right here — works simultaneously on HyperOS & all Android phones."
         ) {
+            sw("Aurex Player app icon", mediaAppIcon, "Show in App Drawer & Home screen") { on ->
+                if (MediaHubStore.setAppIconEnabled(ctx, on)) {
+                    mediaAppIcon = MediaHubStore.isAppIconEnabled(ctx)
+                    s.notify(if (mediaAppIcon) "Aurex Player icon added to launcher" else "Aurex Player icon hidden")
+                }
+            }
             act(
-                "Default video & audio player",
-                AppleIcons.PlayCircle,
+                "Default video player",
+                AppleIcons.Video,
                 cBlue,
+                value = defVidLabel
+            ) {
+                s.notify(MediaHubStore.requestSetDefaultMedia(ctx, isVideo = true))
+            }
+            act(
+                "Default audio player",
+                AppleIcons.MusicNote,
+                cRed,
+                value = defAudLabel
+            ) {
+                s.notify(MediaHubStore.requestSetDefaultMedia(ctx, isVideo = false))
+            }
+            act(
+                "System default apps",
+                AppleIcons.Settings,
+                cGray,
                 value = "Android settings"
             ) {
                 val intents = listOf(
@@ -1729,11 +1770,16 @@ private fun MediaSettings(s: BrowserState) {
             ) {
                 s.autoPip = it; s.save()
             }
-            sw("Auto fullscreen landscape", s.autoLandscape) {
-                s.autoLandscape = it; s.save()
-            }
             sw("Autoplay", s.autoplay) {
                 s.autoplay = it; s.applySettings(); s.save()
+            }
+        }
+        val sbVer = SponsorBlock.version
+        val sbCfg = remember(sbVer) { SponsorBlock.config(ctx) }
+        val sbStatus = if (sbCfg.enabled) "On · ${sbCfg.activeCount()}" else "Off"
+        SGroup {
+            row(INSET_ICON, "SponsorBlock sponsor selfpromo intro outro preview filler whitelist import export seekbar youtube") {
+                SRow("SponsorBlock", AppleIcons.Bolt, cGreen, sbStatus, chevron = true) { open(18) }
             }
         }
         val style = LocalGlassStyle.current
@@ -2031,13 +2077,13 @@ fun SearchEngineIcon(name: String, size: Dp = 32.dp) {
 // ── General ──────────────────────────────────────────────────────────────────
 
 @Composable
-private fun GeneralSettings(s: BrowserState, onReset: () -> Unit) {
+private fun GeneralSettings(s: BrowserState, onReset: () -> Unit, open: (Int) -> Unit = {}) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var logBusy by remember { mutableStateOf(false) }
     var cacheBytes by remember { mutableLongStateOf(-1L) }
-    var benchBusy by remember { mutableStateOf(false) }
-    var benchReport by remember { mutableStateOf<BenchmarkReport?>(null) }
+    val allSearchEngines = remember(CustomSearchEngines.version) { CustomSearchEngines.all(ctx) }
+    val engineName = allSearchEngines[s.engine.coerceIn(0, allSearchEngines.lastIndex)].name
 
     LaunchedEffect(Unit) {
         s.refreshDefaults()
@@ -2046,156 +2092,263 @@ private fun GeneralSettings(s: BrowserState, onReset: () -> Unit) {
         }
     }
 
-    val memSnap = remember(s.tabs.size) { MemoryWatchdog.snapshot(ctx) }
-    val coldText = if (StartupTimer.firstFrameMs > 0L) "${StartupTimer.firstFrameMs} ms" else "—"
-
-    Box(Modifier.fillMaxSize()) {
-        SettingsScroll {
-            SGroup {
-                act(
-                    "Default browser",
-                    AppleIcons.Home,
-                    cBlue,
-                    value = if (s.isDefaultBrowser) "Default" else "Set default"
-                ) { s.requestDefaultBrowser() }
+    SettingsScroll {
+        SGroup {
+            act(
+                "Default browser",
+                AppleIcons.Home,
+                cBlue,
+                value = if (s.isDefaultBrowser) "Default" else "Set default"
+            ) { s.requestDefaultBrowser() }
+            nav("Search engine", AppleIcons.Search, cIndigo, engineName) { open(8) }
+            nav("App language", AppleIcons.Language, cBlue, autoLabel(AppLang.uiChoice, AppLang.nameOfUi())) { open(12) }
+            nav("Website language", AppleIcons.Language, cTeal, autoLabel(AppLang.web, AppLang.nameOfWeb())) { open(13) }
+        }
+        SGroup(header = "Browsing") {
+            sw("Open links in apps", s.openInApps) {
+                s.openInApps = it; s.save()
             }
-            SGroup(header = "Browsing") {
-                sw("Open links in apps", s.openInApps) {
-                    s.openInApps = it; s.save()
-                }
-                sw("Data saver", s.blockImages, "Block images") {
-                    s.blockImages = it; s.applySettings(); s.save()
-                }
-                sw("Network-aware loading", s.networkAware, "Save mobile data & use offline cache") {
-                    s.networkAware = it; s.save()
-                }
-                sw("Keep previous page on Back", s.keepBackPageLoaded, "Avoid reloading pages when going back") {
-                    s.keepBackPageLoaded = it; s.save()
-                }
-                sw("Desktop site", s.desktop) { s.toggleDesktop() }
+            sw("Data saver", s.blockImages, "Block images") {
+                s.blockImages = it; s.applySettings(); s.save()
             }
-            SGroup(header = "Tabs") {
-                seg("Tabs position", listOf("Top", "Bottom"), if (s.tabsBottom) 1 else 0) { idx ->
-                    s.tabsBottom = (idx == 1)
-                    s.save()
-                }
-                seg("New tab opens", listOf("Start page", "Search", "Custom"), s.newTabBehavior) { m ->
-                    s.newTabBehavior = m
-                    s.save()
-                }
-                if (s.newTabBehavior == NewTabModes.CUSTOM_URL) {
-                    row(INSET, "Custom new tab URL homepage") {
-                        val style = LocalGlassStyle.current
-                        var draftUrl by remember(s.newTabCustomUrl) { mutableStateOf(s.newTabCustomUrl) }
-                        Row(
+        }
+        SGroup(header = "Tabs") {
+            seg("Tabs position", listOf("Top", "Bottom"), if (s.tabsBottom) 1 else 0) { idx ->
+                s.tabsBottom = (idx == 1)
+                s.save()
+            }
+            seg("New tab opens", listOf("Start page", "Search", "Custom"), s.newTabBehavior) { m ->
+                s.newTabBehavior = m
+                s.save()
+            }
+            if (s.newTabBehavior == NewTabModes.CUSTOM_URL) {
+                row(INSET, "Custom new tab URL homepage") {
+                    val style = LocalGlassStyle.current
+                    var draftUrl by remember(s.newTabCustomUrl) { mutableStateOf(s.newTabCustomUrl) }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
                             Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                .weight(1f)
+                                .glassTile(RoundedCornerShape(12.dp), 0.12f)
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
                         ) {
+                            if (draftUrl.isEmpty()) Text("https://example.com", color = TextTertiary, fontSize = 13.5.sp)
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = draftUrl,
+                                onValueChange = { draftUrl = it },
+                                singleLine = true,
+                                textStyle = androidx.compose.ui.text.TextStyle(color = TextPrimary, fontSize = 13.5.sp),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(style.accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        GlassPillButton("Save", onClick = {
+                            val cleaned = draftUrl.trim()
+                            s.newTabCustomUrl = if (cleaned.isNotEmpty() && !cleaned.contains("://")) "https://$cleaned" else cleaned
+                            s.save()
+                            s.notify("New tab URL saved")
+                        }, accent = true)
+                    }
+                }
+            }
+            val closeDays = listOf(0, 1, 7, 30)
+            val closeIdx = closeDays.indexOf(s.autoCloseTabsDays).coerceAtLeast(0)
+            seg("Auto-close inactive", listOf("Off", "1d", "7d", "30d"), closeIdx) {
+                s.autoCloseTabsDays = closeDays[it]
+                s.save()
+                if (s.autoCloseTabsDays > 0) s.pruneInactiveTabs(force = true)
+            }
+        }
+        SGroup(header = "Storage & reset") {
+            act(
+                "Clean cache",
+                AppleIcons.DeleteSweep,
+                cTeal,
+                value = if (cacheBytes >= 0L) formatBytes(cacheBytes) else "…"
+            ) {
+                scope.launch {
+                    val freed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        CacheManager.cleanSmart(ctx)
+                    }
+                    cacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        CacheManager.cacheSizeBytes(ctx)
+                    }
+                    s.notify(if (freed > 1024L) "Freed ${formatBytes(freed)} cache" else "Cache is already clean")
+                }
+            }
+            act("Copy log", AppleIcons.Copy, cBlue, value = if (logBusy) "Collecting…" else null) {
+                if (!logBusy) {
+                    logBusy = true
+                    AppLog.collect(ctx) { text ->
+                        logBusy = false
+                        s.notify(if (AppLog.copy(ctx, text)) "Log copied" else "Couldn't copy the log")
+                    }
+                }
+            }
+            act("Reset all settings", AppleIcons.Refresh, cRed, destructive = true, onClick = onReset)
+        }
+    }
+}
+
+
+// ── Player settings ──────────────────────────────────────────────────────────
+
+@Composable
+private fun PlayerSettings(s: BrowserState) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val style = LocalGlassStyle.current
+    val cfg = remember(PlayerPrefs.version, s.autoLandscape) { PlayerPrefs.config(ctx) }
+    val speedSub = if (cfg.rememberSpeed && kotlin.math.abs(cfg.savedSpeed - 1f) > 0.01f) {
+        "Saved · ${PlayerPrefs.holdSpeedLabel(cfg.savedSpeed)}"
+    } else "Keep playback speed across videos"
+    val brightSub = if (cfg.rememberBrightness && cfg.savedBrightness >= 0.02f) {
+        "Saved · ${(cfg.savedBrightness * 100f).roundToInt()}%"
+    } else "Keep player brightness across videos"
+    val volSub = if (cfg.rememberVolume && cfg.savedVolume >= 0f) {
+        "Saved · ${(cfg.savedVolume * 100f).roundToInt()}%"
+    } else "Keep player volume across videos"
+
+    SettingsScroll {
+        SGroup(header = "Remember") {
+            sw("Remember video speed", cfg.rememberSpeed, speedSub) {
+                PlayerPrefs.setRememberSpeed(ctx, it)
+            }
+            sw("Remember brightness", cfg.rememberBrightness, brightSub) {
+                PlayerPrefs.setRememberBrightness(ctx, it)
+            }
+            sw("Remember volume", cfg.rememberVolume, volSub) {
+                PlayerPrefs.setRememberVolume(ctx, it)
+            }
+            sw("Resume playback", cfg.resumePlayback, "Continue videos where you left off") {
+                PlayerPrefs.setResumePlayback(ctx, it)
+            }
+        }
+        SGroup(header = "Controls & gestures") {
+            row(INSET, "Double-tap seek 5s 10s 15s 30s skip forward rewind player") {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Squircle(AppleIcons.SkipNext, cBlue)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Double-tap seek", color = TextPrimary, fontSize = 16.sp, letterSpacing = (-0.3).sp)
+                            Text(
+                                "Skip ±${cfg.doubleTapSeekSec} seconds on double-tap",
+                                color = TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PlayerPrefs.SEEK_OPTIONS.forEach { sec ->
+                            val picked = cfg.doubleTapSeekSec == sec
                             Box(
                                 Modifier
                                     .weight(1f)
-                                    .glassTile(RoundedCornerShape(12.dp), 0.12f)
-                                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                                    .height(34.dp)
+                                    .clip(Capsule)
+                                    .background(
+                                        if (picked) style.accent else Color.White.copy(alpha = if (style.dark) 0.08f else 0.72f),
+                                        Capsule
+                                    )
+                                    .border(
+                                        0.75.dp,
+                                        if (picked) style.accent.copy(alpha = 0.6f) else Separator,
+                                        Capsule
+                                    )
+                                    .clickableHaptic(kind = Hx.TICK) { PlayerPrefs.setDoubleTapSeekSec(ctx, sec) },
+                                contentAlignment = Alignment.Center
                             ) {
-                                if (draftUrl.isEmpty()) Text("https://example.com", color = TextTertiary, fontSize = 13.5.sp)
-                                androidx.compose.foundation.text.BasicTextField(
-                                    value = draftUrl,
-                                    onValueChange = { draftUrl = it },
-                                    singleLine = true,
-                                    textStyle = androidx.compose.ui.text.TextStyle(color = TextPrimary, fontSize = 13.5.sp),
-                                    cursorBrush = androidx.compose.ui.graphics.SolidColor(style.accent),
-                                    modifier = Modifier.fillMaxWidth()
+                                Text(
+                                    "${sec}s",
+                                    color = if (picked) Color.White else TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Medium
                                 )
                             }
-                            GlassPillButton("Save", onClick = {
-                                val cleaned = draftUrl.trim()
-                                s.newTabCustomUrl = if (cleaned.isNotEmpty() && !cleaned.contains("://")) "https://$cleaned" else cleaned
-                                s.save()
-                                s.notify("New tab URL saved")
-                            }, accent = true)
                         }
                     }
-                }
-                val closeDays = listOf(0, 1, 7, 30)
-                val closeIdx = closeDays.indexOf(s.autoCloseTabsDays).coerceAtLeast(0)
-                seg("Auto-close inactive", listOf("Off", "1d", "7d", "30d"), closeIdx) {
-                    s.autoCloseTabsDays = closeDays[it]
-                    s.save()
-                    if (s.autoCloseTabsDays > 0) s.pruneInactiveTabs(force = true)
-                }
-                act("Sleep idle tabs", AppleIcons.DarkMode, cIndigo, value = "${s.tabs.count { it.web != null }} active") {
-                    s.suspendAllIdleTabs()
                 }
             }
-            SGroup(
-                header = "Performance",
-                footer = "Tier: ${PerfTier.label()} · Cold start: $coldText · RAM: ${memSnap.appMb} MB · ${NetworkAdvisor.statusLabel(ctx)}"
-            ) {
-                act(
-                    "Smart clean cache",
-                    AppleIcons.DeleteSweep,
-                    cTeal,
-                    value = if (cacheBytes >= 0L) formatBytes(cacheBytes) else "…"
+            row(INSET, "Hold-to-speed 1.5x 2x 2.5x 3x long press fast forward playback speed") {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    scope.launch {
-                        val freed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            CacheManager.cleanSmart(ctx)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Squircle(AppleIcons.Speed, cOrange)
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("Hold-to-speed", color = TextPrimary, fontSize = 16.sp, letterSpacing = (-0.3).sp)
+                            Text(
+                                "Press & hold video for ${PlayerPrefs.holdSpeedLabel(cfg.holdSpeed)}",
+                                color = TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
                         }
-                        cacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            CacheManager.cacheSizeBytes(ctx)
-                        }
-                        s.notify(if (freed > 1024L) "Freed ${formatBytes(freed)} cache" else "Cache is already clean")
                     }
-                }
-                act(
-                    "Run quick benchmark",
-                    AppleIcons.Speed,
-                    cGreen,
-                    value = if (benchBusy) "Running…" else coldText
-                ) {
-                    if (!benchBusy) {
-                        benchBusy = true
-                        scope.launch {
-                            val rep = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                                PerfBenchmark.run(ctx, s)
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PlayerPrefs.HOLD_SPEED_OPTIONS.forEach { spd ->
+                            val picked = kotlin.math.abs(cfg.holdSpeed - spd) < 0.05f
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .height(34.dp)
+                                    .clip(Capsule)
+                                    .background(
+                                        if (picked) style.accent else Color.White.copy(alpha = if (style.dark) 0.08f else 0.72f),
+                                        Capsule
+                                    )
+                                    .border(
+                                        0.75.dp,
+                                        if (picked) style.accent.copy(alpha = 0.6f) else Separator,
+                                        Capsule
+                                    )
+                                    .clickableHaptic(kind = Hx.TICK) { PlayerPrefs.setHoldSpeed(ctx, spd) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    PlayerPrefs.holdSpeedLabel(spd),
+                                    color = if (picked) Color.White else TextPrimary,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (picked) FontWeight.SemiBold else FontWeight.Medium
+                                )
                             }
-                            benchBusy = false
-                            benchReport = rep
                         }
                     }
                 }
             }
-            SGroup(header = "Support") {
-                act("Copy log", AppleIcons.Copy, cBlue, value = if (logBusy) "Collecting…" else null) {
-                    if (!logBusy) {
-                        logBusy = true
-                        AppLog.collect(ctx) { text ->
-                            logBusy = false
-                            s.notify(if (AppLog.copy(ctx, text)) "Log copied" else "Couldn't copy the log")
-                        }
-                    }
-                }
-                act("Clear log", AppleIcons.DeleteSweep, cGray) { AppLog.clear(); s.notify("Log cleared") }
-            }
-            SGroup {
-                act("Reset all settings", AppleIcons.Refresh, cRed, destructive = true, onClick = onReset)
+            sw("Swipe gestures", cfg.swipeGestures, "Brightness, volume & horizontal seek") {
+                PlayerPrefs.setSwipeGestures(ctx, it)
             }
         }
-
-        benchReport?.let { rep ->
-            GlassConfirmDialog(
-                title = "Device benchmark",
-                message = rep.toCopyText().removePrefix("=== Aurex Performance Benchmark ===\n"),
-                confirmLabel = "Copy",
-                onConfirm = {
-                    s.copy(rep.toCopyText())
-                    benchReport = null
-                },
-                onDismiss = { benchReport = null }
-            )
+        SGroup(header = "Playback") {
+            sw("Auto fullscreen landscape", cfg.autoLandscape, "Match screen orientation to video") {
+                PlayerPrefs.setAutoLandscape(ctx, it)
+                s.autoLandscape = it
+                s.save()
+            }
+            sw("Auto-play next", cfg.autoPlayNext, "Continue to next video in queue") {
+                PlayerPrefs.setAutoPlayNext(ctx, it)
+            }
+        }
+        SGroup {
+            act("Reset player settings", AppleIcons.Refresh, cGray) {
+                PlayerPrefs.reset(ctx)
+                s.autoLandscape = true
+                s.save()
+                s.notify("Player settings reset")
+            }
         }
     }
 }

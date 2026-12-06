@@ -378,6 +378,10 @@ class FilterEngine {
         if (type != 0) {
             if (r.types != 0 && (r.types and type) == 0) return false
             if (r.notTypes != 0 && (r.notTypes and type) != 0) return false
+        } else {
+            // Main-frame navigation check: subresource-only rules ($script, $image, $ping, $xhr, $subdocument)
+            // must NEVER block top-level webpage links or search-engine clicks!
+            if (r.types != 0) return false
         }
         val dm = r.domains
         if (dm != null && (pageHost.isEmpty() || !domainIn(pageHost, dm))) return false

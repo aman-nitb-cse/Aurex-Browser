@@ -46,15 +46,16 @@ object MediaTools {
         val long = max(width, height)
         val short = min(width, height).coerceAtLeast(1)
         return when {
-            long >= 7600 -> "8K"
-            long >= 3800 -> "4K"
-            long >= 2500 -> "2K"
-            long >= 1900 -> "1080p"
-            long >= 1260 -> "720p"
-            long >= 840 -> "480p"
-            long >= 630 -> "360p"
-            long >= 420 -> "240p"
-            else -> "${short}p"
+            long >= 7600 || short >= 4300 -> "8K"
+            long >= 3800 || short >= 2140 -> "4K"
+            long >= 2500 || short >= 1420 -> "2K"
+            long >= 1860 || short >= 1060 -> "1080p"
+            long >= 1240 || short >= 700 -> "720p"
+            long >= 820 || short >= 460 -> "480p"
+            long >= 620 || short >= 350 -> "360p"
+            long >= 410 || short >= 230 -> "240p"
+            short >= 144 -> "${short}p"
+            else -> ""
         }
     }
 
@@ -133,19 +134,24 @@ object MediaTools {
         return qualityLabel(i.width, i.height)
     }
 
-    /** Opens a finished download: audio files open in Aurex's dedicated AudioPlayerActivity; videos in PlayerActivity. */
+    /** Opens a finished download directly in Aurex Player's window with a fast, smooth 150ms fade-scale transition (no double-hop). */
     fun playLocal(ctx: Context, file: File, title: String, accent: Int? = null, sourceUrl: String? = null) {
-        BrowserState.onExternalPlayerStarting()
-        val targetClass = if (isAudioFile(file)) AudioPlayerActivity::class.java else PlayerActivity::class.java
+        val isAud = isAudioFile(file)
+        MediaCoordinator.claim(if (isAud) MediaOwner.AUDIO_ENGINE else MediaOwner.PLAYER_VIDEO, ctx.applicationContext)
+        val uriStr = android.net.Uri.fromFile(file).toString()
+        MediaHubStore.recordPlayedUri(ctx, uriStr)
+        val targetClass = if (isAud) AudioPlayerActivity::class.java else PlayerActivity::class.java
         val intent = Intent(ctx, targetClass)
-            .putExtra("url", android.net.Uri.fromFile(file).toString())
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .putExtra("url", uriStr)
             .putExtra("path", file.absolutePath)
             .putExtra("title", title)
             .putExtra("local", true)
         if (!sourceUrl.isNullOrBlank()) intent.putExtra("sourceUrl", sourceUrl)
         if (accent != null) intent.putExtra("accent", accent)
-        if (ctx !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { ctx.startActivity(intent) }
+        val opts = android.app.ActivityOptions.makeCustomAnimation(ctx, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit).toBundle()
+        runCatching { ctx.startActivity(intent, opts) }
+            .onFailure { runCatching { ctx.startActivity(intent) } }
     }
 
     /** Opens a remote audio stream directly in Aurex's dedicated AudioPlayerActivity. */
@@ -158,7 +164,7 @@ object MediaTools {
         cookie: String? = null,
         referer: String? = null
     ) {
-        BrowserState.onExternalPlayerStarting()
+        MediaCoordinator.claim(MediaOwner.AUDIO_ENGINE, ctx.applicationContext)
         val intent = Intent(ctx, AudioPlayerActivity::class.java)
             .putExtra("url", url)
             .putExtra("title", title)
@@ -170,7 +176,8 @@ object MediaTools {
                 if (!referer.isNullOrBlank()) putExtra("referer", referer)
             }
         if (ctx !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { ctx.startActivity(intent) }
+        val opts = android.app.ActivityOptions.makeCustomAnimation(ctx, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit).toBundle()
+        runCatching { ctx.startActivity(intent, opts) }.onFailure { runCatching { ctx.startActivity(intent) } }
     }
 }
 

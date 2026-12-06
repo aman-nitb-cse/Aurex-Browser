@@ -99,8 +99,6 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
 import java.io.File
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -114,7 +112,6 @@ private val PlayerEdge = 38.dp
 class PlayerActivity : ComponentActivity() {
     private lateinit var player: ExoPlayer
     private lateinit var meter: androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
-    private var mediaSession: MediaSession? = null
     /** Compose follows a player swap (seamless quality switch) through this. */
     private val playerRef = mutableStateOf<ExoPlayer?>(null)
     private var activeSurfaceView: SurfaceView? = null
@@ -124,6 +121,66 @@ class PlayerActivity : ComponentActivity() {
     private var backgroundPlay = true
     private var autoPip = true
     private var pipRequested = false
+    private var suppressPip = false
+    private var suppressPipToken = 0
+    private var pipTransitioningAtMs = 0L
+    private var pipEnterRequestedAtMs = 0L
+    private var handoffToInAppPip = false
+
+    private fun suppressAutoPipTemporarily() {
+        suppressPip = true
+        val tok = ++suppressPipToken
+        if (Build.VERSION.SDK_INT >= 31 && !isDestroyed) {
+            runCatching {
+                setPictureInPictureParams(
+                    PictureInPictureParams.Builder().setAutoEnterEnabled(false).build()
+                )
+            }
+        }
+        window?.decorView?.postDelayed({
+            if (tok == suppressPipToken && !isDestroyed) {
+                suppressPip = false
+                lastPipSig = ""
+                if (::player.isInitialized) refreshPip()
+            }
+        }, 1_400L)
+    }
+
+    override fun startActivity(intent: Intent?, options: Bundle?) {
+        suppressAutoPipTemporarily()
+        super.startActivity(intent, options)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+        suppressAutoPipTemporarily()
+        super.startActivityForResult(intent, requestCode, options)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun startIntentSenderForResult(
+        intent: android.content.IntentSender,
+        requestCode: Int,
+        fillInIntent: Intent?,
+        flagsMask: Int,
+        flagsValues: Int,
+        extraFlags: Int,
+        options: Bundle?
+    ) {
+        suppressAutoPipTemporarily()
+        super.startIntentSenderForResult(intent, requestCode, fillInIntent, flagsMask, flagsValues, extraFlags, options)
+    }
+    private var isVaultVideo = false
+    @Volatile private var lastKnownPipRect: android.graphics.Rect? = null
+    private val pendingSelfPipCloseRun = Runnable {
+        if (!isFinishing && !isDestroyed && !handoffToInAppPip && !audioOnly &&
+            (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode) &&
+            !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
+        ) {
+            if (::player.isInitialized) runCatching { player.pause() }
+            finish()
+        }
+    }
     private val pipModeState = mutableStateOf(false)
 
     // What was asked for
@@ -144,6 +201,8 @@ class PlayerActivity : ComponentActivity() {
     private val resolvedTitle = mutableStateOf("")
     private val choices = mutableStateOf<List<YtDlpEngine.StreamChoice>>(emptyList())
     private val choiceIndex = mutableIntStateOf(-1)
+    private val ytAudioTracks = mutableStateOf<List<YtDlpEngine.AudioTrackOption>>(emptyList())
+    private val ytAudioIndex = mutableIntStateOf(0)
     private var resolvedUa: String? = null
     private var triedResolve = false
     private var canResolve = false
@@ -221,6 +280,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun orientFor(portrait: Boolean) {
+        autoLandscape = PlayerPrefs.autoLandscape(this)
         if (!autoLandscape && !portrait) return
         requestedOrientation = if (portrait) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -243,6 +303,17 @@ class PlayerActivity : ComponentActivity() {
         }
     }
     private var posKey = ""
+    private val posCheckpointRun = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed || handoffToInAppPip) return
+            if (::player.isInitialized && player.isPlaying) savePosition()
+            handler.postDelayed(this, 4_000L)
+        }
+    }
+    private var videoQueueUris: List<String> = emptyList()
+    private var videoQueueTitles: List<String> = emptyList()
+    private var videoQueueSizes: LongArray = LongArray(0)
+    private var activeQueueIdx: Int = 0
 
     // Page <-> player sync (see PlayerSync): on close the page video continues from here.
     private var syncBack = false
@@ -352,7 +423,7 @@ class PlayerActivity : ComponentActivity() {
                 ACTION_PIP_AUDIO -> enterAudioOnly()
                 ACTION_PIP_NEXT -> {
                     if (player.hasNextMediaItem()) {
-                        player.seekToNextMediaItem(); player.play(); refreshPip()
+                        savePosition(); player.seekToNextMediaItem(); player.play(); refreshPip()
                     }
                 }
             }
@@ -405,12 +476,13 @@ class PlayerActivity : ComponentActivity() {
 
         override fun prev() {
             if (player.currentPosition > 3_000L || !player.hasPreviousMediaItem()) player.seekTo(0L)
-            else player.seekToPreviousMediaItem()
+            else { savePosition(); player.seekToPreviousMediaItem() }
             MediaNotif.poke()
         }
 
         override fun next(): Boolean {
             if (!player.hasNextMediaItem()) return false
+            savePosition()
             player.seekToNextMediaItem()
             player.play()
             MediaNotif.poke()
@@ -420,26 +492,36 @@ class PlayerActivity : ComponentActivity() {
         override fun seekTo(ms: Long) { player.seekTo(ms) }
     }
 
-    /** Shows / updates the card while a downloaded video plays; a pause keeps it (resume from the card). */
+    /** Shows / updates the unified Dynamic Island & Media Card for ANY video playing in Aurex Player (local OR online). */
     private fun localCard(playing: Boolean) {
-        if (!isLocal) return
+        if (isVaultVideo || handoffToInAppPip || isFinishing || isDestroyed) return
         if (!playing && (wantsPlay() || !cardUp)) return        // a buffering dip is not a pause; nothing shown yet = nothing to keep
-        val name = introTitle.ifBlank {
+        if (!playing && !MediaCoordinator.isOwner(MediaOwner.PLAYER_VIDEO)) return
+        val name = resolvedTitle.value.ifBlank { introTitle }.ifBlank {
             runCatching { File(android.net.Uri.parse(firstUrl).path.orEmpty()).nameWithoutExtension }.getOrNull().orEmpty()
-        }.ifBlank { "Downloaded video" }
+        }.ifBlank { "Aurex Player" }
+        val artTargetUrl = if (isLocal) firstUrl else (pageUrl?.takeIf { it.isNotBlank() } ?: firstUrl)
+        val hostLabel = if (isLocal) "Aurex Player" else hostOf(artTargetUrl).ifBlank { "Aurex Player" }
         val i = Intent(this, BrowserMediaService::class.java)
             .putExtra(BrowserMediaService.EXTRA_PLAYING, true)
             .putExtra(BrowserMediaService.EXTRA_PAUSED, !playing)
             .putExtra(BrowserMediaService.EXTRA_LOCAL, true)
             .putExtra(BrowserMediaService.EXTRA_TITLE, name)
-            .putExtra(BrowserMediaService.EXTRA_HOST, if (firstUrl.startsWith("content:", true)) "Video" else "Downloads")
-            .putExtra(BrowserMediaService.EXTRA_URL, firstUrl)
+            .putExtra(BrowserMediaService.EXTRA_HOST, hostLabel)
+            .putExtra(BrowserMediaService.EXTRA_URL, artTargetUrl)
+            .putExtra(BrowserMediaService.EXTRA_ART_URL, "")
             .putExtra(BrowserMediaService.EXTRA_ACCENT, 0xFF0A84FF.toInt())
         runCatching {
             if (playing) {
+                MediaCoordinator.claim(MediaOwner.PLAYER_VIDEO, applicationContext, isSameVideoHandoff = MediaCoordinator.isOwner(MediaOwner.PLAYER_VIDEO))
                 MediaNotif.attachLocal(applicationContext, localCtl)
                 cardUp = true
-                if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                if (Build.VERSION.SDK_INT >= 26) {
+                    i.putExtra(BrowserMediaService.EXTRA_EXPECT_FGS, true)
+                    startForegroundService(i)
+                } else {
+                    startService(i)
+                }
             } else {
                 startService(i)
             }
@@ -497,12 +579,32 @@ class PlayerActivity : ComponentActivity() {
         return if (uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) hostOf(uri.toString()) else "Video"
     }
 
+    private fun bringTaskToFront(targetTaskId: Int): Boolean = runCatching {
+        val am = getSystemService(android.app.ActivityManager::class.java) ?: return false
+        val match = am.appTasks?.firstOrNull { t ->
+            val info = t.taskInfo
+            val tid = if (Build.VERSION.SDK_INT >= 29) info.taskId else @Suppress("DEPRECATION") info.id
+            tid == targetTaskId
+        }
+        if (match != null) {
+            match.moveToFront()
+            true
+        } else false
+    }.getOrDefault(false)
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_RECLAIM_PIP, false) && LocalVideoPip.active) {
+            setIntent(intent)
+            recreate()
+            return
+        }
+        if (intent.getBooleanExtra(EXTRA_FROM_NOTIF, false)) return
         val ext = intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND
+        val incomingQueue = intent.getStringArrayListExtra("queueUris")
         val incoming = (if (ext) extractExternalUri(intent)?.toString() else intent.getStringExtra("url"))?.trim()
-        // Notification tap / bring-to-front carries no video URI: keep the running player intact!
-        if (incoming.isNullOrBlank() || incoming == firstUrl) return
+        if (incoming.isNullOrBlank()) return
+        if (incomingQueue.isNullOrEmpty() && incoming == firstUrl && videoQueueUris.isEmpty()) return
         savePosition()
         setIntent(intent)
         recreate()
@@ -510,20 +612,54 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // No slide / fade between the in-app player and this one, and never the light app background in between:
-        // that was the 'player opens again + jitter' when a quality above FHD was picked.
-        noTransition()
+        val fromNotif = intent?.getBooleanExtra(EXTRA_FROM_NOTIF, false) == true
+        val existing = liveInstance
+        if (fromNotif && existing != null && existing !== this && !existing.isFinishing && !existing.isDestroyed) {
+            bringTaskToFront(existing.taskId)
+            finish()
+            return
+        }
+        liveInstance = this
+        // 0ms invisible cut during inline-player handoff OR External System PiP expand!
+        if (intent.getBooleanExtra("sync", false) ||
+            intent.getBooleanExtra("qualitySwitch", false) ||
+            intent.getBooleanExtra(EXTRA_SEAMLESS_EXPAND, false)
+        ) {
+            noTransition()
+        }
         window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+        window.decorView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode && !handoffToInAppPip) {
+                capturePipScreenRect()?.let { r ->
+                    if (r.left != 0 || r.top != 0) lastKnownPipRect = r
+                }
+            }
+        }
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        isVaultVideo = intent.getBooleanExtra(EXTRA_VAULT_MODE, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (isVaultVideo) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
         applySystemBars()
 
+        val reclaimFromLocalPip = (intent.getBooleanExtra(EXTRA_RECLAIM_PIP, false) || fromNotif) && LocalVideoPip.active
+        MediaCoordinator.claim(MediaOwner.PLAYER_VIDEO, applicationContext, keepLocalVideoPip = reclaimFromLocalPip, isSameVideoHandoff = reclaimFromLocalPip, suppressCard = isVaultVideo)
         val isExternalAction = intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND
-        if (isExternalAction) BrowserState.onExternalPlayerStarting()
         val extUri = if (isExternalAction) extractExternalUri(intent) else null
-        val rawUrl = if (isExternalAction) extUri?.toString() else intent.getStringExtra("url")
+        val rawUrl = when {
+            reclaimFromLocalPip -> LocalVideoPip.url.ifBlank { intent.getStringExtra("url") }
+            isExternalAction -> extUri?.toString()
+            else -> intent.getStringExtra("url")
+        }
         val url = rawUrl?.trim()
         if (url.isNullOrBlank()) { finish(); return }
+        if (isExternalAction && MediaHubStore.isDefaultProbeUri(url)) {
+            Haptics.fire(null, Hx.SUCCESS)
+            Toast.makeText(this, AppLang.translate("Aurex Player set as default video player"), Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: run { finish(); return }
         val scheme = uri.scheme?.lowercase().orEmpty()
         val allowedScheme = scheme == "content" || scheme == "file" || scheme == "http" || scheme == "https" ||
@@ -545,19 +681,29 @@ class PlayerActivity : ComponentActivity() {
         } else if (!isExternalAction && autoLandscape && intent.getBooleanExtra("landscape", false)) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
-        isLocal = (!isExternalAction && intent.getBooleanExtra("local", false)) || scheme == "file" || scheme == "content"
-        if (isLocal && !keepOrient) peekLocalOrientation(url)
+        isLocal = if (reclaimFromLocalPip) LocalVideoPip.isLocal
+            else ((!isExternalAction && intent.getBooleanExtra("local", false)) || scheme == "file" || scheme == "content")
+        if (reclaimFromLocalPip && !keepOrient) {
+            orientFor(LocalVideoPip.aspectRatio < 1f)
+            needOrient = false
+        } else if (isLocal && !keepOrient) {
+            peekLocalOrientation(url)
+        }
         firstUrl = url
         syncBack = !isExternalAction && intent.getBooleanExtra("sync", false)
         syncSeek = !isExternalAction && !intent.getBooleanExtra("syncLive", false)
         if (syncBack && intent.getBooleanExtra("handoff", false)) startHandoff()
         firstAudio = if (isExternalAction) null else intent.getStringExtra("audioUrl")
             ?.takeIf { it.isNotBlank() && it != url && isMediaUrl(it) }
-        pageUrl = if (isExternalAction) null else intent.getStringExtra("pageUrl")?.takeIf { it.isNotBlank() }
-        val title = if (isExternalAction) {
-            externalTitleFor(intent, uri, contentMeta.title)
-        } else {
-            intent.getStringExtra("title").orEmpty().ifBlank { contentMeta.title }
+        pageUrl = when {
+            reclaimFromLocalPip -> LocalVideoPip.pageUrl?.takeIf { it.isNotBlank() } ?: intent.getStringExtra("pageUrl")?.takeIf { it.isNotBlank() }
+            isExternalAction -> null
+            else -> intent.getStringExtra("pageUrl")?.takeIf { it.isNotBlank() }
+        }
+        val title = when {
+            reclaimFromLocalPip -> LocalVideoPip.title.ifBlank { intent.getStringExtra("title").orEmpty() }
+            isExternalAction -> externalTitleFor(intent, uri, contentMeta.title)
+            else -> intent.getStringExtra("title").orEmpty().ifBlank { contentMeta.title }
         }
         introTitle = title
         playUrlState.value = url
@@ -617,10 +763,18 @@ class PlayerActivity : ComponentActivity() {
         hiResBytes = (heapMb * 0.40).toInt().coerceIn(96, 220) * 1024 * 1024
         // One bandwidth meter for the whole player (and for the standby player of a quality switch).
         meter = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.Builder(this).build()
-        player = newExo()
+        val reclaimed = if (reclaimFromLocalPip) LocalVideoPip.reclaim() else null
+        if (reclaimed == null) LocalVideoPip.close()
+        player = reclaimed?.player ?: newExo()
+        if (reclaimed != null) {
+            videoQueueUris = reclaimed.queueUris
+            videoQueueTitles = reclaimed.queueTitles
+            videoQueueSizes = reclaimed.queueSizes
+            activeQueueIdx = reclaimed.queueIndex
+            if (reclaimed.contentSize > 0L) externalContentSize = reclaimed.contentSize
+            if (reclaimed.posKey.isNotBlank()) posKey = reclaimed.posKey
+        }
         playerRef.value = player
-        // A downloaded video gets the app's own card (BrowserMediaService); online playback uses lightweight native MediaSession.
-        if (!isLocal) ensureNativeSession()
 
         val prefs = getSharedPreferences("liquid", Context.MODE_PRIVATE)
         backgroundPlay = prefs.getBoolean("backgroundPlay", true)
@@ -644,9 +798,9 @@ class PlayerActivity : ComponentActivity() {
                     netRetries = 0; reResolves = 0; endSwitching()
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    savePosition()
                 }
                 refreshPip()
-                syncNativeSession()
                 localCard(isPlaying)
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -657,6 +811,7 @@ class PlayerActivity : ComponentActivity() {
                 refreshPip()
                 if (cardUp) MediaNotif.poke()
                 if (playbackState == Player.STATE_READY) lastReadyAt = SystemClock.elapsedRealtime()
+                else if (playbackState == Player.STATE_ENDED) savePosition(clearEnded = true)
                 else if (playbackState == Player.STATE_BUFFERING && lastReadyAt > 0L) onPossibleStall()
                 if (playbackState == Player.STATE_READY && exactStart) {
                     // the exact start is done: scrubbing is snappy (nearest keyframe) again
@@ -692,12 +847,37 @@ class PlayerActivity : ComponentActivity() {
             override fun onPositionDiscontinuity(
                 oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int
             ) {
-                if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
+                if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
                     lastSeekAt = SystemClock.elapsedRealtime()
+                    savePosition()
+                }
             }
             override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
-                // next / previous video of a list: decide the orientation again for the new video
-                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) needOrient = true
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
+                    needOrient = true
+                    if (videoQueueUris.isNotEmpty() && ::player.isInitialized) {
+                        val nextIdx = player.currentMediaItemIndex
+                        if (nextIdx in videoQueueUris.indices && nextIdx != activeQueueIdx) {
+                            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                                savePosition(clearEnded = true)
+                            }
+                            activeQueueIdx = nextIdx
+                            val nextUrl = videoQueueUris[nextIdx]
+                            val nextTitle = videoQueueTitles.getOrNull(nextIdx).orEmpty()
+                            val nextSize = videoQueueSizes.getOrNull(nextIdx) ?: 0L
+                            firstUrl = nextUrl
+                            externalContentSize = nextSize
+                            introTitle = nextTitle
+                            resolvedTitle.value = nextTitle
+                            playUrlState.value = nextUrl
+                            lastValidPosMs = 0L
+                            posKey = "pos2_" + resumeId(nextUrl, null, false, true, nextTitle).hashCode()
+                            if (!isVaultVideo) MediaHubStore.recordPlayedUri(this@PlayerActivity, nextUrl)
+                            refreshPip()
+                            localCard(wantsPlay())
+                        }
+                    }
+                }
                 if (cardUp) MediaNotif.poke()
             }
             override fun onPlayerError(error: PlaybackException) {
@@ -767,6 +947,9 @@ class PlayerActivity : ComponentActivity() {
                 glow = prefs.getBoolean("glow", true),
                 mode = ThemeModes.DARK
             ) {
+                androidx.activity.compose.BackHandler(enabled = !pipModeState.value) {
+                    handleBackToPip()
+                }
                 PlayerScreen(
                     player = playerRef.value ?: player,
                     title = resolvedTitle.value.ifBlank { title.ifBlank { hostOf(url) } },
@@ -790,9 +973,11 @@ class PlayerActivity : ComponentActivity() {
                     },
                     switching = qualitySwitching.value,
                     onRetry = { retry() },
-                    onClose = { finish() },
+                    onClose = { handleBackToPip() },
                     onPip = { enterPip() },
                     onDownload = { download() },
+                    isVaultVideo = isVaultVideo,
+                    isReclaimed = reclaimed != null,
                     onSurfaceReady = { activeSurfaceView = it },
                     extSubCues = extSubCues.value,
                     extSubName = extSubName.value,
@@ -805,25 +990,78 @@ class PlayerActivity : ComponentActivity() {
                         extSubCues.value = emptyList()
                         extSubName.value = ""
                     },
+                    externalAudioTracks = ytAudioTracks.value.map { it.label },
+                    externalAudioIndex = ytAudioIndex.intValue,
+                    onSelectExternalAudio = { idx ->
+                        switchExternalAudioSeamlessly(idx)
+                    },
                     sponsorBlockEnabled = SponsorBlock.isEnabled(this@PlayerActivity)
                 )
             }
         }
 
+        // If reclaimed from in-app PiP / Audio Pill, playerListener is already attached above and ExoPlayer is live!
+        handler.removeCallbacks(posCheckpointRun)
+        handler.postDelayed(posCheckpointRun, 4_000L)
+        if (reclaimed != null) {
+            localCard(wantsPlay())
+            runCatching { setPictureInPictureParams(buildPipParams()) }
+            return
+        }
+        // Apply saved playback speed & queue auto-next preference right on startup
+        player.pauseAtEndOfMediaItems = !PlayerPrefs.autoPlayNext(this)
+        if (PlayerPrefs.rememberSpeed(this)) {
+            val savedSpd = PlayerPrefs.savedSpeed(this)
+            if (abs(savedSpd - 1f) > 0.01f) runCatching { player.setPlaybackSpeed(savedSpd) }
+        }
         // An explicit start position (extra "startMs") wins over the saved resume position.
         val resume = if (intent.hasExtra("startMs")) intent.getLongExtra("startMs", 0L) + handoffLeadMs()
-        else prefs.getLong(posKey, 0L)
-        val localFile = if (isLocal) FragFix.localFile(url) else null
-        if (localFile != null) {
-            val safeResume = if (resume > 0L) {
-                val localDur = MediaTools.probe(localFile)?.durationMs ?: 0L
-                if (localDur > 5_000L && resume >= localDur - 3_000L) 0L else resume
-            } else 0L
-            // A downloaded file is already on the phone: it starts at once, nothing is prepared or rewritten first.
-            // HLS downloads have no seek index; it is read from the file's fragment headers in memory (a few ms), so
-            // seeking and the duration work like in VLC / MX - for every codec, and the file itself is never touched.
-            if (FragFix.needsFix(localFile)) playIndexed(localFile, safeResume) else playDirect(safeResume)
-        } else if (canResolve && cdn) startResolve(resume) else playDirect(resume)
+        else if (PlayerPrefs.resumePlayback(this)) prefs.getLong(posKey, 0L) else 0L
+        val qUris = if (!isExternalAction) intent.getStringArrayListExtra("queueUris") else null
+        if (isLocal && !qUris.isNullOrEmpty() && qUris.size > 1) {
+            videoQueueUris = qUris
+            videoQueueTitles = intent.getStringArrayListExtra("queueTitles").orEmpty()
+            videoQueueSizes = intent.getLongArrayExtra("queueSizes") ?: LongArray(0)
+            activeQueueIdx = intent.getIntExtra("queueStart", 0).coerceIn(0, qUris.lastIndex)
+            val startUrl = videoQueueUris[activeQueueIdx]
+            val startTitle = videoQueueTitles.getOrNull(activeQueueIdx).orEmpty().ifBlank { title }
+            val startSize = videoQueueSizes.getOrNull(activeQueueIdx) ?: externalContentSize
+            firstUrl = startUrl
+            externalContentSize = startSize
+            introTitle = startTitle
+            resolvedTitle.value = startTitle
+            playUrlState.value = startUrl
+            posKey = "pos2_" + resumeId(startUrl, null, false, true, startTitle).hashCode()
+            val qResume = if (intent.hasExtra("startMs")) intent.getLongExtra("startMs", 0L) else if (PlayerPrefs.resumePlayback(this)) prefs.getLong(posKey, 0L) else 0L
+            val df = dataFactory(emptyMap())
+            val defExt = localExtractorsFactory()
+            val sources = videoQueueUris.map { itemUrl ->
+                val lf = FragFix.localFile(itemUrl)
+                if (lf != null && FragFix.needsFix(lf)) {
+                    ProgressiveMediaSource.Factory(df, ExtractorsFactory { arrayOf<Extractor>(FragIndex.IndexedExtractor(lf)) })
+                        .createMediaSource(MediaItem.fromUri(Uri.fromFile(lf)))
+                } else {
+                    ProgressiveMediaSource.Factory(df, defExt).createMediaSource(MediaItem.fromUri(Uri.parse(itemUrl)))
+                }
+            }
+            applyAdaptiveTrackPref(player)
+            if (qResume > 0L) {
+                exactStart = true
+                player.setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
+            }
+            player.setMediaSources(sources, activeQueueIdx, qResume.coerceAtLeast(0L))
+            player.prepare()
+            player.playWhenReady = true
+        } else {
+            val localFile = if (isLocal) FragFix.localFile(url) else null
+            if (localFile != null) {
+                val safeResume = if (resume > 0L) {
+                    val localDur = MediaTools.probe(localFile)?.durationMs ?: 0L
+                    if (localDur > 5_000L && resume >= localDur - 3_000L) 0L else resume
+                } else 0L
+                if (FragFix.needsFix(localFile)) playIndexed(localFile, safeResume) else playDirect(safeResume)
+            } else if (canResolve && cdn) startResolve(resume) else playDirect(resume)
+        }
         runCatching { setPictureInPictureParams(buildPipParams()) }
     }
 
@@ -903,7 +1141,7 @@ class PlayerActivity : ComponentActivity() {
     private fun begin(src: MediaSource, startMs: Long) {
         // A quality switch continues at the same second. With CLOSEST_SYNC the new stream snapped to ITS nearest keyframe
         // (seconds away in 4K / 8K), so the progress bar jumped forward / back. EXACT decodes up to the real position.
-        if (startMs > 0L && !isLocal) {
+        if (startMs > 0L) {
             exactStart = true
             player.setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT)
         }
@@ -1019,9 +1257,12 @@ class PlayerActivity : ComponentActivity() {
 
     private fun applyResolved(r: YtDlpEngine.ResolvedMedia, startMs: Long) {
         resolvedTitle.value = r.title
+        if (cardUp) localCard(wantsPlay())
         resolvedUa = r.userAgent
         if (r.durationSec > 0) knownDurationMs.longValue = (r.durationSec * 1000).toLong()
         choices.value = r.choices
+        ytAudioTracks.value = r.audioTracks
+        ytAudioIndex.intValue = r.audioTracks.indexOfFirst { it.isDefault }.takeIf { it >= 0 } ?: 0
         // The 4K / 8K decoder answers are looked up once per stream (MediaCodecList is slow the first time). Do it here,
         // off the main thread, so tapping 4K later costs nothing.
         r.choices.filter { DeviceCaps.tier(it) >= 2160 }.takeIf { it.isNotEmpty() }?.let { warm ->
@@ -1044,8 +1285,53 @@ class PlayerActivity : ComponentActivity() {
         }
         resolving.value = false
         if (wanted != null) { selectChoice(wanted, startMs); return }
-        // Nothing was picked: the list is sharp -> soft, so start with the sharpest stream this phone decodes in hardware.
+        // On slow/data-saver connections, start fast at <= 480p instead of stalling on 1080p/4K;
+        // on normal connections, start with the sharpest hardware-decoded stream.
+        if (NetworkAdvisor.isSlowOrDataSaver(this)) {
+            val slowIdx = r.choices.withIndex()
+                .filter { DeviceCaps.tier(it.value) in 1..480 && hwDecodes(it.value) }
+                .maxByOrNull { DeviceCaps.tier(it.value) }?.index
+                ?: r.choices.withIndex()
+                    .filter { it.value.height > 0 }
+                    .minByOrNull { it.value.height }?.index
+                ?: 0
+            selectChoice(slowIdx, startMs)
+            return
+        }
         selectChoice(r.choices.indexOfFirst { it.height > 0 && hwDecodes(it) }.takeIf { it >= 0 } ?: 0, startMs)
+    }
+
+    @Volatile private var lastValidPosMs: Long = 0L
+
+    private fun safeCurrentPositionMs(): Long {
+        val cur = if (::player.isInitialized) runCatching { player.currentPosition }.getOrDefault(0L) else 0L
+        if (cur > 0L) {
+            lastValidPosMs = cur
+            return cur
+        }
+        return lastValidPosMs.coerceAtLeast(0L)
+    }
+
+    /**
+     * Switches YouTube multi-language audio track seamlessly with ZERO restart, ZERO black frame, and ZERO spinner:
+     *  - While playing (`canHotSwitch()`): spins up the warm standby ExoPlayer ahead of the live frame and
+     *    hands over picture + new audio in 1 single frame (`swapNow()`).
+     *  - While paused/buffering: applies at the exact preserved timestamp (`SeekParameters.EXACT`) without restarting at 0:00.
+     */
+    private fun switchExternalAudioSeamlessly(idx: Int) {
+        if (idx !in ytAudioTracks.value.indices || idx == ytAudioIndex.intValue) return
+        val curChoiceIdx = choiceIndex.intValue
+        val c = choices.value.getOrNull(curChoiceIdx) ?: return
+        ytAudioIndex.intValue = idx
+        val safePos = safeCurrentPositionMs()
+        if (canHotSwitch()) {
+            standbyTries = 0
+            if (startHotSwitch(curChoiceIdx, c, isAudioSwitch = true)) return
+        }
+        cancelStandby()
+        val hadMedia = player.mediaItemCount > 0
+        val wasPlayWhenReady = player.playWhenReady
+        applyChoice(c, safePos, hadMedia, wasPlayWhenReady)
     }
 
     private fun selectChoice(index: Int, startMs: Long, instant: Boolean = false) {
@@ -1114,7 +1400,10 @@ class PlayerActivity : ComponentActivity() {
             }
             return m
         }
-        return source(c.video, c.audio, withSite(c.vHeaders), withSite(c.aHeaders), c.hls)
+        val extAud = ytAudioTracks.value.getOrNull(ytAudioIndex.intValue)
+        val useAudioUrl = if (c.audio != null && extAud != null && ytAudioTracks.value.size > 1) extAud.url else c.audio
+        val useAudioHdr = if (c.audio != null && extAud != null && ytAudioTracks.value.size > 1) extAud.headers else c.aHeaders
+        return source(c.video, useAudioUrl, withSite(c.vHeaders), withSite(useAudioHdr), c.hls)
     }
 
     /** The plain switch: the current player is given the new stream (a short load, same second). */
@@ -1153,15 +1442,19 @@ class PlayerActivity : ComponentActivity() {
     /** Data the standby must already hold beyond the switch point, so nothing can run dry right after it. */
     private fun hotAheadMs(c: YtDlpEngine.StreamChoice): Long = if (isHi(c)) 2_000L else 1_200L
 
-    private fun startHotSwitch(index: Int, c: YtDlpEngine.StreamChoice): Boolean {
+    private fun startHotSwitch(index: Int, c: YtDlpEngine.StreamChoice, isAudioSwitch: Boolean = false): Boolean {
         cancelStandby()
         val dur = player.duration
-        val park = player.currentPosition.coerceAtLeast(0L) + hotLeadMs(c)
+        val lead = if (isAudioSwitch) (if (isHi(c)) 1_800L else 1_250L) else hotLeadMs(c)
+        val curPos = safeCurrentPositionMs()
+        val park = curPos + lead
         if (dur != C.TIME_UNSET && dur > 0L && park > dur - 2_000L) return false   // last seconds: the plain switch is fine
         return runCatching {
             val sb = newExo(handleAudioFocus = false)
             sb.volume = 0f
             sb.playbackParameters = player.playbackParameters
+            sb.repeatMode = player.repeatMode
+            sb.pauseAtEndOfMediaItems = player.pauseAtEndOfMediaItems
             sb.trackSelectionParameters = player.trackSelectionParameters.buildUpon().clearOverrides().build()
             // A hidden surface: the decoder starts and decodes the first picture now, not at the moment of the switch.
             runCatching {
@@ -1243,8 +1536,7 @@ class PlayerActivity : ComponentActivity() {
                 sv.tag = sb
             }
             playerRef.value = sb                                     // ... and the controls
-            if (!isLocal) syncNativeSession()
-            playUrlState.value = c.video
+                playUrlState.value = c.video
             true
         }.getOrDefault(false)
         releaseStandbySurface()
@@ -1264,7 +1556,7 @@ class PlayerActivity : ComponentActivity() {
     private fun standbyFailed() {
         val c = standbyChoice
         cancelStandby()
-        if (c != null && !isFinishing && !isDestroyed) applyChoice(c, player.currentPosition, true, player.playWhenReady)
+        if (c != null && !isFinishing && !isDestroyed) applyChoice(c, safeCurrentPositionMs(), true, player.playWhenReady)
     }
 
     private fun releaseStandbySurface() {
@@ -1293,6 +1585,7 @@ class PlayerActivity : ComponentActivity() {
      * heap, so those get a short buffer and a hard byte cap; everything else keeps the old long buffer.
      */
     private fun newExo(handleAudioFocus: Boolean = true): ExoPlayer {
+        val slowNet = !isLocal && NetworkAdvisor.isSlowOrDataSaver(this)
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .apply {
                 val stdBufBytes = when (PerfTier.tier) {
@@ -1304,6 +1597,12 @@ class PlayerActivity : ComponentActivity() {
                     // Instant local flash playback: 50ms startup & 100ms scrub with zero buffering spinner!
                     setBufferDurationsMs(4_000, 16_000, 50, 100)
                     setBackBuffer(if (PerfTier.low) 3_000 else 8_000, true)
+                    setTargetBufferBytes(stdBufBytes)
+                    setPrioritizeTimeOverSizeThresholds(true)
+                } else if (slowNet) {
+                    // Slow internet: fast 350ms playback start + deep 20-56s cushion & 1.8s rebuffer hysteresis to prevent stutter loops
+                    setBufferDurationsMs(20_000, if (PerfTier.low) 36_000 else 56_000, 350, 1_800)
+                    setBackBuffer(if (PerfTier.low) 4_000 else 12_000, true)
                     setTargetBufferBytes(stdBufBytes)
                     setPrioritizeTimeOverSizeThresholds(true)
                 } else if (hiResLoad) {
@@ -1325,10 +1624,13 @@ class PlayerActivity : ComponentActivity() {
         val renderers = androidx.media3.exoplayer.DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
             .forceEnableMediaCodecAsynchronousQueueing()
-        // HLS / DASH: climb after ~7 s of spare buffer, drop only when really needed, use 75 % of the measured speed.
-        val trackSelector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(
-            this, androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection.Factory(4_500, 20_000, 20_000, 0.80f)
-        )
+        // HLS / DASH adaptive selector: more conservative on slow links to avoid rebuffer oscillations.
+        val adaptiveFactory = if (slowNet) {
+            androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection.Factory(10_000, 18_000, 15_000, 0.62f)
+        } else {
+            androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection.Factory(4_500, 20_000, 20_000, 0.80f)
+        }
+        val trackSelector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(this, adaptiveFactory)
         return ExoPlayer.Builder(this, renderers).setLoadControl(loadControl)
             .setBandwidthMeter(meter).setTrackSelector(trackSelector).build().apply {
             // Snappy scrubbing on streams: seeks land on the nearest keyframe instead of decoding up to the exact frame.
@@ -1340,6 +1642,7 @@ class PlayerActivity : ComponentActivity() {
             setAudioAttributes(mediaAudioAttributes(), handleAudioFocus)
             setHandleAudioBecomingNoisy(true)
             setWakeMode(if (isLocal) C.WAKE_MODE_LOCAL else C.WAKE_MODE_NETWORK)
+            pauseAtEndOfMediaItems = !PlayerPrefs.autoPlayNext(this@PlayerActivity)
         }
     }
 
@@ -1473,76 +1776,6 @@ class PlayerActivity : ComponentActivity() {
         Toast.makeText(this, AppLang.translate("Download started"), Toast.LENGTH_SHORT).show()
     }
 
-    // -- Lightweight native MediaSession (headset / Bluetooth / hardware keys, 0 extra libraries) --
-
-    private fun ensureNativeSession() {
-        if (mediaSession != null) return
-        runCatching {
-            mediaSession = MediaSession(this, "AurexPlayer").apply {
-                @Suppress("DEPRECATION")
-                setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
-                setCallback(object : MediaSession.Callback() {
-                    override fun onPlay() { if (::player.isInitialized) { player.play(); syncNativeSession() } }
-                    override fun onPause() { if (::player.isInitialized) { player.pause(); syncNativeSession() } }
-                    override fun onSkipToNext() {
-                        if (::player.isInitialized && player.hasNextMediaItem()) {
-                            player.seekToNextMediaItem(); player.play(); syncNativeSession()
-                        }
-                    }
-                    override fun onSkipToPrevious() {
-                        if (::player.isInitialized) {
-                            if (player.currentPosition > 3_000L || !player.hasPreviousMediaItem()) player.seekTo(0)
-                            else player.seekToPreviousMediaItem()
-                            syncNativeSession()
-                        }
-                    }
-                    override fun onSeekTo(pos: Long) {
-                        if (::player.isInitialized) { player.seekTo(pos.coerceAtLeast(0L)); syncNativeSession() }
-                    }
-                    override fun onFastForward() {
-                        if (::player.isInitialized) {
-                            val d = player.duration
-                            val t = (player.currentPosition + 10_000L).let { if (d != C.TIME_UNSET && d > 0) it.coerceAtMost(d) else it }
-                            player.seekTo(t); syncNativeSession()
-                        }
-                    }
-                    override fun onRewind() {
-                        if (::player.isInitialized) {
-                            player.seekTo((player.currentPosition - 10_000L).coerceAtLeast(0L)); syncNativeSession()
-                        }
-                    }
-                    override fun onStop() { if (::player.isInitialized) player.pause() }
-                })
-                isActive = true
-            }
-            syncNativeSession()
-        }
-    }
-
-    private fun syncNativeSession() {
-        val ms = mediaSession ?: return
-        if (!::player.isInitialized) return
-        runCatching {
-            val playing = wantsPlay()
-            val pos = player.currentPosition.coerceAtLeast(0L)
-            ms.setPlaybackState(
-                PlaybackState.Builder()
-                    .setActions(
-                        PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
-                            PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or
-                            PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_FAST_FORWARD or
-                            PlaybackState.ACTION_REWIND or PlaybackState.ACTION_STOP
-                    )
-                    .setState(
-                        if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
-                        pos,
-                        if (playing) player.playbackParameters.speed else 0f
-                    )
-                    .build()
-            )
-        }
-    }
-
     // -- Picture in picture ----------------------------------------------------------------------
 
     private fun wantsPlay(): Boolean =
@@ -1553,7 +1786,10 @@ class PlayerActivity : ComponentActivity() {
     private fun enterAudioOnly() {
         if (!backgroundPlay) return
         audioOnly = true
-        if (!player.playWhenReady) player.play()
+        if (::player.isInitialized && !player.playWhenReady) player.play()
+        // Hand off directly to unified LocalVideoPip in Audio-Only mode so Aurex Browser & Aurex Player
+        // immediately show the matching Audio Pill (with PiP restore) and Dynamic Island stays live!
+        if (handoffToInternalPip(removeTask = true, silentFromExternalPip = false, startAudioOnly = true)) return
         moveTaskToBack(true)
     }
 
@@ -1562,7 +1798,7 @@ class PlayerActivity : ComponentActivity() {
     private fun refreshPip() {
         if (!::player.isInitialized || isDestroyed) return
         val sz = player.videoSize
-        val sig = "${wantsPlay()}|${player.hasNextMediaItem()}|${sz.width}x${sz.height}|$autoPip"
+        val sig = "${wantsPlay()}|${player.hasNextMediaItem()}|${sz.width}x${sz.height}|$autoPip|$suppressPip"
         if (sig == lastPipSig) return
         lastPipSig = sig
         runCatching { setPictureInPictureParams(buildPipParams()) }
@@ -1591,6 +1827,7 @@ class PlayerActivity : ComponentActivity() {
         if (!::player.isInitialized) return
         if (wantsPlay()) player.pause()
         else {
+            MediaCoordinator.claim(MediaOwner.PLAYER_VIDEO, applicationContext)
             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
             if (player.playbackState == Player.STATE_IDLE) player.prepare()
             player.play()
@@ -1613,7 +1850,7 @@ class PlayerActivity : ComponentActivity() {
                 pipSourceRect()?.let { setSourceRectHint(it) }
                 PipSupport.applyMeta(this, resolvedTitle.value.ifBlank { introTitle }, pageUrl?.let { hostOf(it) })
                 if (Build.VERSION.SDK_INT >= 31) {
-                    setAutoEnterEnabled(autoPip && playing)
+                    setAutoEnterEnabled(!isVaultVideo && !suppressPip && autoPip && playing)
                     setSeamlessResizeEnabled(true)
                 }
             }
@@ -1625,18 +1862,17 @@ class PlayerActivity : ComponentActivity() {
     override fun onPictureInPictureUiStateChanged(uiState: android.app.PictureInPictureUiState) {
         super.onPictureInPictureUiStateChanged(uiState)
         if (uiState.isTransitioningToPip) {
+            pipTransitioningAtMs = SystemClock.uptimeMillis()
             pipModeState.value = true
             window?.decorView?.postDelayed({ if (!isDestroyed) pipModeState.value = isInPictureInPictureMode }, 1500L)
+        } else if (!isInPictureInPictureMode) {
+            pipTransitioningAtMs = 0L
         }
     }
 
     private fun enterPip() {
-        if (Build.VERSION.SDK_INT < 26) return
+        if (isVaultVideo || Build.VERSION.SDK_INT < 26) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-        if (!backgroundPlay) {
-            Toast.makeText(this, AppLang.translate("Turn on Background playback to use Picture-in-Picture"), Toast.LENGTH_SHORT).show()
-            return
-        }
         if (!wantsPlay()) {
             Toast.makeText(this, AppLang.translate("Play the video first to enter Picture-in-Picture"), Toast.LENGTH_SHORT).show()
             return
@@ -1644,24 +1880,154 @@ class PlayerActivity : ComponentActivity() {
         pipRequested = runCatching { enterPictureInPictureMode(buildPipParams()) }.getOrDefault(false)
     }
 
+    /** Captures exact physical display coordinates of this floating PiP window across all Android/OEM ROMs. */
+    private fun capturePipScreenRect(): android.graphics.Rect? = runCatching {
+        val dv = window?.decorView
+        val locRect = if (dv != null && dv.width > 40 && dv.height > 40) {
+            val loc = IntArray(2)
+            dv.getLocationOnScreen(loc)
+            android.graphics.Rect(loc[0], loc[1], loc[0] + dv.width, loc[1] + dv.height)
+        } else null
+        val metricsRect = if (Build.VERSION.SDK_INT >= 30) {
+            val b = windowManager.currentWindowMetrics.bounds
+            if (b.width() > 40 && b.height() > 40) android.graphics.Rect(b) else null
+        } else null
+        when {
+            locRect != null && (locRect.left != 0 || locRect.top != 0) -> locRect
+            metricsRect != null && (metricsRect.left != 0 || metricsRect.top != 0) -> metricsRect
+            lastKnownPipRect != null -> android.graphics.Rect(lastKnownPipRect)
+            locRect != null -> locRect
+            else -> metricsRect
+        }
+    }.getOrNull()
+
+    /** Hands the live ExoPlayer directly to Aurex's internal in-app PiP with ZERO reload or pause. */
+    internal fun handoffToInternalPip(removeTask: Boolean = false, silentFromExternalPip: Boolean = false, startAudioOnly: Boolean = false): Boolean {
+        if (!::player.isInitialized || handoffToInAppPip || isFinishing || isDestroyed) return false
+        if (!wantsPlay() && !player.isPlaying) return false
+        val vs = player.videoSize
+        val aspect = if (vs.width > 0 && vs.height > 0) vs.width.toFloat() / vs.height.toFloat() else 16f / 9f
+        savePosition()
+        val curTitle = resolvedTitle.value.ifBlank { introTitle.ifBlank { "Aurex Player" } }
+        val extRect = if (silentFromExternalPip) capturePipScreenRect() else null
+        handoffToInAppPip = true
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        runCatching { player.removeListener(playerListener) }
+        if (silentFromExternalPip) {
+            // Keep External PiP painting until Internal PiP's TextureView binds & draws Frame 1 -> ZERO black blink!
+            LocalVideoPip.attach(
+                ctx = applicationContext,
+                exo = player,
+                videoUrl = firstUrl,
+                videoTitle = curTitle,
+                local = isLocal,
+                aspect = aspect,
+                qUris = videoQueueUris,
+                qTitles = videoQueueTitles,
+                qSizes = videoQueueSizes,
+                qIdx = activeQueueIdx,
+                sourcePageUrl = pageUrl,
+                resumePosKey = posKey,
+                sourceSizeBytes = externalContentSize,
+                startAudioOnly = startAudioOnly,
+                preservedScreenRect = extRect,
+                silent = true,
+                onInternalSurfaceReady = {
+                    if (!isFinishing && !isDestroyed) {
+                        if (removeTask) runCatching { finishAndRemoveTask() }.onFailure { finish() }
+                        else finish()
+                    }
+                }
+            )
+        } else {
+            runCatching { player.clearVideoSurface() }
+            LocalVideoPip.attach(
+                ctx = applicationContext,
+                exo = player,
+                videoUrl = firstUrl,
+                videoTitle = curTitle,
+                local = isLocal,
+                aspect = aspect,
+                qUris = videoQueueUris,
+                qTitles = videoQueueTitles,
+                qSizes = videoQueueSizes,
+                qIdx = activeQueueIdx,
+                sourcePageUrl = pageUrl,
+                resumePosKey = posKey,
+                sourceSizeBytes = externalContentSize,
+                startAudioOnly = startAudioOnly,
+                preservedScreenRect = null,
+                silent = false
+            )
+            if (removeTask) runCatching { finishAndRemoveTask() }.onFailure { finish() }
+            else finish()
+        }
+        return true
+    }
+
+    /** Back press while video is playing hands off smoothly to in-app PiP! */
+    private fun handleBackToPip() {
+        if (!isVaultVideo && !pipModeState.value && handoffToInternalPip(removeTask = false, silentFromExternalPip = false)) return
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        finish()
+    }
+
+    /**
+     * Unified PiP trigger for EVERY exit/app-switch method (Home swipe, navigation pill Quick Switch,
+     * Recents -> another app, notification tap).
+     */
+    private fun tryEnterPipOnLeave(fromPause: Boolean = false): Boolean {
+        if (Build.VERSION.SDK_INT < 26 || isVaultVideo || handoffToInAppPip || audioOnly) return false
+        if (suppressPip || DeviceAuth.promptActive || isFinishing || isChangingConfigurations) return false
+        if (isInPictureInPictureMode || (fromPause && isInMultiWindowMode)) return false
+        if (!::player.isInitialized || !autoPip || !wantsPlay()) return false
+        val nowUp = SystemClock.uptimeMillis()
+        if (pipRequested || nowUp - pipEnterRequestedAtMs < 900L) return true
+        if (nowUp - pipTransitioningAtMs < 1_200L) return true
+        if (fromPause && !PipSupport.isScreenInteractiveAndUnlocked(this)) return false
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        val ok = runCatching { enterPictureInPictureMode(buildPipParams()) }.getOrDefault(false)
+        if (ok) {
+            pipRequested = true
+            pipEnterRequestedAtMs = nowUp
+        }
+        return ok
+    }
+
+    @android.annotation.TargetApi(31)
+    override fun onPictureInPictureRequested(): Boolean {
+        if (tryEnterPipOnLeave(fromPause = false)) return true
+        return super.onPictureInPictureRequested()
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (::player.isInitialized && autoPip && wantsPlay() && Build.VERSION.SDK_INT >= 26 &&
-            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
-        ) {
-            pipRequested = runCatching { enterPictureInPictureMode(buildPipParams()) }.getOrDefault(false)
-        }
+        tryEnterPipOnLeave(fromPause = false)
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        pipTransitioningAtMs = 0L
+        pipEnterRequestedAtMs = 0L
         pipModeState.value = isInPictureInPictureMode
-        if (!isInPictureInPictureMode) {
+        if (isInPictureInPictureMode) {
+            handler.removeCallbacks(pendingSelfPipCloseRun)
+            // Release landscape lock immediately so Home / Aurex Browser never suffers landscape->portrait black flash!
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else {
             pipRequested = false
-            // Closed with the X -> stop and leave, like every video app.
-            if (!audioOnly && lifecycle.currentState == androidx.lifecycle.Lifecycle.State.CREATED) {
-                if (::player.isInitialized) runCatching { player.pause() }
-                finish(); return
+            if (!handoffToInAppPip && !audioOnly) {
+                if (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                    handler.removeCallbacks(pendingSelfPipCloseRun)
+                    if (::player.isInitialized) {
+                        val vs = player.videoSize
+                        if (vs.width > 0 && vs.height > 0) orientFor(vs.height > vs.width)
+                    }
+                } else {
+                    // Deferred X-close check: HyperOS can dip through CREATED during Expand; onStart cancels this!
+                    handler.removeCallbacks(pendingSelfPipCloseRun)
+                    handler.postDelayed(pendingSelfPipCloseRun, 340L)
+                }
             }
         }
         refreshPip()
@@ -1682,13 +2048,13 @@ class PlayerActivity : ComponentActivity() {
         else -> page.orEmpty() + "|" + url.substringBefore('#').substringBefore('?')
     }
 
-    private fun savePosition() {
-        if (!::player.isInitialized) return
+    private fun savePosition(clearEnded: Boolean = false) {
+        if (isVaultVideo || !::player.isInitialized || posKey.isBlank()) return
         val d = player.duration
-        val p = player.currentPosition
-        val prefs = getSharedPreferences("liquid", Context.MODE_PRIVATE)
-        if (d != C.TIME_UNSET && d > 0 && p > 5_000 && p < d - 8_000) prefs.edit().putLong(posKey, p).apply()
-        else prefs.edit().remove(posKey).apply()
+        if (d == C.TIME_UNSET || d <= 0L) return
+        val p = if (clearEnded) d else player.currentPosition
+        if (!clearEnded && p > 0L) lastValidPosMs = p
+        MediaHubStore.saveResumePos(this, posKey, p, d)
     }
 
     /** Hands the final position / play state back to the page video, once. */
@@ -1712,20 +2078,49 @@ class PlayerActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        handler.removeCallbacks(pendingSelfPipCloseRun)
         audioOnly = false   // back on screen: video mode again
+        val sp = getSharedPreferences("liquid", Context.MODE_PRIVATE)
+        backgroundPlay = sp.getBoolean("backgroundPlay", true)
+        autoPip = backgroundPlay && sp.getBoolean("autoPip", true)
         PipSupport.resetSent()
+        suppressPip = false
+        pipTransitioningAtMs = 0L
+        pipEnterRequestedAtMs = 0L
+        if (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode) pipRequested = false
+        lastPipSig = ""
+        if (::player.isInitialized) refreshPip()
+        if (!handoffToInAppPip && (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode) && ::player.isInitialized) {
+            val vs = player.videoSize
+            if (vs.width > 0 && vs.height > 0) orientFor(vs.height > vs.width)
+        }
+    }
+
+    override fun onPause() {
+        savePosition()
+        // Handles navigation-pill Quick Switch, Recents -> other app, & notification switches where Android skips onUserLeaveHint().
+        tryEnterPipOnLeave(fromPause = true)
+        super.onPause()
     }
 
     override fun onStop() {
         super.onStop()
         if (standby != null) standbyFailed()      // leaving the screen: finish the switch the plain way, free the standby
         savePosition()
-        if (::player.isInitialized && !audioOnly && (Build.VERSION.SDK_INT < 26 || (!isInPictureInPictureMode && !pipRequested))) {
+        if (isVaultVideo && !isChangingConfigurations && !isFinishing) {
+            // User pressed Home / switched apps / locked screen while viewing a hidden video -> lock Vault & exit!
+            if (::player.isInitialized) runCatching { player.pause() }
+            MediaHubActivity.lockVaultNow()
+            finish()
+            return
+        }
+        if (!handoffToInAppPip && ::player.isInitialized && !audioOnly && (Build.VERSION.SDK_INT < 26 || (!isInPictureInPictureMode && !pipRequested))) {
             runCatching { player.pause() }
         }
     }
 
     override fun onDestroy() {
+        if (liveInstance === this) liveInstance = null
         fireFirstFrame()
         publishSync()
         handler.removeCallbacksAndMessages(null)
@@ -1734,11 +2129,15 @@ class PlayerActivity : ComponentActivity() {
         if (cardUp) {
             cardUp = false
             MediaNotif.detachLocal(localCtl)
-            BrowserMediaService.live?.dismissNow()
+            if (!handoffToInAppPip && MediaCoordinator.isOwner(MediaOwner.PLAYER_VIDEO)) {
+                BrowserMediaService.live?.dismissNow()
+            }
+        }
+        if (!handoffToInAppPip) {
+            MediaCoordinator.releaseIfOwner(MediaOwner.PLAYER_VIDEO)
         }
         cancelStandby()
-        runCatching { mediaSession?.isActive = false; mediaSession?.release() }
-        if (::player.isInitialized) runCatching { player.release() }
+        if (!handoffToInAppPip && ::player.isInitialized) runCatching { player.release() }
         super.onDestroy()
     }
 
@@ -1747,6 +2146,50 @@ class PlayerActivity : ComponentActivity() {
         private const val ACTION_PIP_TOGGLE = "com.aurex.browser.PLAYER_PIP_TOGGLE"
         private const val ACTION_PIP_AUDIO = "com.aurex.browser.PLAYER_PIP_AUDIO"
         private const val ACTION_PIP_NEXT = "com.aurex.browser.PLAYER_PIP_NEXT"
+        const val EXTRA_FROM_NOTIF = "aurex_player_from_notif"
+        const val EXTRA_RECLAIM_PIP = "aurex_player_reclaim_pip"
+        const val EXTRA_SEAMLESS_EXPAND = "aurex_player_seamless_expand"
+        const val EXTRA_VAULT_MODE = "aurex_player_vault"
+        @Volatile private var liveInstance: PlayerActivity? = null
+
+        /**
+         * If PlayerActivity is currently floating in Android's External System PiP when the user
+         * opens Aurex Browser or Aurex Player, absorb its live ExoPlayer seamlessly into Aurex's
+         * Internal In-App PiP (`LocalVideoPip`) and dismiss the external PiP window!
+         */
+        fun absorbToInternalPip(): Boolean {
+            val pa = liveInstance ?: return false
+            if (pa.isFinishing || pa.isDestroyed) return false
+            val inSysPip = Build.VERSION.SDK_INT >= 26 && pa.isInPictureInPictureMode
+            if (!inSysPip) return false
+            return pa.handoffToInternalPip(removeTask = true, silentFromExternalPip = true)
+        }
+
+        fun isActivelyPlaying(): Boolean {
+            val pa = liveInstance ?: return false
+            if (pa.isFinishing || pa.isDestroyed || !pa::player.isInitialized) return false
+            return runCatching { pa.player.isPlaying || pa.wantsPlay() }.getOrDefault(false)
+        }
+
+        /**
+         * Called by [MediaCoordinator] when another media owner (Browser tab or AudioEngine) takes focus:
+         * pauses fullscreen/multi-window PlayerActivity immediately, and closes it if it was floating in System PiP!
+         */
+        fun pauseOrDismissForFocusLoss() {
+            val pa = liveInstance ?: return
+            if (pa.isFinishing || pa.isDestroyed) return
+            pa.runOnUiThread {
+                if (pa.isFinishing || pa.isDestroyed) return@runOnUiThread
+                if (pa::player.isInitialized) runCatching { pa.player.pause() }
+                if (pa.cardUp) {
+                    pa.cardUp = false
+                    MediaNotif.detachLocal(pa.localCtl)
+                }
+                if (Build.VERSION.SDK_INT >= 26 && pa.isInPictureInPictureMode) {
+                    runCatching { pa.finishAndRemoveTask() }.onFailure { pa.finish() }
+                }
+            }
+        }
 
         // The in-app (inline) player that started this one stays on screen until this player has its first
         // picture (or failed / closed / 25 s passed): the browser page and a portrait flip never show in between.
@@ -1776,7 +2219,7 @@ class PlayerActivity : ComponentActivity() {
 private const val AUTO_HIDE_MS = 3_200L
 private const val SPEED_STEP = 0.25f
 private const val SPEED_MIN = 0.25f
-private val PLAYER_SPEEDS = listOf(0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f, 3f, 4f)
+private val PLAYER_SPEEDS = listOf(0.5f, 1f, 1.25f, 1.5f, 1.75f, 2f)
 private val SLEEP_OPTIONS = listOf(0, 5, 10, 15, 30, 45, 60, 90)
 /**
  * Picture resize modes cycled by the top-right resize button and selectable in the More menu:
@@ -2087,7 +2530,7 @@ private fun PlayerOptionChip(
     val shape = RoundedCornerShape(13.dp)
     val rim = Brush.verticalGradient(
         0f to accent.copy(alpha = 0.72f),
-        1f to accent.copy(alpha = 0.22f)
+        1f to accent.copy(alpha = 0.25f)
     )
     GlowPress(
         onClick = onClick,
@@ -2257,6 +2700,8 @@ internal fun PlayerScreen(
     onClose: () -> Unit,
     onPip: () -> Unit,
     onDownload: () -> Unit,
+    isVaultVideo: Boolean = false,
+    isReclaimed: Boolean = false,
     // true from the tap on a quality until the new stream's first picture: spinner at once, last frame dimmed, no jitter
     switching: Boolean = false,
     // overlay = drawn over the page's own <video> (WebVideoPlayer): transparent, no SurfaceView, fit / zoom go to the page
@@ -2267,6 +2712,9 @@ internal fun PlayerScreen(
     extSubName: String = "",
     onPickSubFile: (() -> Unit)? = null,
     onClearExtSub: (() -> Unit)? = null,
+    externalAudioTracks: List<String> = emptyList(),
+    externalAudioIndex: Int = 0,
+    onSelectExternalAudio: ((Int) -> Unit)? = null,
     sponsorBlockEnabled: Boolean = true,
     externalSkipEvent: InlineSkipEvent? = null
 ) {
@@ -2324,6 +2772,7 @@ internal fun PlayerScreen(
     // Fit / Crop is remembered SEPARATELY for landscape and for portrait (and kept for the next video too):
     // choosing Crop in landscape does not touch the portrait choice, and coming back to landscape restores Crop.
     val aspectPrefs = remember { context.getSharedPreferences("liquid", android.content.Context.MODE_PRIVATE) }
+    val pCfg = remember(PlayerPrefs.version) { PlayerPrefs.config(context) }
     var aspectLand by remember { mutableIntStateOf(aspectPrefs.getInt("aspectLand", 0).coerceIn(0, ASPECTS.lastIndex)) }
     var aspectPort by remember { mutableIntStateOf(aspectPrefs.getInt("aspectPort", 0).coerceIn(0, ASPECTS.lastIndex)) }
     val screenLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -2473,6 +2922,21 @@ internal fun PlayerScreen(
         runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, i, 0) }
         if (i > 0 && player.volume < 0.01f) player.volume = 1f
     }
+    LaunchedEffect(Unit) {
+        if (pCfg.rememberSpeed && abs(pCfg.savedSpeed - 1f) > 0.01f && abs(player.playbackParameters.speed - 1f) < 0.01f) {
+            speed = pCfg.savedSpeed
+            runCatching { player.setPlaybackSpeed(pCfg.savedSpeed) }
+        }
+        if (pCfg.rememberBrightness && pCfg.savedBrightness >= 0.02f) {
+            setBrightness(pCfg.savedBrightness)
+        }
+        if (!isReclaimed && pCfg.rememberVolume && pCfg.savedVolume >= 0f) {
+            setVolume(pCfg.savedVolume)
+        }
+    }
+    LaunchedEffect(pCfg.autoPlayNext, player) {
+        runCatching { (player as? ExoPlayer)?.pauseAtEndOfMediaItems = !pCfg.autoPlayNext }
+    }
     fun seekBy(delta: Long) {
         val d = player.duration
         var t = player.currentPosition + delta
@@ -2483,6 +2947,7 @@ internal fun PlayerScreen(
         val wants = player.playWhenReady && player.playbackState != Player.STATE_ENDED
         if (wants) player.pause()
         else {
+            MediaCoordinator.claim(MediaOwner.PLAYER_VIDEO)
             if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
             player.play()
         }
@@ -2569,6 +3034,10 @@ internal fun PlayerScreen(
     }
     val videoOpts = remember(tracks) { trackOptions(tracks, C.TRACK_TYPE_VIDEO) }
     val audioOpts = remember(tracks) { trackOptions(tracks, C.TRACK_TYPE_AUDIO) }
+    val isYoutubeVideo = remember(pageUrl, playUrl) {
+        YtDlpEngine.isYoutubeUrl(pageUrl) || YtDlpEngine.isYoutubeUrl(playUrl)
+    }
+    val hasYtAudioTracks = isYoutubeVideo && (externalAudioTracks.size > 1 || audioOpts.size > 1)
     val textOpts = remember(tracks) { trackOptions(tracks, C.TRACK_TYPE_TEXT) }
     val embeddedSubsOff = player.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT) || textOpts.none { it.selected }
     val subsOff = extSubCues.isEmpty() && embeddedSubsOff
@@ -2880,14 +3349,21 @@ internal fun PlayerScreen(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .pointerInput(locked) {
+                    .pointerInput(locked, pCfg.swipeGestures) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             if (locked) return@awaitEachGesture
+                            val startX = down.position.x
+                            val startY = down.position.y
+                            val edgeX = 36.dp.toPx()
+                            val edgeTop = 36.dp.toPx()
+                            val edgeBottom = 48.dp.toPx()
+                            if (startX < edgeX || startX > size.width - edgeX ||
+                                startY < edgeTop || startY > size.height - edgeBottom
+                            ) return@awaitEachGesture
                             var mode = 0 // 1 seek, 2 brightness, 3 volume, 4 pinch
                             var tx = 0f; var ty = 0f
                             val slop = viewConfiguration.touchSlop
-                            val startX = down.position.x
                             val startPos = player.currentPosition
                             val dur = player.duration
                             val startB = brightnessNow(); val startV = volumeNow()
@@ -2908,7 +3384,7 @@ internal fun PlayerScreen(
                                 if (mode == 4) continue
                                 val d = c.positionChange()
                                 tx += d.x; ty += d.y
-                                if (mode == 0 && (abs(tx) > slop * 2 || abs(ty) > slop * 2)) {
+                                if (mode == 0 && pCfg.swipeGestures && (abs(tx) > slop * 2 || abs(ty) > slop * 2)) {
                                     mode = if (abs(tx) > abs(ty)) 1 else if (startX < size.width / 2f) 2 else 3
                                     dragging = mode == 1
                                     if (mode == 1) lastStep = (startPos / seekStepMs).toInt()
@@ -2926,9 +3402,9 @@ internal fun PlayerScreen(
                                         }
                                     }
                                     2 -> {
-                                        val v = (startB - ty / size.height * 1.4f).coerceIn(0f, 1f); setBrightness(v); hud = "Brightness ${(v * 100).roundToInt()}%"
+                                        val v = (startB - ty / size.height * 1.4f).coerceIn(0.02f, 1f); setBrightness(v); hud = "Brightness ${(v * 100).roundToInt()}%"
                                         val st = (v * 20f).roundToInt()
-                                        if (st != lastStep) { lastStep = st; Haptics.fire(null, if (v <= 0f || v >= 1f) Hx.THRESHOLD else Hx.TICK) }
+                                        if (st != lastStep) { lastStep = st; Haptics.fire(null, if (v <= 0.02f || v >= 1f) Hx.THRESHOLD else Hx.TICK) }
                                     }
                                     3 -> {
                                         val v = (startV - ty / size.height * 1.4f).coerceIn(0f, 1f); setVolume(v); hud = "Volume ${(v * 100).roundToInt()}%"
@@ -2938,17 +3414,25 @@ internal fun PlayerScreen(
                                 }
                                 if (mode in 1..3) c.consume()
                             } while (ev.changes.any { it.pressed })
-                            if (mode == 1 && dur != C.TIME_UNSET && dur > 0) {
-                                player.seekTo(target)
-                                Haptics.fire(null, Hx.DRAG_END)
+                            when (mode) {
+                                1 -> if (dur != C.TIME_UNSET && dur > 0) {
+                                    player.seekTo(target)
+                                    Haptics.fire(null, Hx.DRAG_END)
+                                }
+                                2 -> PlayerPrefs.saveBrightnessIfEnabled(context, brightnessNow())
+                                3 -> PlayerPrefs.saveVolumeIfEnabled(context, volumeNow())
                             }
                             dragging = false
                         }
                     }
-                    .pointerInput(locked, speed) {
+                    .pointerInput(locked, speed, pCfg.doubleTapSeekSec, pCfg.holdSpeed) {
                         var lastTapAt = 0L
                         var lastTapX = 0f
                         var before = controlsVisible
+                        val stepSec = pCfg.doubleTapSeekSec
+                        val stepMs = stepSec * 1_000L
+                        val holdSpd = pCfg.holdSpeed
+                        val holdLbl = PlayerPrefs.holdSpeedLabel(holdSpd)
                         detectTapGestures(
                             onTap = { o ->
                                 if (locked) { unlockVisible = true; return@detectTapGestures }
@@ -2959,8 +3443,8 @@ internal fun PlayerScreen(
                                         val left = o.x < size.width / 2f
                                         val side = if (left) -1 else 1
                                         Haptics.fire(null, Hx.TAP)
-                                        seekBy(if (left) -10_000L else 10_000L)
-                                        dblTapAccSec = if (dblTapSide == side) dblTapAccSec + 10 else 10
+                                        seekBy(if (left) -stepMs else stepMs)
+                                        dblTapAccSec = if (dblTapSide == side) dblTapAccSec + stepSec else stepSec
                                         dblTapSide = side
                                         dblTapToken++
                                     }
@@ -2972,7 +3456,7 @@ internal fun PlayerScreen(
                                 }
                             },
                             onLongPress = {
-                                if (!locked && error == null) { Haptics.fire(null, Hx.HOLD); player.setPlaybackSpeed(2f); holding = true; hud = "2x - release for normal" }
+                                if (!locked && error == null) { Haptics.fire(null, Hx.HOLD); player.setPlaybackSpeed(holdSpd); holding = true; hud = "$holdLbl - release for normal" }
                             },
                             onPress = {
                                 tryAwaitRelease()
@@ -3068,7 +3552,13 @@ internal fun PlayerScreen(
                         .padding(start = PlayerEdge, end = PlayerEdge, top = 8.dp, bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    PlayerGlassOrb(AppleIcons.Close, "Close", size = 38.dp, iconSize = 18.dp) { onClose() }
+                    val topLeftIsPip = !overlay && !isVaultVideo && playWhenReady && error == null
+                    PlayerGlassOrb(
+                        icon = if (topLeftIsPip) AppleIcons.PictureInPictureAlt else AppleIcons.Close,
+                        contentDescription = if (topLeftIsPip) "Minimize to PiP" else "Close",
+                        size = 38.dp,
+                        iconSize = 18.dp
+                    ) { onClose() }
                     Text(
                         title, color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -3123,7 +3613,7 @@ internal fun PlayerScreen(
                                 Icon(AppleIcons.Lock, "Lock screen", tint = Color.White, modifier = Modifier.size(17.5.dp))
                             }
                         }
-                        val moreLit = panel == PlayerPanel.MORE || panel == PlayerPanel.SUBS || sleepMinutes > 0 || nightMode || !subsOff
+                        val moreLit = panel == PlayerPanel.MORE || panel == PlayerPanel.SUBS || (hasYtAudioTracks && panel == PlayerPanel.AUDIO) || sleepMinutes > 0 || nightMode || !subsOff
                         GlowPress(
                             onClick = { panel = if (panel == PlayerPanel.MORE) null else PlayerPanel.MORE },
                             shape = CircleShape,
@@ -3142,14 +3632,56 @@ internal fun PlayerScreen(
                 }
             }
 
-            // ---- centre play / pause: authentic Apple iOS 27 Liquid Glass Lens Orb ----
+            // ---- centre play / pause (+ Prev/Next episode orbs when playing a video playlist!) ----
             AnimatedVisibility(
                 barsVisible && !buffering && !switching, Modifier.align(Alignment.Center),
                 enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.85f, animationSpec = spring(dampingRatio = 0.7f, stiffness = 600f)),
                 exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.9f)
             ) {
                 val on = playWhenReady && player.playbackState != Player.STATE_ENDED
-                PlayPauseDisc(on = on, accent = accent, diameter = 64.dp) { touch(); togglePlay() }
+                val hasPlaylist = !overlay && player.mediaItemCount > 1
+                if (hasPlaylist) {
+                    val canPrev = player.hasPreviousMediaItem()
+                    val canNext = player.hasNextMediaItem()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(26.dp)
+                    ) {
+                        PlayerGlassOrb(
+                            icon = AppleIcons.SkipPrevious,
+                            contentDescription = "Previous",
+                            active = false,
+                            size = 46.dp,
+                            iconSize = 22.dp,
+                            modifier = Modifier.graphicsLayer { alpha = if (canPrev) 1f else 0.36f }
+                        ) {
+                            touch()
+                            if (canPrev) {
+                                player.seekToPreviousMediaItem()
+                                player.play()
+                            } else {
+                                player.seekTo(0L)
+                            }
+                        }
+                        PlayPauseDisc(on = on, accent = accent, diameter = 64.dp) { touch(); togglePlay() }
+                        PlayerGlassOrb(
+                            icon = AppleIcons.SkipNext,
+                            contentDescription = "Next",
+                            active = false,
+                            size = 46.dp,
+                            iconSize = 22.dp,
+                            modifier = Modifier.graphicsLayer { alpha = if (canNext) 1f else 0.36f }
+                        ) {
+                            touch()
+                            if (canNext) {
+                                player.seekToNextMediaItem()
+                                player.play()
+                            }
+                        }
+                    }
+                } else {
+                    PlayPauseDisc(on = on, accent = accent, diameter = 64.dp) { touch(); togglePlay() }
+                }
             }
 
             // ---- bottom bar: Scrubber + Uniform 34dp Liquid Glass Pills & Orbs ----
@@ -3163,7 +3695,7 @@ internal fun PlayerScreen(
                         ))
                         .glassTouchShield { touch() }
                         .navigationBarsPadding()
-                        .padding(start = PlayerEdge, end = PlayerEdge, top = 16.dp, bottom = 10.dp),
+                        .padding(start = PlayerEdge, end = PlayerEdge, top = 16.dp, bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
@@ -3192,7 +3724,8 @@ internal fun PlayerScreen(
                             valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
                             bufferedFraction = if (duration > 0) (bufferedPosition.toFloat() / duration).coerceIn(0f, 1f) else 0f,
                             segments = sliderSbSegments,
-                            onValueChangeFinished = { player.seekTo(position); dragging = false }
+                            onValueChangeFinished = { player.seekTo(position); dragging = false },
+                            onValueChangeCancelled = { dragging = false; position = player.currentPosition }
                         )
                         val durDisplay = when {
                             duration <= 0L -> "0:00"
@@ -3229,7 +3762,7 @@ internal fun PlayerScreen(
                                 panel = if (panel == PlayerPanel.QUALITY) null else PlayerPanel.QUALITY
                             }
                         }
-                        if (audioOpts.size > 1) {
+                        if (audioOpts.size > 1 && !hasYtAudioTracks) {
                             PlayerGlassOrb(AppleIcons.Audiotrack, "Audio track", panel == PlayerPanel.AUDIO, size = 34.dp, iconSize = 16.5.dp) {
                                 panel = if (panel == PlayerPanel.AUDIO) null else PlayerPanel.AUDIO
                             }
@@ -3316,7 +3849,7 @@ internal fun PlayerScreen(
             }
             val shownPanel = panel ?: lastPanel
             val panelOpen = panel != null
-            val fromTop = shownPanel == PlayerPanel.MORE || shownPanel == PlayerPanel.SLEEP || shownPanel == PlayerPanel.SUBS
+            val fromTop = shownPanel == PlayerPanel.MORE || shownPanel == PlayerPanel.SLEEP || shownPanel == PlayerPanel.SUBS || (hasYtAudioTracks && shownPanel == PlayerPanel.AUDIO)
             val endMargin = if (screenLandscape) PlayerEdge else FloatingPopoverMargin
 
             if (shownPanel != null) {
@@ -3402,6 +3935,7 @@ internal fun PlayerScreen(
                                         val next = snapSpeed(target)
                                         speed = next
                                         runCatching { player.setPlaybackSpeed(next) }
+                                        PlayerPrefs.saveSpeedIfEnabled(context, next)
                                         touch()
                                         if (closeAfter) panel = null
                                     }
@@ -3506,14 +4040,37 @@ internal fun PlayerScreen(
                                     }
                                 }
                                 PlayerPanel.AUDIO -> {
-                                    PlayerSheetHeader("Audio track", "${audioOpts.size} available", AppleIcons.Audiotrack, onClose = { panel = null })
+                                    val useExtAudio = externalAudioTracks.size > 1 && onSelectExternalAudio != null
+                                    val audioCount = if (useExtAudio) externalAudioTracks.size else audioOpts.size
+                                    PlayerSheetHeader(
+                                        "Audio track",
+                                        "$audioCount available",
+                                        AppleIcons.Audiotrack,
+                                        onClose = { panel = null },
+                                        onBack = if (hasYtAudioTracks) ({ panel = PlayerPanel.MORE }) else null
+                                    )
                                     Column(
                                         Modifier.fillMaxWidth().heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
                                         verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
-                                        audioOpts.forEachIndexed { i, o ->
-                                            PlayerStaggerRow(i) {
-                                                PanelRow(o.label, o.selected) { applyTrack(player, C.TRACK_TYPE_AUDIO, o); panel = null }
+                                        if (useExtAudio) {
+                                            externalAudioTracks.forEachIndexed { i, lbl ->
+                                                PlayerStaggerRow(i) {
+                                                    PanelRow(lbl, i == externalAudioIndex) {
+                                                        Haptics.fire(hostView, Hx.TICK)
+                                                        if (i != externalAudioIndex) {
+                                                            onSelectExternalAudio?.invoke(i)
+                                                            hud = "Audio · $lbl"
+                                                        }
+                                                        panel = null
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            audioOpts.forEachIndexed { i, o ->
+                                                PlayerStaggerRow(i) {
+                                                    PanelRow(o.label, o.selected) { applyTrack(player, C.TRACK_TYPE_AUDIO, o); panel = null }
+                                                }
                                             }
                                         }
                                     }
@@ -3668,20 +4225,18 @@ internal fun PlayerScreen(
                                         verticalArrangement = Arrangement.spacedBy(2.dp)
                                     ) {
                                         var idx = 0
-                                        PlayerStaggerRow(idx++) {
-                                            PanelRow(
-                                                "Aspect mode", aspectIndex != 0, ASPECTS[aspectIndex].first,
-                                                icon = when (ASPECTS[aspectIndex].second) {
-                                                    RESIZE_ZOOM -> AppleIcons.Crop
-                                                    RESIZE_FILL -> AppleIcons.Fullscreen
-                                                    else -> AppleIcons.FitScreen
-                                                }
-                                            ) {
-                                                val next = (aspectIndex + 1) % ASPECTS.size
-                                                if (screenLandscape) { aspectLand = next; aspectPrefs.edit().putInt("aspectLand", next).apply() }
-                                                else { aspectPort = next; aspectPrefs.edit().putInt("aspectPort", next).apply() }
-                                                zoom = 1f
-                                                hud = ASPECTS[next].first
+                                        if (hasYtAudioTracks) {
+                                            val curAudioLbl = if (externalAudioTracks.size > 1) {
+                                                externalAudioTracks.getOrNull(externalAudioIndex).orEmpty()
+                                            } else {
+                                                audioOpts.firstOrNull { it.selected }?.label.orEmpty()
+                                            }
+                                            PlayerStaggerRow(idx++) {
+                                                PanelRow(
+                                                    "Audio track", false,
+                                                    curAudioLbl.ifBlank { "Default" },
+                                                    icon = AppleIcons.Audiotrack, chevron = true
+                                                ) { panel = PlayerPanel.AUDIO }
                                             }
                                         }
                                         if (textOpts.isNotEmpty() || onPickSubFile != null) {
@@ -3710,9 +4265,11 @@ internal fun PlayerScreen(
                                                 icon = AppleIcons.Bedtime, chevron = true
                                             ) { panel = PlayerPanel.SLEEP }
                                         }
-                                        PanelDivider()
-                                        PlayerStaggerRow(idx++) {
-                                            PanelRow("Download", false, icon = AppleIcons.Download) { panel = null; onDownload() }
+                                        if (!isLocal || overlay) {
+                                            PanelDivider()
+                                            PlayerStaggerRow(idx++) {
+                                                PanelRow("Download", false, icon = AppleIcons.Download) { panel = null; onDownload() }
+                                            }
                                         }
                                     }
                                 }

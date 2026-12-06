@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:pathData="M39.2,36.42 L74.5,56.1 L39.2,75.78 Z" android:strokeColor="#0E0A1E80" android:strokeWidth="8.69" android:strokeLineJoin="round" />
+    <path android:pathData="M50.74,55.1m-5.29,0a5.29,5.29 0,1 1,10.58,0a5.29,5.29 0,1 1,-10.58,0z" android:fillColor="#0E0A1E80" />
+    <path android:pathData="M39.2,36.42 L74.5,56.1 L39.2,75.78 Z" android:strokeColor="#0E0A1E80" android:strokeWidth="9.64" android:strokeLineJoin="round" />
+    <path android:pathData="M50.74,55.1m-5.74,0a5.74,5.74 0,1 1,11.48,0a5.74,5.74 0,1 1,-11.48,0z" android:fillColor="#0E0A1E80" />
+    <path android:pathData="M39.2,36.42 L74.5,56.1 L39.2,75.78 Z" android:strokeColor="#0E0A1E80" android:strokeWidth="10.59" android:strokeLineJoin="round" />
+    <path android:pathData="M50.74,55.1m-6.19,0a6.19,6.19 0,1 1,12.38,0a6.19,6.19 0,1 1,-12.38,0z" android:fillColor="#0E0A1E80" />
+    <path android:pathData="M39.2,36.42 L74.5,56.1 L39.2,75.78 Z" android:strokeColor="#0E0A1E80" android:strokeWidth="11.54" android:strokeLineJoin="round" />
+    <path android:pathData="M50.74,55.1m-6.64,0a6.64,6.64 0,1 1,13.28,0a6.64,6.64 0,1 1,-13.28,0z" android:fillColor="#0E0A1E80" />
+    <path android:pathData="M39.2,36.42 L74.5,56.1 L39.2,75.78 Z" android:strokeColor="#0E0A1E80" android:strokeWidth="12.49" android:strokeLineJoin="round" />
+    <path android:pathData="M50.74,55.1m-7.09,0a7.09,7.09 0,1 1,14.18,0a7.09,7.09 0,1 1,-14.18,0z" android:fillColor="#0E0A1E80" />
+    <path android:pathData="M39.2,36.42 L74.5,56.1 L39.2,75.78 Z" android:strokeColor="#0E0A1E80" android:strokeWidth="13.44" android:strokeLineJoin="round" />
+    <path android:pathData="M50.74,55.1m-7.54,0a7.54,7.54 0,1 1,15.08,0a7.54,7.54 0,1 1,-15.08,0z" android:fillColor="#0E0A1E80" />
+    <!-- Crisp glossy white-to-ice-blue Play Triangle -->
+    <path
+        android:pathData="M39.2,34.32 L74.5,54.0 L39.2,73.68 Z"
+        android:strokeWidth="8.69"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="29.98"
+                android:endX="54"
+                android:endY="78.03">
+                <item android:offset="0" android:color="#FFFFFFFF" />
+                <item android:offset="0.52" android:color="#FFE4F0FF" />
+                <item android:offset="1" android:color="#FFA6C5F4" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Glossy left edge highlight -->
+    <path
+        android:pathData="M36.76,36.76 L36.76,69.75"
+        android:strokeWidth="0.88"
+        android:strokeLineCap="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="36.76"
+                android:startY="36.76"
+                android:endX="36.76"
+                android:endY="69.75">
+                <item android:offset="0" android:color="#F2FFFFFF" />
+                <item android:offset="1" android:color="#26FFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Cyan lower bevel highlight -->
+    <path
+        android:pathData="M44.91,74.7 L73.14,58.95"
+        android:strokeColor="#E6A9E8FB"
+        android:strokeWidth="0.75"
+        android:strokeLineCap="round" />
+    <!-- Luminous teal halo around orb -->
+    <path android:pathData="M50.74,54.0m-7.83,0a7.83,7.83 0,1 1,15.66,0a7.83,7.83 0,1 1,-15.66,0z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="50.74"
+                android:centerY="54.0"
+                android:gradientRadius="7.83">
+                <item android:offset="0" android:color="#0035E0DC" />
+                <item android:offset="0.52" android:color="#0035E0DC" />
+                <item android:offset="0.70" android:color="#4A35E0DC" />
+                <item android:offset="1" android:color="#0035E0DC" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Teal-cyan radial orb -->
+    <path android:pathData="M50.74,54.0m-5.29,0a5.29,5.29 0,1 1,10.58,0a5.29,5.29 0,1 1,-10.58,0z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="49.26"
+                android:centerY="51.88"
+                android:gradientRadius="7.94">
+                <item android:offset="0" android:color="#FFE4FFFB" />
+                <item android:offset="0.30" android:color="#FF7FF6E6" />
+                <item android:offset="0.65" android:color="#FF2BD9D2" />
+                <item android:offset="1" android:color="#FF12ABC6" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Specular white dot -->
+    <path
+        android:pathData="M48.98,52.1m-1.09,0a1.09,1.09 0,1 1,2.18,0a1.09,1.09 0,1 1,-2.18,0z"
+        android:fillColor="#FFFFFFFF" />
+</vector>

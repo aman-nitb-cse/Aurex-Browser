@@ -158,7 +158,7 @@ object AppLang {
     private val MULTI_SPACE_RX = Regex("\\s{2,}")
     /** Brand & technical tokens protected from ML Kit corruption across all 35 languages. */
     private val PROTECTED_TERMS = listOf(
-        "Aurex Browser", "Aurex Audio Player", "Aurex Video Player", "Aurex Vault", "Aurex",
+        "Aurex Browser", "Aurex Player", "Aurex Audio Player", "Aurex Video Player", "Aurex Vault", "Aurex",
         "DNS-over-HTTPS", "Dynamic Island", "SponsorBlock", "uBlock Origin", "StevenBlack",
         "Peter Lowe", "AdGuard", "EasyList", "YouTube", "GitHub", "Telegram", "Android",
         "Wi-Fi", "WebRTC", "WebGL", "ML Kit", "FFmpeg", "yt-dlp", "QuickJS", "OkHttp",

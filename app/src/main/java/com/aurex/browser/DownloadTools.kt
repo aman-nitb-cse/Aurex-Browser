@@ -17,36 +17,134 @@ import java.io.FileInputStream
 import java.security.MessageDigest
 import java.util.Locale
 
-/** Filter categories shown in the Downloads panel. */
+/** Filter categories shown in the Downloads panel (all types, multi-signal accurate detection). */
 internal enum class DlCategory(val label: String) {
     ALL("All"),
     VIDEO("Videos"),
     AUDIO("Audio"),
-    IMAGE("Images"),
     DOC("Docs"),
+    IMAGE("Images"),
     ARCHIVE("Archives"),
-    APP("Apps");
+    APK("APKs"),
+    OTHER("Other");
 
     companion object {
-        private val VIDEO_EXT = setOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v", "ts", "flv", "wmv")
-        private val AUDIO_EXT = setOf("mp3", "m4a", "aac", "ogg", "oga", "flac", "wav", "opus", "wma")
-        private val IMAGE_EXT = setOf("png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "avif")
-        private val DOC_EXT = setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "epub", "md", "rtf")
-        private val ARCHIVE_EXT = setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz", "tgz", "iso")
-        private val APP_EXT = setOf("apk", "apks", "xapk", "apkm")
+        private val APK_EXT = setOf("apk", "apks", "xapk", "apkm", "aab", "obb")
+        private val VIDEO_EXT = setOf(
+            "mp4", "mkv", "webm", "mov", "avi", "3gp", "3g2", "m4v", "ts", "m2ts",
+            "mts", "flv", "wmv", "mpg", "mpeg", "ogv", "vob", "f4v", "rmvb", "m3u8", "mpd"
+        )
+        private val AUDIO_EXT = setOf(
+            "mp3", "m4a", "aac", "ogg", "oga", "opus", "flac", "wav", "wma",
+            "amr", "mid", "midi", "aiff", "aif", "alac", "mka", "ac3", "weba"
+        )
+        private val IMAGE_EXT = setOf(
+            "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "heic", "heif",
+            "avif", "ico", "tif", "tiff", "raw", "dng", "jfif", "psd"
+        )
+        private val ARCHIVE_EXT = setOf(
+            "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz",
+            "zst", "lz4", "cab", "iso", "img", "dmg", "jar", "cbz", "cbr"
+        )
+        private val DOC_EXT = setOf(
+            "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp",
+            "txt", "csv", "tsv", "epub", "mobi", "azw", "azw3", "djvu", "md", "rtf",
+            "tex", "log", "json", "xml", "yaml", "yml", "html", "htm", "ics", "vcf",
+            "pages", "numbers", "key"
+        )
 
-        fun of(d: DlItem): DlCategory {
-            val ext = d.name.lowercase(Locale.US).substringAfterLast('.', "")
-            val kl = d.kindLabel
+        private fun validExt(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            val clean = raw.trim().substringBefore('?').substringBefore('#').substringAfterLast('/')
+            val dot = clean.lastIndexOf('.')
+            if (dot <= 0 || dot >= clean.length - 1) return ""
+            val ext = clean.substring(dot + 1).lowercase(Locale.US)
+            if (ext.length !in 2..6 || ext.all { it.isDigit() }) return ""
+            if (!ext.all { it in 'a'..'z' || it in '0'..'9' }) return ""
+            return ext
+        }
+
+        private fun classifyExt(ext: String): DlCategory? = when (ext) {
+            in APK_EXT -> APK
+            in VIDEO_EXT -> VIDEO
+            in AUDIO_EXT -> AUDIO
+            in IMAGE_EXT -> IMAGE
+            in ARCHIVE_EXT -> ARCHIVE
+            in DOC_EXT -> DOC
+            else -> null
+        }
+
+        private fun classifyMime(rawMime: String?): DlCategory? {
+            val m = rawMime?.trim()?.lowercase(Locale.US)?.substringBefore(';').orEmpty()
+            if (m.isEmpty() || m == "application/octet-stream" || m == "binary/octet-stream") return null
             return when {
-                kl == "VIDEO" || kl == "HLS" || ext in VIDEO_EXT -> VIDEO
-                kl == "AUDIO" || ext in AUDIO_EXT -> AUDIO
-                ext in IMAGE_EXT -> IMAGE
-                ext in DOC_EXT -> DOC
-                ext in ARCHIVE_EXT -> ARCHIVE
-                ext in APP_EXT -> APP
-                else -> DOC
+                m == "application/vnd.android.package-archive" || m.contains("xapk") || m.contains("apks") -> APK
+                m.startsWith("video/") || m == "application/vnd.apple.mpegurl" ||
+                    m == "application/x-mpegurl" || m == "application/dash+xml" ||
+                    m == "application/mp4" || m == "application/x-matroska" -> VIDEO
+                m.startsWith("audio/") || m == "application/ogg" ||
+                    m == "application/x-ogg" || m == "application/flac" -> AUDIO
+                m.startsWith("image/") -> IMAGE
+                m == "application/epub+zip" -> DOC
+                m == "application/zip" || m.startsWith("application/x-zip") ||
+                    m.contains("rar") || m.contains("7z") || m == "application/x-tar" ||
+                    m == "application/gzip" || m == "application/x-gzip" ||
+                    m == "application/x-bzip2" || m == "application/x-xz" ||
+                    m == "application/x-iso9660-image" || m == "application/java-archive" -> ARCHIVE
+                m == "application/pdf" || m == "application/msword" ||
+                    m == "application/rtf" || m == "text/rtf" ||
+                    m.startsWith("application/vnd.openxmlformats-officedocument.") ||
+                    m.startsWith("application/vnd.ms-excel") ||
+                    m.startsWith("application/vnd.ms-powerpoint") ||
+                    m.startsWith("application/vnd.oasis.opendocument.") ||
+                    m == "application/json" || m == "application/xml" ||
+                    m.startsWith("text/") -> DOC
+                else -> null
             }
+        }
+
+        /** Best real file extension for [d] (checks disk file -> original server name -> display name -> URL). */
+        fun primaryExt(d: DlItem): String {
+            for (cand in arrayOf(d.file.name, d.originalFileName, d.name, d.url)) {
+                val e = validExt(cand)
+                if (e.isNotEmpty()) return e
+            }
+            return ""
+        }
+
+        /**
+         * Accurate multi-signal category resolver:
+         *  1. Real file / server / display extension (ignores fake dots in video titles or version numbers)
+         *  2. Engine type (`DlKind.YTDLP` / `DlKind.HLS` + `YtQuality.audio`)
+         *  3. Server MIME type (`d.mime`)
+         *  4. URL path extension fallback
+         *  5. `OTHER` (never falsely dumps binaries/installers/unknown files into `DOC`)
+         */
+        fun of(d: DlItem): DlCategory {
+            val fileExt = validExt(d.file.name)
+            classifyExt(fileExt)?.let { return it }
+
+            val origExt = validExt(d.originalFileName)
+            classifyExt(origExt)?.let { return it }
+
+            val nameExt = validExt(d.name)
+            classifyExt(nameExt)?.let { return it }
+
+            if (d.kind == DlKind.YTDLP) {
+                val q = d.qualityLabel.trim().uppercase(Locale.US)
+                if (d.ytQuality.audio || q == "M4A" || q == "MP3" || q == "AUDIO" || q == "OPUS") {
+                    return AUDIO
+                }
+                return VIDEO
+            }
+            if (d.kind == DlKind.HLS) return VIDEO
+
+            classifyMime(d.mime)?.let { return it }
+
+            val urlExt = validExt(d.url)
+            classifyExt(urlExt)?.let { return it }
+
+            return OTHER
         }
     }
 }
@@ -84,11 +182,7 @@ internal object DlPrefs {
     const val SCHED_NIGHT = 1       // Off-peak window: 12:00 AM – 6:00 AM
     const val SCHED_CHARGING = 2    // Only while connected to a charger
 
-    fun autoRetry(ctx: Context): Boolean = sp(ctx).getBoolean("dlAutoRetry", true)
-    fun setAutoRetry(ctx: Context, on: Boolean) {
-        sp(ctx).edit().putBoolean("dlAutoRetry", on).apply()
-        version++
-    }
+    fun autoRetry(ctx: Context): Boolean = true
 
     fun scheduleMode(ctx: Context): Int = sp(ctx).getInt("dlScheduleMode", SCHED_OFF).coerceIn(SCHED_OFF, SCHED_CHARGING)
     fun setScheduleMode(ctx: Context, mode: Int) {
@@ -385,7 +479,7 @@ internal object DownloadTools {
             val req = okhttp3.Request.Builder()
                 .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "AurexBrowser/3.1.1")
+                .header("User-Agent", "AurexBrowser/4.0.0")
                 .build()
             githubApiClient.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null

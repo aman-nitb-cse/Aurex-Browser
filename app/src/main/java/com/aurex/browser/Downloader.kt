@@ -173,10 +173,8 @@ class DlItem(
     val kindLabel: String
         get() = when {
             kind == DlKind.HLS -> "HLS"
-            name.endsWith(".mp3", true) || name.endsWith(".m4a", true) ||
-                name.endsWith(".aac", true) || name.endsWith(".ogg", true) -> "AUDIO"
-            name.endsWith(".mp4", true) || name.endsWith(".mkv", true) ||
-                name.endsWith(".webm", true) -> "VIDEO"
+            DlCategory.of(this) == DlCategory.AUDIO -> "AUDIO"
+            DlCategory.of(this) == DlCategory.VIDEO -> "VIDEO"
             else -> "FILE"
         }
 }
@@ -3527,6 +3525,23 @@ class DownloadService : Service() {
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    /** Android 15+ (API 35+): gracefully detach dataSync FGS on system 6h timeout instead of throwing RemoteServiceException. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_DETACH)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(false)
+            }
+        }
+        runCatching {
+            val n = build(this, DownloadManager.current?.items?.toList().orEmpty())
+            if (n != null) getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, n)
+        }
+        stopSelf(startId)
     }
 
     companion object {

@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +68,22 @@ private fun parsePageQualities(raw: String?): PageQualities? {
     return PageQualities(ids, rows, index, xs, o.optString("k"))
 }
 
+private fun parsePageAudioTracks(raw: String?): Pair<List<String>, Int>? {
+    val txt = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull().orEmpty()
+    val o = runCatching { JSONObject(txt) }.getOrNull() ?: return null
+    val arr = o.optJSONArray("l") ?: return null
+    if (arr.length() < 2) return null
+    val list = ArrayList<String>(arr.length())
+    for (i in 0 until arr.length()) {
+        val t = arr.optJSONObject(i) ?: continue
+        val name = t.optString("n").trim()
+        if (name.isNotEmpty()) list.add(name)
+    }
+    if (list.size < 2) return null
+    val cur = o.optInt("c", 0).coerceIn(0, list.lastIndex)
+    return list to cur
+}
+
 /**
  * THE built-in player (PlayerScreen) shown over the page's own, already playing <video>.
  * Same look, gestures and tools as the full player; nothing is loaded, so nothing can buffer or pause.
@@ -86,6 +103,9 @@ fun InlinePlayerHost(s: BrowserState) {
     // the page video itself, nothing reloads. 2) no list from the page: the HLS ladder / engine heights (other video
     // sites); picking one opens the full player at that quality, continuing from the same position.
     var pageQ by remember { mutableStateOf<PageQualities?>(null) }
+    var ytAudioTracks by remember { mutableStateOf<List<String>>(emptyList()) }
+    var ytAudioIdx by remember { mutableIntStateOf(0) }
+    var ytAudioLockUntil by remember { mutableLongStateOf(0L) }
     // row picked from the fallback list: shown at once; cleared when the video's real height changes
     var pickedIdx by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(tab?.videoHeight) { pickedIdx = null }
@@ -128,6 +148,23 @@ fun InlinePlayerHost(s: BrowserState) {
                     pending = 0L
                     pageQ = parsePageQualities(raw)
                 }
+                val curU = s.tabs.getOrNull(s.current)?.url
+                if (YtDlpEngine.isYoutubeUrl(curU)) {
+                    web.evaluateJavascript("(function(){try{return window.__lqPip.audioTracks();}catch(e){return '';}})()") { rawA ->
+                        val parsed = parsePageAudioTracks(rawA)
+                        val lockedAud = android.os.SystemClock.uptimeMillis() < ytAudioLockUntil
+                        if (parsed != null) {
+                            ytAudioTracks = parsed.first
+                            if (!lockedAud) ytAudioIdx = parsed.second
+                        } else if (!lockedAud) {
+                            ytAudioTracks = emptyList()
+                            ytAudioIdx = 0
+                        }
+                    }
+                } else if (ytAudioTracks.isNotEmpty()) {
+                    ytAudioTracks = emptyList()
+                    ytAudioIdx = 0
+                }
             }
             delay(1500)
         }
@@ -143,6 +180,11 @@ fun InlinePlayerHost(s: BrowserState) {
     // moves on to the next video, so a different video must reset them (a 4K row of the OLD video would
     // otherwise be offered for a video that has no 4K).
     var listFor by remember { mutableStateOf("") }
+    LaunchedEffect(tab?.url) {
+        ytAudioLockUntil = 0L
+        ytAudioTracks = emptyList()
+        ytAudioIdx = 0
+    }
     LaunchedEffect(tab?.url, tab?.title) {
         val t0 = s.tabs.getOrNull(s.current)
         val isYtPage = YtDlpEngine.isYoutubeUrl(t0?.url)
@@ -183,7 +225,7 @@ fun InlinePlayerHost(s: BrowserState) {
                 }.start()
             }
             // 2. Engine fallback: works for YouTube, adult sites, AND any other video site (including Private tabs with null cookies)!
-            if (!YtDlpEngine.isQualitySite(page) && (isHandsOffHost(page) || !YtDlpEngine.canTry(page))) return@resolve
+            if (isHandsOffHost(page) || isNoCookieReplayHost(page) || (!YtDlpEngine.isQualitySite(page) && !YtDlpEngine.canTry(page))) return@resolve
             fun take(m: YtDlpEngine.ResolvedMedia) {
                 val hs = (m.heights + m.choices.map { DeviceCaps.tier(it) })
                     .filter { it > 0 && DeviceCaps.supportsHeight(it) }.distinct().sortedDescending()
@@ -420,6 +462,16 @@ fun InlinePlayerHost(s: BrowserState) {
             onPip = { if (!s.enterBrowserPip() && s.backgroundPlay) s.notify("Picture-in-picture is not available here") },
             onDownload = { s.downloadPlayingPage() },
             overlay = true,
+            externalAudioTracks = ytAudioTracks,
+            externalAudioIndex = ytAudioIdx,
+            onSelectExternalAudio = { idx ->
+                if (idx != ytAudioIdx) {
+                    ytAudioIdx = idx
+                    ytAudioLockUntil = android.os.SystemClock.uptimeMillis() + 3_200L
+                    player.beginSwitch()
+                    s.pipCommand("setAudioTrack($idx)")
+                }
+            },
             sponsorBlockEnabled = s.sponsorBlock,
             externalSkipEvent = s.inlineSkipEvent,
             onFit = { index, zoom ->

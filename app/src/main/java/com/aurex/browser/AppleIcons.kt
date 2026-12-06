@@ -43,6 +43,9 @@ private fun icon(name: String, build: IconB.() -> Unit): ImageVector {
 object AppleIcons {
     val Download = icon("Download") { s("M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19.5h14") }
     val Refresh = icon("Refresh") { s("M21 4v5h-5", "M19.6 14.5a8 8 0 1 1-1.9-8.2L21 9") }
+    val Visibility = icon("Visibility") {
+        s("M2.5 12s3.4-6.5 9.5-6.5S21.5 12 21.5 12s-3.4 6.5-9.5 6.5S2.5 12 2.5 12z", circ(12f, 12f, 3f))
+    }
     val VisibilityOff = icon("VisibilityOff") {
         s("M2.5 12s3.4-6.5 9.5-6.5S21.5 12 21.5 12s-3.4 6.5-9.5 6.5S2.5 12 2.5 12z", circ(12f, 12f, 3f), "M4.5 4.5l15 15")
     }
@@ -200,4 +203,10 @@ object AppleIcons {
     val AddHome = icon("AddHome") { s(rr(4f, 4f, 16f, 16f, 4f), "M12 8.5v7M8.5 12h7") }
 
     val Edit = icon("Edit") { s("M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4L16.5 3.5z") }
+    val Favorite = icon("Favorite") {
+        f("M12 20.4l-1.3-1.2C5.4 14.5 2.5 11.8 2.5 8.4 2.5 5.6 4.7 3.5 7.5 3.5c1.7 0 3.3.8 4.5 2.1 1.2-1.3 2.8-2.1 4.5-2.1 2.8 0 5 2.1 5 4.9 0 3.4-2.9 6.1-8.2 10.8L12 20.4z")
+    }
+    val FavoriteBorder = icon("FavoriteBorder") {
+        s("M12 20.1l-1.2-1.1C5.6 14.4 2.8 11.8 2.8 8.5 2.8 5.9 4.9 3.8 7.5 3.8c1.7 0 3.3.9 4.5 2.2 1.2-1.3 2.8-2.2 4.5-2.2 2.6 0 4.7 2.1 4.7 4.7 0 3.3-2.8 5.9-8 10.5L12 20.1z")
+    }
 }

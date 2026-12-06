@@ -65,6 +65,7 @@ class BrowserMediaService : Service() {
     private val refreshPending = AtomicBoolean(false)
     private val notifLock = Any()
     private var lastArt: Bitmap? = null
+    private var lastArtKey: String = ""
     private var noisyRegistered = false
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -97,6 +98,7 @@ class BrowserMediaService : Service() {
     }
     private val settleRun = Runnable { settlePaused() }
     private val idleRun = Runnable {
+        MediaNotif.forceDetachLocal()
         MediaNotif.stop()
         teardown()
     }
@@ -114,6 +116,8 @@ class BrowserMediaService : Service() {
         const val EXTRA_HOLD      = "aurex_hold"
         /** Boolean extra: the intent comes from the built-in player (it owns the card while it is open). */
         const val EXTRA_LOCAL     = "aurex_local"
+        /** True whenever launched via Context.startForegroundService(): forces synchronous startForeground() before any return/stop. */
+        const val EXTRA_EXPECT_FGS = "aurex_expect_fgs"
         /** How long a card waits for the next video before it goes. */
         private const val HOLD_MS = 12_000L
         /** A pause shorter than this (buffering, a seek) never drops the foreground state or the locks. */
@@ -141,23 +145,62 @@ class BrowserMediaService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    @Volatile private var startGen: Long = 0L
+
     override fun onCreate() {
         super.onCreate()
         live = this
         ensureNotificationChannel()
     }
 
+    /** Minimal zero-failure notification used only to satisfy Android's 5s startForegroundService() contract right before stopping. */
+    private fun buildMinimalFgsNotification(): Notification {
+        ensureNotificationChannel()
+        @Suppress("DEPRECATION")
+        val b = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
+        }
+        return b.setSmallIcon(R.drawable.ic_stat_aurex)
+            .setContentTitle(mediaTitle.ifBlank { "Aurex Browser" })
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .build()
+    }
+
+    /** Guarantees Android 8-16's startForegroundService() contract is fulfilled synchronously before any early return or stopSelf(). */
+    private fun satisfyFgsBeforeEarlyExit(expectFgs: Boolean, useCurrentCard: Boolean = false) {
+        if (!expectFgs) return
+        val n = if (useCurrentCard) {
+            runCatching { buildNotification(forceOngoing = true) }.getOrElse { buildMinimalFgsNotification() }
+        } else {
+            buildMinimalFgsNotification()
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(NOTIFICATION_ID, n)
+            }
+            fgUp = true
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val expectFgs = intent?.getBooleanExtra(EXTRA_EXPECT_FGS, false) == true
         if (intent?.action == ACTION_DISMISS) {
-            MediaNotif.stop()
+            satisfyFgsBeforeEarlyExit(expectFgs)
+            MediaCoordinator.stopAll(applicationContext)
             teardown()
             return START_NOT_STICKY
         }
         val act = intent?.action
         if (act == MediaNotif.ACTION_TOGGLE || act == MediaNotif.ACTION_PREV || act == MediaNotif.ACTION_NEXT) {
             // Card buttons come straight here (no broadcast queue): the page / player reacts at once.
+            satisfyFgsBeforeEarlyExit(expectFgs, useCurrentCard = shown)
             MediaNotif.perform(act)
-            if (!shown) stopSelf()          // woken by a stale button with no card: do not linger
+            if (!shown) teardown()          // woken by a stale button with no card: do not linger
             return START_NOT_STICKY
         }
         val playing = intent?.getBooleanExtra(EXTRA_PLAYING, false) == true
@@ -165,29 +208,69 @@ class BrowserMediaService : Service() {
         val hold = intent?.getBooleanExtra(EXTRA_HOLD, false) == true
         val fromLocal = intent?.getBooleanExtra(EXTRA_LOCAL, false) == true
         // While the built-in player has a video open, the page's own start / stop messages must not touch its card.
-        if (!fromLocal && MediaNotif.local != null) return START_NOT_STICKY
+        // Still satisfy Android's startForegroundService() contract if the caller promoted the intent!
+        if (!fromLocal && MediaNotif.local != null) {
+            if (expectFgs) {
+                if (shown) satisfyFgsBeforeEarlyExit(true, useCurrentCard = true)
+                else {
+                    satisfyFgsBeforeEarlyExit(true, useCurrentCard = false)
+                    stopForegroundCompat()
+                    fgUp = false
+                }
+            }
+            return START_NOT_STICKY
+        }
         if (!playing) {
+            satisfyFgsBeforeEarlyExit(expectFgs)
             teardown()
             return START_NOT_STICKY
         }
         if (hold) {
-            if (!shown) { teardown(); return START_NOT_STICKY }
+            if (!shown) {
+                satisfyFgsBeforeEarlyExit(expectFgs)
+                teardown()
+                return START_NOT_STICKY
+            }
+            if (expectFgs) satisfyFgsBeforeEarlyExit(true, useCurrentCard = true)
             ui.removeCallbacks(settleRun)
             ui.removeCallbacks(idleRun)
             ui.postDelayed(idleRun, HOLD_MS)
             return START_NOT_STICKY
         }
+        val incomingUrl = intent?.getStringExtra(EXTRA_URL)
+        val urlChanged = incomingUrl != null && incomingUrl != mediaUrl
         intent?.getStringExtra(EXTRA_TITLE)?.let { mediaTitle = cleanTitle(it) }
         intent?.getStringExtra(EXTRA_HOST)?.let { mediaHost = it.removePrefix("www.") }
-        intent?.getStringExtra(EXTRA_URL)?.let { mediaUrl = it }
-        if (intent?.hasExtra(EXTRA_ART_URL) == true) mediaArtUrl = intent.getStringExtra(EXTRA_ART_URL).orEmpty()
+        if (incomingUrl != null) mediaUrl = incomingUrl
+        if (intent?.hasExtra(EXTRA_ART_URL) == true) {
+            val nextArt = intent.getStringExtra(EXTRA_ART_URL).orEmpty()
+            if (nextArt != mediaArtUrl) {
+                mediaArtUrl = nextArt
+                lastArt = null
+                lastArtKey = ""
+                metaKey = ""
+            }
+        } else if (urlChanged || fromLocal) {
+            // Never allow previous video/Spotify artwork URL to bleed onto a different video!
+            mediaArtUrl = ""
+            lastArt = null
+            lastArtKey = ""
+            metaKey = ""
+        }
+        if (urlChanged) {
+            lastArt = null
+            lastArtKey = ""
+            metaKey = ""
+        }
         intent?.getIntExtra(EXTRA_ACCENT, 0)?.takeIf { it != 0 }?.let { accent = it or 0xFF000000.toInt() }
 
         if (paused) {
             if (!shown) {               // nothing was ever shown: no card for a video that is not playing
+                satisfyFgsBeforeEarlyExit(expectFgs)
                 teardown()
                 return START_NOT_STICKY
             }
+            if (expectFgs) satisfyFgsBeforeEarlyExit(true, useCurrentCard = true)
             isPlaying = false
             ui.removeCallbacks(settleRun)
             ui.postDelayed(settleRun, PAUSE_SETTLE_MS)
@@ -195,6 +278,7 @@ class BrowserMediaService : Service() {
             ui.postDelayed(idleRun, IDLE_STOP_MS)
             refresh()
         } else {
+            startGen++
             isPlaying = true
             ui.removeCallbacks(settleRun)
             ui.removeCallbacks(idleRun)
@@ -215,19 +299,32 @@ class BrowserMediaService : Service() {
         super.onDestroy()
     }
 
-    /** The built-in player closed: take the card down now. */
+    /** The built-in player closed: take the card down now (generation-guarded so a newer start is never killed). */
     fun dismissNow() {
-        ui.post { teardown() }
+        val gen = startGen
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (startGen == gen) teardown()
+        } else {
+            ui.post { if (startGen == gen) teardown() }
+        }
     }
 
     /** Remove the card, free everything, stop. */
     private fun teardown() {
+        MediaNotif.forceDetachLocal()
         MediaNotif.stop()
         ui.removeCallbacksAndMessages(null)
         isPlaying = false
         synchronized(notifLock) {
             shown = false
             fgUp = false
+            lastArt = null
+            lastArtKey = ""
+            mediaTitle = ""
+            mediaHost = ""
+            mediaUrl = ""
+            mediaArtUrl = ""
+            metaKey = ""
             stopForegroundCompat()
             runCatching {
                 (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIFICATION_ID)
@@ -292,7 +389,8 @@ class BrowserMediaService : Service() {
     // ── Foreground promotion ─────────────────────────────────────────────────
 
     private fun promoteToForeground() {
-        val notification = buildNotification()
+        val notification = runCatching { buildNotification(forceOngoing = true) }
+            .getOrElse { buildMinimalFgsNotification() }
         synchronized(notifLock) { shown = true }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -420,7 +518,10 @@ class BrowserMediaService : Service() {
                         val cur = MediaNotif.snap?.posMs ?: return
                         MediaNotif.seekTo((cur - 10_000L).coerceAtLeast(0L))
                     }
-                    override fun onStop() = dismissNow()
+                    override fun onStop() {
+                        MediaCoordinator.stopAll(applicationContext)
+                        dismissNow()
+                    }
                 })
                 s.isActive = true
                 session = s
@@ -445,8 +546,10 @@ class BrowserMediaService : Service() {
                 ss.setMetadata(
                     MediaMetadata.Builder()
                         .putString(MediaMetadata.METADATA_KEY_TITLE, heading)
+                        .putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, heading)
                         .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-                        .putString(MediaMetadata.METADATA_KEY_ALBUM, "Aurex Browser")
+                        .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, artist)
+                        .putString(MediaMetadata.METADATA_KEY_ALBUM, if (MediaNotif.local != null) "Aurex Player" else "Aurex Browser")
                         .putLong(MediaMetadata.METADATA_KEY_DURATION, dur)
                         .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
                         .putBitmap(MediaMetadata.METADATA_KEY_ART, art)
@@ -461,7 +564,8 @@ class BrowserMediaService : Service() {
                     .setState(
                         if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                         pos,
-                        if (playing) 1f else 0f
+                        if (playing) 1f else 0f,
+                        android.os.SystemClock.elapsedRealtime()
                     )
                     .build()
             )
@@ -469,13 +573,14 @@ class BrowserMediaService : Service() {
         return ss.sessionToken
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(forceOngoing: Boolean = false): Notification {
         ensureNotificationChannel()
         val flags = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val open = if (MediaNotif.local != null) {
             PendingIntent.getActivity(
                 this, 205,
                 Intent(this, PlayerActivity::class.java)
+                    .putExtra(PlayerActivity.EXTRA_FROM_NOTIF, true)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 flags
             )
@@ -483,7 +588,7 @@ class BrowserMediaService : Service() {
             PendingIntent.getActivity(
                 this, 200,
                 Intent(this, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
                     .putExtra(MainActivity.EXTRA_OPEN, "media"),
                 flags
             )
@@ -504,19 +609,31 @@ class BrowserMediaService : Service() {
             else AppLang.translate(if (playing) "Playing" else "Paused")
         val sub = "$site · $statusSuffix"
 
+        val artKey = mediaArtUrl.ifBlank { mediaUrl }
         val directArt = if (mediaArtUrl.startsWith("http", true)) {
             NotifArt.directThumbOrNull(this, mediaArtUrl) { thumbReady() }
         } else null
         val art = if (directArt != null) {
             lastArt = directArt
+            lastArtKey = artKey
             directArt
-        } else if (mediaArtUrl.startsWith("http", true) && lastArt != null) {
+        } else if (mediaArtUrl.startsWith("http", true) && lastArt != null && lastArtKey == artKey) {
             lastArt ?: NotifArt.mediaArt(this, mediaUrl) { thumbReady() }
         } else {
             val fresh = NotifArt.mediaArt(this, mediaUrl) { thumbReady() }
-            if (NotifArt.has(mediaUrl)) { lastArt = fresh; fresh } else (lastArt ?: fresh)
+            if (NotifArt.has(mediaUrl)) {
+                lastArt = fresh
+                lastArtKey = artKey
+                fresh
+            } else if (lastArt != null && lastArtKey == artKey) {
+                lastArt ?: fresh
+            } else {
+                // Different video whose thumbnail is loading asynchronously: show clean fallback until thumbReady(), NEVER the previous video's art!
+                fresh
+            }
         }
         val token = syncSession(art, heading, site, s, playing)
+        runCatching { session?.setSessionActivity(open) }
 
         val prevAct = Notification.Action.Builder(
             Icon.createWithResource(this, R.drawable.ic_media_prev),
@@ -562,7 +679,7 @@ class BrowserMediaService : Service() {
             .addAction(nextAct)
             .addAction(closeAct)
             .setStyle(mediaStyle)
-            .setOngoing(fgUp)
+            .setOngoing(forceOngoing || fgUp)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)

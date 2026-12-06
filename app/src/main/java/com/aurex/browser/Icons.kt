@@ -256,15 +256,6 @@ fun TabCounterButton(
 }
 
 /**
- * Aurex logo mark used on the start page (and anywhere a small brand mark is needed).
- * Same artwork as the launcher icon, see [AurexLogo].
- */
-@Composable
-fun AurexMark(size: Dp = 44.dp, modifier: Modifier = Modifier) {
-    AurexLogo(size, modifier)
-}
-
-/**
  * Menu (three dots) button, iOS 27 style: a glossy accent bubble with a light top-to-bottom gradient,
  * a thin specular rim, a soft accent glow under it and a rounder, slightly larger ellipsis.
  */
