@@ -5,7 +5,7 @@
          applied by AurexTheme once Compose draws; this only covers the first frames. -->
     <style name="Theme.Aurex" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
-        <item name="android:windowBackground">#F2F2F7</item>
+        <item name="android:windowBackground">#EDF0F7</item>
         <item name="android:colorAccent">#007AFF</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

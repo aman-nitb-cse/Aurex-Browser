@@ -23,7 +23,7 @@ import org.json.JSONObject
  */
 object NotifIsland {
 
-    enum class OsFamily { HYPEROS, COLOROS_OOS, FUNTOUCH_ORIGIN, XOS_TRANSSION, ONEUI, AOSP }
+    enum class OsFamily { HYPEROS, COLOROS_OOS, FUNTOUCH_ORIGIN, HONOR_MAGIC, XOS_TRANSSION, ONEUI, NOTHING, AOSP }
 
     private const val EXTRA_REQUEST_PROMOTED = "android.requestPromotedOngoing"
     private const val EXTRA_SHORT_CRITICAL = "android.shortCriticalText"
@@ -62,6 +62,10 @@ object NotifIsland {
                 OsFamily.FUNTOUCH_ORIGIN
             m in listOf("infinix", "tecno", "itel") || b in listOf("infinix", "tecno", "itel") ->
                 OsFamily.XOS_TRANSSION
+            m == "honor" || b == "honor" || sysProp("ro.build.version.magic").isNotBlank() ->
+                OsFamily.HONOR_MAGIC
+            m == "nothing" || b == "nothing" ->
+                OsFamily.NOTHING
             m == "samsung" || b == "samsung" ->
                 OsFamily.ONEUI
             else -> OsFamily.AOSP
@@ -147,6 +151,7 @@ object NotifIsland {
                 .setShowWhen(false)
                 .setCategory(if (ongoing) Notification.CATEGORY_PROGRESS else Notification.CATEGORY_STATUS)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setColorized(false)
                 .setStyle(style)
 
             if (!subText.isNullOrBlank()) b.setSubText(subText)

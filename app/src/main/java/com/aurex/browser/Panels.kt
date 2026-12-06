@@ -53,6 +53,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -294,9 +295,9 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                         } else {
                             itemsIndexed(list, key = { _, it -> it.url }, contentType = { _, _ -> "bmRow" }) { i, bm ->
                                 SwipeActionRow(
-                                    enabled = s.swipeLibraryActions,
-                                    deleteOn = true,
-                                    shareOn = true,
+                                    enabled = s.swipeDlRightDelete || s.swipeDlLeftShare,
+                                    deleteOn = s.swipeDlRightDelete,
+                                    shareOn = s.swipeDlLeftShare,
                                     canShare = bm.url.isNotBlank(),
                                     onDelete = { s.removeBookmark(bm, bmPrivate) },
                                     onShare = { s.share(bm.url) },
@@ -378,9 +379,9 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                         itemsIndexed(list, key = { _, it -> it.id }, contentType = { _, _ -> "hiRow" }) { i, h ->
                             val isSel = h.id in hiSelected
                             SwipeActionRow(
-                                enabled = s.swipeLibraryActions && !hiSelecting && !hiDragSel.active,
-                                deleteOn = true,
-                                shareOn = true,
+                                enabled = (s.swipeDlRightDelete || s.swipeDlLeftShare) && !hiSelecting && !hiDragSel.active,
+                                deleteOn = s.swipeDlRightDelete,
+                                shareOn = s.swipeDlLeftShare,
                                 canShare = h.url.isNotBlank(),
                                 onDelete = { s.deleteHistory(h) },
                                 onShare = { s.share(h.url) },
@@ -415,68 +416,106 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
             else -> {
                 val allDl = s.downloads.items
                 val list = dlList
-                val activeCats = remember(allDl.size) {
-                    val counts = HashMap<DlCategory, Int>()
-                    allDl.forEach { d ->
-                        val c = DlCategory.of(d)
-                        counts[c] = (counts[c] ?: 0) + 1
+                val catCounts by remember(panel) {
+                    derivedStateOf {
+                        val map = HashMap<DlCategory, Int>(DlCategory.values().size)
+                        map[DlCategory.ALL] = allDl.size
+                        allDl.forEach { d ->
+                            val c = DlCategory.of(d)
+                            map[c] = (map[c] ?: 0) + 1
+                        }
+                        map
                     }
-                    DlCategory.values().filter { it == DlCategory.ALL || (counts[it] ?: 0) > 0 }
                 }
-                LaunchedEffect(activeCats) {
-                    if (dlCategory != DlCategory.ALL && dlCategory !in activeCats) dlCategory = DlCategory.ALL
+                LaunchedEffect(dlCategory) {
+                    dlListState.scrollToItem(0)
                 }
-                val showTopCards = lowFreeBytes >= 0L || clipUrl != null || activeCats.size > 2
-                if (list.isEmpty() && !showTopCards) {
-                    Box(Modifier.fillMaxSize().padding(top = headerDp)) {
-                        EmptyState(
-                            AppleIcons.Download,
-                            if (query.isBlank()) "No downloads" else "No matches",
-                            if (query.isBlank()) "Fast parallel downloads with a built-in HLS downloader. Start from any link, video or audio."
-                            else "Try a different search."
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        state = dlListState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .liquidOverscrollJelly()
-                            .liquidScrollTrack(liquidScroll)
-                            .dragSelect(
-                                ds = dragSel,
-                                listState = dlListState,
-                                ids = { list.map { it.id } },
-                                selection = { selected },
-                                onSelection = { selected = it }
-                            ),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = headerDp + 8.dp, bottom = 108.dp)
-                    ) {
-                        if (activeCats.size > 2) {
-                            item(key = "dlCats", contentType = "dlHeaderStrip") {
-                                val accent = LocalGlassStyle.current.accent
+                LazyColumn(
+                    state = dlListState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .liquidOverscrollJelly()
+                        .liquidScrollTrack(liquidScroll)
+                        .dragSelect(
+                            ds = dragSel,
+                            listState = dlListState,
+                            ids = { list.map { it.id } },
+                            selection = { selected },
+                            onSelection = { selected = it }
+                        ),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = headerDp + 8.dp, bottom = 108.dp)
+                ) {
+                    item(key = "dlCats", contentType = "dlHeaderStrip") {
+                        val accent = LocalGlassStyle.current.accent
+                        val dark = LocalPalette.current.dark
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            DlCategory.values().forEach { cat ->
+                                val sel = dlCategory == cat
+                                val count = catCounts[cat] ?: 0
+                                val (catIcon, catTint) = dlCategoryVisual(cat, accent)
+                                val hasItems = cat == DlCategory.ALL || count > 0
                                 Row(
                                     Modifier
-                                        .fillMaxWidth()
-                                        .padding(bottom = 10.dp)
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        .clip(Capsule)
+                                        .background(
+                                            when {
+                                                sel -> catTint
+                                                hasItems -> TextPrimary.copy(alpha = if (dark) 0.11f else 0.08f)
+                                                else -> TextPrimary.copy(alpha = if (dark) 0.055f else 0.045f)
+                                            },
+                                            Capsule
+                                        )
+                                        .border(
+                                            0.75.dp,
+                                            if (sel) Color.White.copy(alpha = 0.36f)
+                                            else Separator.copy(alpha = if (hasItems) 1f else 0.55f),
+                                            Capsule
+                                        )
+                                        .clickableHaptic(kind = Hx.TICK) { dlCategory = cat }
+                                        .padding(horizontal = 11.dp, vertical = 6.5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
-                                    activeCats.forEach { cat ->
-                                        val sel = dlCategory == cat
+                                    Icon(
+                                        catIcon,
+                                        null,
+                                        tint = if (sel) Color.White
+                                        else if (hasItems) catTint
+                                        else TextTertiary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        cat.label,
+                                        color = if (sel) Color.White
+                                        else if (hasItems) TextPrimary
+                                        else TextSecondary,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                    if (count > 0) {
                                         Box(
                                             Modifier
                                                 .clip(Capsule)
-                                                .background(if (sel) accent else TextPrimary.copy(alpha = 0.09f), Capsule)
-                                                .border(0.7.dp, if (sel) Color.White.copy(alpha = 0.35f) else Separator, Capsule)
-                                                .clickableHaptic(kind = Hx.TICK) { dlCategory = cat }
-                                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                                .background(
+                                                    if (sel) Color.White.copy(alpha = 0.24f)
+                                                    else TextPrimary.copy(alpha = if (dark) 0.14f else 0.10f),
+                                                    Capsule
+                                                )
+                                                .padding(horizontal = 5.5.dp, vertical = 1.dp),
+                                            contentAlignment = Alignment.Center
                                         ) {
                                             Text(
-                                                cat.label,
-                                                color = if (sel) Color.White else TextPrimary,
-                                                fontSize = 12.5.sp,
-                                                fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                "$count",
+                                                color = if (sel) Color.White else TextSecondary,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.SemiBold,
                                                 maxLines = 1
                                             )
                                         }
@@ -484,6 +523,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                                 }
                             }
                         }
+                    }
                         if (lowFreeBytes >= 0L) {
                             item(key = "dlLowSpace", contentType = "dlBanner") {
                                 Row(
@@ -545,46 +585,59 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                                 }
                             }
                         }
-                        if (list.isEmpty()) {
-                            item(key = "dlEmptyFilter", contentType = "dlEmpty") {
-                                Box(Modifier.fillMaxWidth().padding(top = 48.dp)) {
-                                    EmptyState(
-                                        AppleIcons.Download,
-                                        "No matches",
-                                        "Try another category or search."
-                                    )
-                                }
+                    if (list.isEmpty()) {
+                        item(key = "dlEmptyFilter", contentType = "dlEmpty") {
+                            val accent = LocalGlassStyle.current.accent
+                            val (emptyIcon, _) = dlCategoryVisual(dlCategory, accent)
+                            val emptyTitle = when {
+                                query.isNotBlank() -> "No matches"
+                                dlCategory == DlCategory.ALL -> "No downloads"
+                                dlCategory == DlCategory.VIDEO -> "No videos"
+                                dlCategory == DlCategory.AUDIO -> "No audio"
+                                dlCategory == DlCategory.DOC -> "No documents"
+                                dlCategory == DlCategory.IMAGE -> "No images"
+                                dlCategory == DlCategory.ARCHIVE -> "No archives"
+                                dlCategory == DlCategory.APK -> "No APKs"
+                                else -> "No other files"
+                            }
+                            val emptySub = when {
+                                query.isNotBlank() -> "Try a different search or category."
+                                dlCategory == DlCategory.ALL -> "Fast parallel downloads with a built-in HLS downloader. Start from any link, video or audio."
+                                else -> "Downloaded ${dlCategory.label.lowercase()} will appear here."
+                            }
+                            Box(Modifier.fillMaxWidth().padding(top = 44.dp)) {
+                                EmptyState(emptyIcon, emptyTitle, emptySub)
                             }
                         }
-                        items(list, key = { it.id }, contentType = { "dlCard" }) { d ->
-                            Box(
-                                Modifier
-                                    .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 420f))
-                                    .trackRow(d.id, dragSel)
-                                    .liquidScrollCard(liquidScroll, edgeScale = 0.028f, edgeTilt = 2.0f)
-                                    .padding(bottom = 12.dp)
+                    }
+                    items(list, key = { it.id }, contentType = { "dlCard" }) { d ->
+                        Box(
+                            Modifier
+                                .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 420f))
+                                .trackRow(d.id, dragSel)
+                                .liquidScrollCard(liquidScroll, edgeScale = 0.028f, edgeTilt = 2.0f)
+                                .padding(bottom = 12.dp)
+                        ) {
+                            SwipeActionRow(
+                                enabled = !selecting && !dragSel.active,
+                                deleteOn = s.swipeDlRightDelete,
+                                shareOn = s.swipeDlLeftShare,
+                                canShare = d.status == DlStatus.DONE,
+                                onDelete = { s.downloads.deleteWithFile(d, s.deleteLocalFiles) },
+                                onShare = {
+                                    if (d.file.exists()) DownloadManager.share(ctx, d)
+                                    else s.notify("File not found")
+                                },
+                                onShareBlocked = { s.notify("Only finished downloads can be shared") },
+                                cornerDp = 26.dp
                             ) {
-                                SwipeActionRow(
-                                    enabled = !selecting && !dragSel.active,
-                                    deleteOn = s.swipeDlRightDelete,
-                                    shareOn = s.swipeDlLeftShare,
-                                    canShare = d.status == DlStatus.DONE,
-                                    onDelete = { s.downloads.deleteWithFile(d, s.deleteLocalFiles) },
-                                    onShare = {
-                                        if (d.file.exists()) DownloadManager.share(ctx, d)
-                                        else s.notify("File not found")
-                                    },
-                                    onShareBlocked = { s.notify("Only finished downloads can be shared") },
-                                    cornerDp = 26.dp
-                                ) {
-                                    DownloadCard(
-                                        s, d,
-                                        onAskDelete = { deleteTarget = it },
-                                        selecting = selecting,
-                                        selected = d.id in selected,
-                                        onToggle = { toggleSel(d.id) }
-                                    )
-                                }
+                                DownloadCard(
+                                    s, d,
+                                    onAskDelete = { deleteTarget = it },
+                                    selecting = selecting,
+                                    selected = d.id in selected,
+                                    onToggle = { toggleSel(d.id) }
+                                )
                             }
                         }
                     }
@@ -662,7 +715,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                 val run = s.downloads.items.filter { it.status == DlStatus.RUNNING }
                 androidx.compose.animation.AnimatedContent(
                     targetState = selecting,
-                    transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(120)) },
+                    transitionSpec = { fadeIn(tween(115, easing = AurexMotion.EaseApple)) togetherWith fadeOut(tween(80, easing = AurexMotion.EaseExit)) },
                     label = "dlHeader"
                 ) { sel ->
                     if (sel) {
@@ -690,7 +743,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
             } else if (panel == Panel.History) {
                 androidx.compose.animation.AnimatedContent(
                     targetState = hiSelecting,
-                    transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(110)) },
+                    transitionSpec = { fadeIn(tween(110, easing = AurexMotion.EaseApple)) togetherWith fadeOut(tween(75, easing = AurexMotion.EaseExit)) },
                     label = "hiHeader"
                 ) { sel ->
                     if (sel) {
@@ -1047,23 +1100,40 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
     }
 }
 
-private fun fileTypeIcon(name: String, kindLabel: String): Pair<ImageVector, Color> {
-    val ext = name.lowercase().substringAfterLast('.', "")
-    return when {
-        kindLabel == "VIDEO" || kindLabel == "HLS" || ext in listOf("mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v") ->
-            Pair(AppleIcons.Movie, Color(0xFFBF5AF2)) // Purple
-        kindLabel == "AUDIO" || ext in listOf("mp3", "m4a", "aac", "ogg", "flac", "wav", "opus") ->
-            Pair(AppleIcons.MusicNote, MusicRed) // Apple Music red
-        ext in listOf("pdf", "doc", "docx", "txt", "epub") ->
-            Pair(AppleIcons.Article, Color(0xFFFF9F0A)) // Amber
-        ext in listOf("png", "jpg", "jpeg", "gif", "webp", "svg") ->
-            Pair(AppleIcons.Image, Color(0xFF30D158)) // Emerald
-        ext in listOf("zip", "rar", "7z", "tar", "gz") ->
-            Pair(AppleIcons.FolderZip, Color(0xFF40C8E0)) // Mint
-        ext == "apk" ->
-            Pair(AppleIcons.Android, Color(0xFF30D158)) // Green
-        else ->
-            Pair(AppleIcons.Download, Color(0xFF0A84FF)) // Ocean Blue
+private fun dlCategoryVisual(cat: DlCategory, accent: Color): Pair<ImageVector, Color> = when (cat) {
+    DlCategory.ALL -> Pair(AppleIcons.Download, accent)
+    DlCategory.VIDEO -> Pair(AppleIcons.Movie, Color(0xFFBF5AF2))
+    DlCategory.AUDIO -> Pair(AppleIcons.MusicNote, MusicRed)
+    DlCategory.DOC -> Pair(AppleIcons.Article, Color(0xFFFF9F0A))
+    DlCategory.IMAGE -> Pair(AppleIcons.Image, Color(0xFF30D158))
+    DlCategory.ARCHIVE -> Pair(AppleIcons.Archive, Color(0xFF40C8E0))
+    DlCategory.APK -> Pair(AppleIcons.Android, Color(0xFF34C759))
+    DlCategory.OTHER -> Pair(AppleIcons.Doc, Color(0xFF8E8E93))
+}
+
+private fun fileTypeIcon(d: DlItem): Pair<ImageVector, Color> {
+    val ext = DlCategory.primaryExt(d)
+    return when (DlCategory.of(d)) {
+        DlCategory.VIDEO -> Pair(AppleIcons.Movie, Color(0xFFBF5AF2))
+        DlCategory.AUDIO -> Pair(AppleIcons.MusicNote, MusicRed)
+        DlCategory.IMAGE -> Pair(AppleIcons.Image, Color(0xFF30D158))
+        DlCategory.APK -> Pair(AppleIcons.Android, Color(0xFF34C759))
+        DlCategory.ARCHIVE -> when (ext) {
+            "iso", "img", "dmg" -> Pair(AppleIcons.Installer, Color(0xFF40C8E0))
+            else -> Pair(AppleIcons.Archive, Color(0xFF40C8E0))
+        }
+        DlCategory.DOC -> when (ext) {
+            "xls", "xlsx", "ods", "csv", "tsv", "numbers" -> Pair(AppleIcons.Sheet, Color(0xFF30D158))
+            "ppt", "pptx", "odp", "key" -> Pair(AppleIcons.Slides, Color(0xFFFF6B35))
+            "epub", "mobi", "azw", "azw3", "djvu" -> Pair(AppleIcons.Book, Color(0xFFAF52DE))
+            "json", "xml", "yaml", "yml", "html", "htm" -> Pair(AppleIcons.Code, Color(0xFF5AC8FA))
+            else -> Pair(AppleIcons.Article, Color(0xFFFF9F0A))
+        }
+        else -> when (ext) {
+            "exe", "msi", "deb", "rpm", "appimage" -> Pair(AppleIcons.Installer, Color(0xFF64D2FF))
+            "kt", "java", "py", "js", "ts", "c", "cpp", "sh", "lua", "css", "sql" -> Pair(AppleIcons.Code, Color(0xFF5AC8FA))
+            else -> Pair(AppleIcons.Doc, Color(0xFF0A84FF))
+        }
     }
 }
 
@@ -1300,7 +1370,7 @@ private fun DownloadCard(
     val isDownloading = running && d.phase == DlPhase.DOWNLOADING
     val done = d.status == DlStatus.DONE
     var expanded by remember { mutableStateOf(false) }
-    val (typeIcon, typeColor) = fileTypeIcon(d.name, d.kindLabel)
+    val (typeIcon, typeColor) = fileTypeIcon(d)
     val isAudio = typeIcon == AppleIcons.MusicNote
     val mainColor = if (isAudio) MusicRed else style.accent
     val statusColor by animateColorAsState(
@@ -1607,6 +1677,21 @@ private fun DownloadCard(
                     }
                     DlChip(AppleIcons.ContentCopy, "Copy link", TextPrimary) { s.copy(d.url) }
                     if (done) {
+                        if (MediaTools.isVideoFile(d.file) && d.file.exists()) {
+                            val hideScope = rememberCoroutineScope()
+                            DlChip(AppleIcons.Lock, "Hide & lock", LocalGlassStyle.current.accent) {
+                                hideScope.launch {
+                                    val ok = VideoVault.hideDownload(ctx, s.downloads, d)
+                                    if (ok) {
+                                        Haptics.fire(null, Hx.SUCCESS)
+                                        s.notify("Video hidden · Long-pull in Aurex Player to unlock")
+                                    } else {
+                                        Haptics.fire(null, Hx.ERROR)
+                                        s.notify("Could not hide video")
+                                    }
+                                }
+                            }
+                        }
                         DlChip(AppleIcons.Share, "Share", TextPrimary) { DownloadManager.share(ctx, d) }
                         DlChip(AppleIcons.FolderZip, "Folder", TextPrimary) {
                             if (!DownloadTools.openDownloadsFolder(ctx)) s.notify("Open Files → Downloads/AurexBrowser")

@@ -75,6 +75,13 @@ class PopupGuard {
         t.clickAt = System.currentTimeMillis()
     }
 
+    /** Returns the link URL most recently tapped in [tab] within the last 4 s (used by onCreateWindow). */
+    fun lastClickUrl(tab: Int): String? {
+        val t = trails[tab] ?: return null
+        if (System.currentTimeMillis() - t.clickAt > 4000) return null
+        return t.clickHref.takeIf { it.isNotEmpty() }
+    }
+
     fun clickMatches(tab: Int, url: String): Boolean {
         val t = trails[tab] ?: return false
         if (System.currentTimeMillis() - t.clickAt > 4000) return false
@@ -138,6 +145,9 @@ class PopupGuard {
             noteOffender(host)
             return Verdict(true, 100, "pop-network")
         }
+        // Organic links tapped on search engines (Google, Bing, DuckDuckGo, Brave) must always open freely.
+        val fromSearch = isSearchEngine(pageHost)
+        if (fromSearch && (gesture || matches)) return ALLOW
         // The user tapped exactly this link: only a listed address is still stopped, and only if it is a redirect hop.
         if (listHit && !(gesture && !redirect && matches)) {
             noteOffender(host)
@@ -214,7 +224,12 @@ class PopupGuard {
         val host = hostOf(url)
         val overlay = flags and F_OVERLAY != 0
         val anchor = flags and F_ANCHOR != 0
-        if (listHit || knownPopNetwork(url)) {
+        if (knownPopNetwork(url)) {
+            noteOffender(host)
+            return Verdict(true, 100, "pop-network")
+        }
+        if (anchor && isSearchEngine(pageHost)) return ALLOW
+        if (listHit) {
             noteOffender(host)
             return Verdict(true, 100, "filter list")
         }
@@ -332,6 +347,16 @@ class PopupGuard {
         return if (last2 in SUFFIX2) p.takeLast(3).joinToString(".") else last2
     }
 
+    fun isSearchEngine(host: String): Boolean {
+        if (host.isEmpty()) return false
+        val h = host.lowercase().removePrefix("www.")
+        return (h.startsWith("google.") && h.length <= 14) ||
+            h == "bing.com" || h.endsWith(".bing.com") ||
+            h == "duckduckgo.com" || h.endsWith(".duckduckgo.com") ||
+            h == "search.brave.com" || h == "ecosia.org" || h == "qwant.com" ||
+            h == "search.yahoo.com" || h == "startpage.com"
+    }
+
     fun isTrusted(host: String): Boolean {
         if (host.isEmpty()) return false
         val h = host.lowercase()
@@ -394,14 +419,15 @@ class PopupGuard {
     )
 
     private val TRUSTED = setOf(
-        "google.com", "gstatic.com", "googleapis.com", "googleusercontent.com", "google.co.in", "youtube.com", "youtu.be",
+        "google.com", "gstatic.com", "googleapis.com", "googleusercontent.com", "google.co.in", "youtube.com", "youtu.be", "duckduckgo.com", "brave.com", "ecosia.org", "qwant.com", "startpage.com", "chatgpt.com", "openai.com", "claude.ai",
         "apple.com", "icloud.com", "microsoft.com", "live.com", "microsoftonline.com", "office.com", "bing.com",
-        "facebook.com", "instagram.com", "whatsapp.com", "wa.me", "t.me", "telegram.org", "x.com", "twitter.com",
-        "linkedin.com", "pinterest.com", "reddit.com", "discord.com", "github.com", "gitlab.com", "wikipedia.org",
+        "facebook.com", "instagram.com", "threads.net", "threads.com", "messenger.com", "meta.com",
+        "whatsapp.com", "wa.me", "t.me", "telegram.org", "x.com", "twitter.com", "tiktok.com", "snapchat.com",
+        "linkedin.com", "pinterest.com", "reddit.com", "discord.com", "discordapp.com", "github.com", "gitlab.com", "wikipedia.org",
         "paypal.com", "stripe.com", "razorpay.com", "paytm.com", "payu.in", "payumoney.com", "ccavenue.com",
         "billdesk.com", "cashfree.com", "phonepe.com", "juspay.in", "instamojo.com", "pinelabs.com", "npci.org.in",
         "bhimupi.org.in", "visa.com", "mastercard.com", "amazon.in", "amazon.com", "flipkart.com",
-        "okta.com", "auth0.com", "cloudflare.com", "hcaptcha.com", "recaptcha.net", "sharepoint.com", "dropbox.com", "zoom.us",
+        "okta.com", "auth0.com", "cloudflare.com", "hcaptcha.com", "recaptcha.net", "arkoselabs.com", "funcaptcha.com", "geetest.com", "sharepoint.com", "dropbox.com", "zoom.us",
         "slack.com", "notion.so", "irctc.co.in", "bookmyshow.com", "swiggy.com", "zomato.com", "myntra.com", "netflix.com", "spotify.com",
         "hotstar.com", "twitch.tv", "telegram.me", "digilocker.gov.in", "sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com", "axisbank.com", "kotak.com"
     )

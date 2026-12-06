@@ -54,6 +54,8 @@ object Haptics {
     private var lastHighAt = 0L
     private var inited = false
     private var hasMotor = false
+    private var hasAmpControl = false
+    @Volatile private var systemHapticsEnabled = true
 
     private var effects: Array<VibrationEffect?>? = null
     private var touchAttrs: Any? = null
@@ -71,6 +73,8 @@ object Haptics {
             }
             vibrator = v
             hasMotor = v != null && v.hasVibrator()
+            hasAmpControl = Build.VERSION.SDK_INT >= 26 && v != null && runCatching { v.hasAmplitudeControl() }.getOrDefault(false)
+            refreshSystemSetting(app)
             if (hasMotor && v != null) {
                 if (Build.VERSION.SDK_INT >= 33) {
                     touchAttrs = VibrationAttributes.Builder()
@@ -88,6 +92,16 @@ object Haptics {
                 }
             }
         }
+    }
+
+    fun refreshSystemSetting(ctx: Context) {
+        systemHapticsEnabled = runCatching {
+            android.provider.Settings.System.getInt(
+                ctx.contentResolver,
+                android.provider.Settings.System.HAPTIC_FEEDBACK_ENABLED,
+                1
+            ) != 0
+        }.getOrDefault(true)
     }
 
     fun applyIntensity(level: Int) {
@@ -194,8 +208,9 @@ object Haptics {
             return runCatching { VibrationEffect.createPredefined(id) }.getOrNull()
         }
 
-        // Tier 3 (Android 8-9): ultra-short sharp impulse
+        // Tier 3 (Android 8-9): amplitude-aware impulse; budget ERM motors without amplitude control fall back cleanly to OS View haptics!
         if (Build.VERSION.SDK_INT >= 26) {
+            if (!hasAmpControl) return null
             return runCatching {
                 when (kind) {
                     Hx.PRESS, Hx.TICK -> VibrationEffect.createOneShot(6L, (195 * scale).toInt().coerceIn(55, 255))
@@ -216,7 +231,7 @@ object Haptics {
     }
 
     fun fire(view: View?, kind: Hx) {
-        if (!enabled || intensity <= 0) return
+        if (!enabled || intensity <= 0 || !systemHapticsEnabled) return
         if (view != null) {
             if (anchor?.get() !== view) anchor = WeakReference(view)
         } else {
@@ -232,7 +247,7 @@ object Haptics {
 
     /** For notification buttons where the app window is not focused. */
     fun fireDetached(kind: Hx) {
-        if (!enabled || intensity <= 0) return
+        if (!enabled || intensity <= 0 || !systemHapticsEnabled) return
         if (!gate(kind)) return
         if (vibrateNow(kind)) return
         val v = vibrator ?: return

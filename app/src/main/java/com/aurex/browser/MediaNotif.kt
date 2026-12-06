@@ -62,18 +62,21 @@ object MediaNotif {
     private var lastTap = 0L
     private var forced: Boolean? = null
     private var forcedUntil = 0L
+    @Volatile private var pollGen: Long = 0L
 
     // ── Poll loop ────────────────────────────────────────────────────────────
 
     fun start(ctx: Context, src: () -> WebView?) {
         appCtx = ctx.applicationContext
         source = src
+        pollGen++
+        snap = null
+        forced = null
         if (!running) {
             running = true
-            snap = null
             main.post(tick)
         } else {
-            // Already running (the next video of the same card): read the new video right now, not in up to a second.
+            // Already running (switched tab / next video): clear old snap & read the new video right now!
             main.post { poll() }
         }
     }
@@ -81,14 +84,18 @@ object MediaNotif {
     /** The built-in player owns the card: polling reads the player, taps go to the player. */
     fun attachLocal(ctx: Context, c: LocalCtl) {
         appCtx = ctx.applicationContext
+        val changed = (local !== c)
         local = c
         forced = null
+        if (changed) {
+            pollGen++
+            snap = null
+        }
         if (!running) {
             running = true
             snap = null
             main.post(tick)
         } else {
-            snap = null
             main.post { poll() }
         }
     }
@@ -96,6 +103,15 @@ object MediaNotif {
     fun detachLocal(c: LocalCtl) {
         if (local !== c) return
         local = null
+        pollGen++
+        stop()
+    }
+
+    /** Detaches any active local controller immediately when another media owner claims focus. */
+    fun forceDetachLocal() {
+        if (local == null) return
+        local = null
+        pollGen++
         stop()
     }
 
@@ -106,6 +122,7 @@ object MediaNotif {
 
     fun stop() {
         if (local != null) return          // the player's card is not the page's to remove
+        pollGen++
         running = false
         main.removeCallbacks(tick)
         source = null
@@ -129,12 +146,13 @@ object MediaNotif {
             publish(raw.playing, raw.posMs, raw.durMs, false, raw.hasNext)
             return
         }
+        val gen = pollGen
         val web = source?.invoke() ?: return
-        runCatching { web.evaluateJavascript(POLL_JS) { raw -> onPoll(raw) } }
+        runCatching { web.evaluateJavascript(POLL_JS) { raw -> onPoll(raw, gen) } }
     }
 
-    private fun onPoll(raw: String?) {
-        if (!running) return
+    private fun onPoll(raw: String?, gen: Long) {
+        if (!running || gen != pollGen || local != null) return
         val o = runCatching { JSONObject(JSONTokener(raw ?: "").nextValue() as? String ?: "") }.getOrNull() ?: return
         if (!o.optBoolean("ok")) return
         val live = o.optBoolean("l")

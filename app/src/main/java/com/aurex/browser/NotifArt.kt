@@ -48,15 +48,19 @@ object NotifArt {
     private fun keyOf(url: String): String = YtThumb.idOf(url)?.let { "yt:$it" } ?: url
 
     /** True when the real picture of [pageUrl] is already loaded (the calm placeholder card does not count). */
+    private fun isSupportedArtUrl(url: String): Boolean =
+        url.startsWith("http", true) || url.startsWith("file:", true) || url.startsWith("content:", true)
+
     fun has(pageUrl: String?): Boolean {
         val url = pageUrl.orEmpty().trim().substringBefore('#')
-        if (!(url.startsWith("http") || url.startsWith("file:", true))) return false
+        if (!isSupportedArtUrl(url)) return false
         return cards.get(keyOf(url)) != null
     }
 
     fun card(ctx: Context, pageUrl: String?, onReady: () -> Unit): Bitmap {
+        val app = ctx.applicationContext
         val url = pageUrl.orEmpty().trim().substringBefore('#')
-        if (url.startsWith("http") || url.startsWith("file:", true)) {
+        if (isSupportedArtUrl(url)) {
             val key = keyOf(url)
             cards.get(key)?.let { return it }
             val failed = failedAt[key]
@@ -70,7 +74,7 @@ object NotifArt {
                 }
                 if (isFirst) {
                     io.execute {
-                        val raw = runCatching { loadThumb(url) }.getOrNull()
+                        val raw = runCatching { loadThumb(app, url) }.getOrNull()
                         val bg = raw?.let { runCatching { bakeRawThumb(it) }.getOrNull() }
                         val bmp = raw?.let { runCatching { bake(it) }.getOrNull() }
                         val sq = raw?.let { runCatching { bakeSquare(it) }.getOrNull() }
@@ -96,7 +100,7 @@ object NotifArt {
     /** Full-bleed 512x512 square artwork for native Notification.MediaStyle & OS Dynamic Islands. */
     fun mediaArt(ctx: Context, pageUrl: String?, onReady: () -> Unit): Bitmap {
         val url = pageUrl.orEmpty().trim().substringBefore('#')
-        if (url.startsWith("http") || url.startsWith("file:", true)) {
+        if (isSupportedArtUrl(url)) {
             val key = keyOf(url)
             squares.get(key)?.let { return it }
             card(ctx, pageUrl, onReady)
@@ -111,7 +115,7 @@ object NotifArt {
      */
     fun thumbOrNull(ctx: Context, pageUrl: String?, onReady: () -> Unit): Bitmap? {
         val url = pageUrl.orEmpty().trim().substringBefore('#')
-        if (!(url.startsWith("http") || url.startsWith("file:", true))) return null
+        if (!isSupportedArtUrl(url)) return null
         val key = keyOf(url)
         rawThumbs.get(key)?.let { return it }
         card(ctx, pageUrl, onReady)
@@ -170,22 +174,38 @@ object NotifArt {
         } catch (_: Throwable) { null } finally { runCatching { r.release() } }
     }
 
+    /** MediaStore content:// video: fast OS thumbnail on API 29+ with MediaMetadataRetriever fallback. */
+    private fun contentFrame(ctx: Context, url: String): Bitmap? {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            runCatching {
+                ctx.contentResolver.loadThumbnail(uri, android.util.Size(480, 480), null)
+            }.getOrNull()?.let { return it }
+        }
+        val r = android.media.MediaMetadataRetriever()
+        return try {
+            r.setDataSource(ctx, uri)
+            val dur = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            r.getFrameAtTime((dur * 1000L / 10L).coerceAtLeast(0L), android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: r.getFrameAtTime(0L)
+        } catch (_: Throwable) { null } finally { runCatching { r.release() } }
+    }
+
     /** Blocking background thumbnail loader (checks in-memory cache first, then fetches & caches). */
     fun loadThumbSync(ctx: Context, pageUrl: String?): Bitmap? {
-        @Suppress("UNUSED_EXPRESSION")
-        ctx
         val url = pageUrl.orEmpty().trim().substringBefore('#')
         if (!(url.startsWith("http://", true) || url.startsWith("https://", true))) return null
         val key = keyOf(url)
         rawThumbs.get(key)?.let { return it }
-        val raw = runCatching { loadThumb(url) }.getOrNull() ?: return null
+        val raw = runCatching { loadThumb(ctx.applicationContext, url) }.getOrNull() ?: return null
         val bg = runCatching { bakeRawThumb(raw) }.getOrNull() ?: raw
         rawThumbs.put(key, bg)
         return bg
     }
 
-    private fun loadThumb(url: String): Bitmap? {
+    private fun loadThumb(ctx: Context, url: String): Bitmap? {
         if (url.startsWith("file:", true)) return fileFrame(url)
+        if (url.startsWith("content:", true)) return contentFrame(ctx, url)
         YtThumb.idOf(url)?.let { return YtThumb.download(it) }
         val html = httpHtml(url) ?: return null
         val img = ogImage(html, url) ?: return null

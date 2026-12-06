@@ -107,6 +107,15 @@ internal object PipSupport {
 
     private var sentKey: String? = null
 
+    /** True when the screen is awake and not on the lock screen (prevents Power-button lock from triggering PiP). */
+    fun isScreenInteractiveAndUnlocked(ctx: Context): Boolean {
+        val pm = runCatching { ctx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager }.getOrNull()
+        if (pm != null && !pm.isInteractive) return false
+        val km = runCatching { ctx.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager }.getOrNull()
+        if (km != null && km.isKeyguardLocked) return false
+        return true
+    }
+
     fun updatePipState(activity: Activity, isPlaying: Boolean, isMuted: Boolean, hasNext: Boolean) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (activity.isFinishing || activity.isDestroyed) return
@@ -116,6 +125,12 @@ internal object PipSupport {
         if (key == sentKey) return
         val apply = Runnable {
             if (activity.isFinishing || activity.isDestroyed) return@Runnable
+            if (activity is MainActivity) {
+                // Always rebuild full params on MainActivity so setAutoEnterEnabled(true) & sourceRectHint are NEVER wiped!
+                activity.syncPipFromBridge(isPlaying, isMuted, hasNext)
+                sentKey = key
+                return@Runnable
+            }
             runCatching {
                 activity.setPictureInPictureParams(
                     PictureInPictureParams.Builder()

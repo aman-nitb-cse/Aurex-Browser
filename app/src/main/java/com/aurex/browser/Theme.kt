@@ -41,8 +41,14 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlin.math.sin
+import kotlin.math.cos
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -50,6 +56,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.drawOutline
@@ -67,19 +75,19 @@ import androidx.core.view.WindowCompat
 // ── Unified 120 FPS Apple Fluid Motion Tokens (0-alloc shared specs) ────────
 
 object AurexMotion {
-    val EaseApple = androidx.compose.animation.core.CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
-    val EaseExit = androidx.compose.animation.core.CubicBezierEasing(0.32f, 0.0f, 0.67f, 0.0f)
+    val EaseApple = androidx.compose.animation.core.CubicBezierEasing(0.20f, 1.0f, 0.34f, 1.0f)
+    val EaseExit = androidx.compose.animation.core.CubicBezierEasing(0.36f, 0.0f, 0.72f, 0.0f)
 
-    val SpringPress = spring<Float>(dampingRatio = 0.80f, stiffness = 920f)
-    val SpringRelease = spring<Float>(dampingRatio = 0.72f, stiffness = 540f)
-    val SpringSnappy = spring<Float>(dampingRatio = 0.86f, stiffness = 560f)
-    val SpringFluid = spring<Float>(dampingRatio = 0.82f, stiffness = 430f)
-    val SpringBloom = spring<Float>(dampingRatio = 0.78f, stiffness = 500f)
-    val SpringGentle = spring<Float>(dampingRatio = 0.88f, stiffness = 340f)
-    val SpringBouncy = spring<Float>(dampingRatio = 0.60f, stiffness = 460f)
+    val SpringPress = spring<Float>(dampingRatio = 0.82f, stiffness = 1100f)
+    val SpringRelease = spring<Float>(dampingRatio = 0.78f, stiffness = 680f)
+    val SpringSnappy = spring<Float>(dampingRatio = 0.88f, stiffness = 720f)
+    val SpringFluid = spring<Float>(dampingRatio = 0.86f, stiffness = 580f)
+    val SpringBloom = spring<Float>(dampingRatio = 0.82f, stiffness = 620f)
+    val SpringGentle = spring<Float>(dampingRatio = 0.88f, stiffness = 460f)
+    val SpringBouncy = spring<Float>(dampingRatio = 0.66f, stiffness = 560f)
 
-    val SlideInSpring = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.86f, stiffness = 460f)
-    val SizeSpring = spring<androidx.compose.ui.unit.IntSize>(dampingRatio = 0.84f, stiffness = 460f)
+    val SlideInSpring = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.88f, stiffness = 640f)
+    val SizeSpring = spring<androidx.compose.ui.unit.IntSize>(dampingRatio = 0.86f, stiffness = 600f)
 }
 
 // ── Aurex glass design tokens ────────────────────────────────────────────────
@@ -97,9 +105,8 @@ object ThemeModes {
     const val DARK = 2
 }
 
-/** Dark-website mode: 0 = Auto (follows the app), 1 = Always, 2 = Never. */
+/** Dark-website mode: 1 = Smart Auto-Dark ON, 2 = OFF. */
 object DarkWebModes {
-    const val AUTO = 0
     const val ON = 1
     const val OFF = 2
 }
@@ -125,16 +132,34 @@ data class AurexPalette(
     val scrimScale: Float
 )
 
+/** Exact Daybreak dynamic wallpaper tokens (light & dark). */
+object DaybreakWall {
+    val PureDarkBase = Color.Black
+    val PureLightBase = Color(0xFFECEFF6)
+
+    // Light
+    val LightBase = Color(0xFFEDF0F7)
+    val Light1 = Color(0xFFA8CBFF) // luminous sky blue, top-left
+    val Light2 = Color(0xFFD1BCFF) // luminous soft lavender, right
+    val Light3 = Color(0xFFFFC8B5) // warm soft peach, bottom
+
+    // Dark
+    val DarkBase = Color(0xFF0A0C16)
+    val Dark1 = Color(0xFF1D2A78)  // indigo, top-left
+    val Dark2 = Color(0xFF4A2370)  // purple, right
+    val Dark3 = Color(0xFF14486E)  // deep teal-blue, bottom
+}
+
 val DarkPalette = AurexPalette(
     dark = true,
-    bg = Color(0xFF070A14),
-    bgTop = Color(0xFF070A14),
-    bgBottom = Color(0xFF0A0C18),
-    glass = Color(0xFF202634),
-    textPrimary = Color(0xFFFFFFFF),
-    textSecondary = Color(0xFFE2E2EC),
-    textTertiary = Color(0xFFB8B8C6),
-    surfaceVariant = Color(0xFF242836),
+    bg = DaybreakWall.DarkBase,
+    bgTop = DaybreakWall.DarkBase,
+    bgBottom = DaybreakWall.DarkBase,
+    glass = Color(0xFF202638),
+    textPrimary = Color(0xFFF4F6FC),
+    textSecondary = Color(0xFFE2E6F8).copy(alpha = 0.78f),
+    textTertiary = Color(0xFFB8C0DC).copy(alpha = 0.74f),
+    surfaceVariant = Color(0xFF24283C),
     good = Color(0xFF30D158),
     warn = Color(0xFFFF9F0A),
     bad = Color(0xFFFF453A),
@@ -146,13 +171,13 @@ val DarkPalette = AurexPalette(
 
 val LightPalette = AurexPalette(
     dark = false,
-    bg = Color(0xFFECEFF6),
-    bgTop = Color(0xFFECEFF6),
-    bgBottom = Color(0xFFECEFF6),
+    bg = DaybreakWall.LightBase,
+    bgTop = DaybreakWall.LightBase,
+    bgBottom = DaybreakWall.LightBase,
     glass = Color(0xFFFFFFFF),
-    textPrimary = Color(0xFF0B0E14),
-    textSecondary = Color(0xFF475060),
-    textTertiary = Color(0xFF687285),
+    textPrimary = Color(0xFF12141C),
+    textSecondary = Color(0xFF202434).copy(alpha = 0.72f),
+    textTertiary = Color(0xFF3C4664).copy(alpha = 0.72f),
     surfaceVariant = Color(0xFFE0E5F0),
     good = Color(0xFF34C759),
     warn = Color(0xFFFF9500),
@@ -204,10 +229,11 @@ data class GlassStyle(
     val opacity: Float,
     val haptics: Boolean,
     val glow: Boolean,
-    val dark: Boolean = true
+    val dark: Boolean = true,
+    val bgGlow: Float = 1.0f
 )
 
-val LocalGlassStyle = compositionLocalOf { GlassStyle(Color(0xFF0A84FF), 0.86f, true, true, true) }
+val LocalGlassStyle = compositionLocalOf { GlassStyle(Color(0xFF0A84FF), 0.86f, true, true, true, 1.0f) }
 
 /**
  * False while a floating window or full-screen panel is playing its exit collapse animation:
@@ -251,13 +277,20 @@ object PerfTier {
     var thermalWarm by mutableStateOf(false)
         private set
 
+    /** True when OS Battery Saver / Power Saving mode is active on any OEM (One UI, HyperOS, Pixel, OxygenOS, ColorOS). */
+    var powerSaveMode by mutableStateOf(false)
+        private set
+
     @Volatile
     private var thermalRegistered: Boolean = false
+
+    @Volatile
+    private var powerReceiverRegistered: Boolean = false
 
     val reducedMotion: Boolean get() = userReducedMotion || systemReducedMotion
     val low: Boolean get() = tier == TIER_LOW || reducedMotion
     val balanced: Boolean get() = !low && tier == TIER_BALANCED
-    val useAgsl: Boolean get() = !low && !thermalWarm && tier == TIER_HIGH &&
+    val useAgsl: Boolean get() = !low && !thermalWarm && !powerSaveMode && tier == TIER_HIGH &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
     fun label(): String = when {
@@ -280,6 +313,10 @@ object PerfTier {
             )
         }.getOrDefault(1f)
         systemReducedMotion = scale <= 0.01f
+        powerSaveMode = runCatching {
+            val pm = ctx.applicationContext.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+            pm?.isPowerSaveMode == true
+        }.getOrDefault(false)
     }
 
     /**
@@ -315,6 +352,27 @@ object PerfTier {
                 }
             }
         }
+        if (!powerReceiverRegistered) {
+            powerReceiverRegistered = true
+            runCatching {
+                val main = android.os.Handler(android.os.Looper.getMainLooper())
+                val rx = object : android.content.BroadcastReceiver() {
+                    override fun onReceive(c: android.content.Context?, i: android.content.Intent?) {
+                        val ps = runCatching {
+                            val pm = app.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+                            pm?.isPowerSaveMode == true
+                        }.getOrDefault(false)
+                        main.post { powerSaveMode = ps }
+                    }
+                }
+                androidx.core.content.ContextCompat.registerReceiver(
+                    app,
+                    rx,
+                    android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED),
+                    androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+            }
+        }
     }
 }
 
@@ -339,6 +397,7 @@ fun AurexTheme(
     glow: Boolean,
     mode: Int = ThemeModes.DARK,
     hapticLevel: Int = 3,
+    bgGlow: Float = 1.0f,
     content: @Composable () -> Unit
 ) {
     val hapticCtx = androidx.compose.ui.platform.LocalContext.current
@@ -367,7 +426,7 @@ fun AurexTheme(
         androidx.compose.ui.unit.LayoutDirection.Ltr
     }
     CompositionLocalProvider(
-        LocalGlassStyle provides GlassStyle(ink, glass, haptics, glow, dark),
+        LocalGlassStyle provides GlassStyle(ink, glass, haptics, glow, dark, bgGlow.coerceIn(0f, 1f)),
         LocalPalette provides palette,
         LocalTextStyle provides baseTextStyle,
         androidx.compose.ui.platform.LocalLayoutDirection provides layoutDir
@@ -386,11 +445,20 @@ fun ApplySystemBars(dark: Boolean) {
         val window = activity.window
         @Suppress("DEPRECATION")
         run {
-            window.statusBarColor = android.graphics.Color.TRANSPARENT
-            window.navigationBarColor = android.graphics.Color.TRANSPARENT
+            if (Build.VERSION.SDK_INT < 35) {
+                window.statusBarColor = android.graphics.Color.TRANSPARENT
+                window.navigationBarColor = android.graphics.Color.TRANSPARENT
+            }
             if (Build.VERSION.SDK_INT >= 29) {
                 window.isStatusBarContrastEnforced = false
                 window.isNavigationBarContrastEnforced = false
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                val lp = window.attributes
+                if (lp.layoutInDisplayCutoutMode != android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS) {
+                    lp.layoutInDisplayCutoutMode = android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    window.attributes = lp
+                }
             }
         }
         val controller = WindowCompat.getInsetsController(window, view)
@@ -399,14 +467,313 @@ fun ApplySystemBars(dark: Boolean) {
     }
 }
 
+private const val DAYBREAK_LOOP_MS = 14_000L
+
 /**
- * Pure OLED black (`#000000`) in Dark mode / crisp clean light (`#F2F4FA`) in Light mode.
- * Zero ambient glow, zero offscreen bitmap allocation, zero idle GPU work.
+ * Process-wide monotonic frame-delta clock for [AppBackground]:
+ *  - Deduplicates VSync frames (`frameNanos <= prev`) so overlapping screens always run at exact 1x speed & stay 100% pixel-synced.
+ *  - Ignores pause/background gaps (`dt > 100ms`) so returning from Android Recents / app switch resumes from the EXACT
+ *    frozen snapshot phase with ZERO sudden jump!
+ *  - Wraps seamlessly modulo 2π with pure integer harmonics for an invisible infinite loop.
  */
+private object DaybreakClock {
+    private const val TWO_PI = 2.0 * Math.PI
+    private const val RAD_PER_NS = TWO_PI / (DAYBREAK_LOOP_MS * 1_000_000.0)
+    private const val MAX_FRAME_GAP_NS = 100_000_000L
+    private const val MAX_STEP_NS = 50_000_000L
+
+    private var accumRad: Double = 0.0
+    private var lastFrameNanos: Long = 0L
+
+    val phaseState = mutableFloatStateOf(0f)
+
+    private var lastEmitNanos: Long = 0L
+
+    fun tick(frameNanos: Long, minEmitIntervalNs: Long = 0L) {
+        val prev = lastFrameNanos
+        if (prev == 0L) {
+            lastFrameNanos = frameNanos
+            lastEmitNanos = frameNanos
+            return
+        }
+        if (frameNanos <= prev) return
+        val dt = frameNanos - prev
+        lastFrameNanos = frameNanos
+        if (dt > MAX_FRAME_GAP_NS) {
+            lastEmitNanos = frameNanos
+            return
+        }
+        val clamped = if (dt > MAX_STEP_NS) MAX_STEP_NS else dt
+        accumRad = (accumRad + clamped * RAD_PER_NS) % TWO_PI
+        if (minEmitIntervalNs <= 0L || frameNanos - lastEmitNanos >= minEmitIntervalNs) {
+            lastEmitNanos = frameNanos
+            phaseState.floatValue = accumRad.toFloat()
+        }
+    }
+}
+
+private const val AGSL_DAYBREAK = """
+uniform float2 uRes;
+uniform float uPhase;
+uniform float uStrength;
+uniform float3 uBase;
+uniform float3 uC1;
+uniform float3 uC2;
+uniform float3 uC3;
+
+float glowField(float2 uv, float2 c, float2 r) {
+    float2 d = (uv - c) / max(r, float2(0.001));
+    float d2 = dot(d, d);
+    float dist = sqrt(d2);
+    float g = exp(-2.35 * d2);
+    float cut = 1.0 - smoothstep(0.08, 1.32, dist);
+    return g * cut;
+}
+
+half4 main(float2 fragCoord) {
+    float2 uv = fragCoord / max(uRes, float2(1.0));
+    float p = uPhase;
+    float s1  = sin(p);
+    float cs1 = cos(p);
+    float s2  = sin(2.0 * p);
+    float cs2 = cos(2.0 * p);
+    float s1b  = sin(p + 2.0943951);
+    float cs1b = cos(p + 2.0943951);
+    float s1c  = sin(p + 4.1887902);
+    float cs1c = cos(p + 4.1887902);
+
+    // Subtle periodic liquid warp (pure integer harmonics in 2*pi -> 100% seamless loop, zero sudden jump!)
+    float2 wuv = uv + float2(
+        0.030 * sin(uv.y * 3.1415926 + p) + 0.014 * cos(uv.x * 3.1415926 - 2.0 * p),
+        0.026 * cos(uv.x * 3.1415926 + p) + 0.012 * sin(uv.y * 3.1415926 + 2.0 * p)
+    );
+
+    float2 c3p = float2(0.42 + 0.22 * s1c, 0.92 + 0.10 * cs1c);
+    float2 r3  = float2(0.76 + 0.07 * s2,  0.48 + 0.05 * s1);
+    float w3   = glowField(wuv, c3p, r3) * uStrength;
+
+    float2 c2p = float2(0.84 + 0.16 * cs1b, 0.30 + 0.16 * s1b);
+    float2 r2  = float2(0.58 + 0.07 * cs1,  0.42 + 0.05 * s1b);
+    float w2   = glowField(wuv, c2p, r2) * uStrength;
+
+    float2 c1p = float2(0.20 + 0.20 * s1, 0.10 + 0.13 * cs1);
+    float2 r1  = float2(0.64 + 0.07 * cs1b, 0.44 + 0.05 * cs2);
+    float w1   = glowField(wuv, c1p, r1) * uStrength;
+
+    // Linear-light blending eliminates muddy/tinted transition bands between glows.
+    float3 lin = uBase * uBase;
+    lin = mix(lin, uC3 * uC3, clamp(w3, 0.0, 1.0));
+    lin = mix(lin, uC2 * uC2, clamp(w2, 0.0, 1.0));
+    lin = mix(lin, uC1 * uC1, clamp(w1, 0.0, 1.0));
+    float3 col = sqrt(max(lin, float3(0.0)));
+
+    // Triangular Interleaved Gradient Noise dithering completely removes 8-bit OLED banding rings!
+    float ign = fract(52.9829189 * fract(dot(fragCoord, float2(0.06711056, 0.00583715))));
+    float tri = (ign < 0.5) ? (sqrt(2.0 * ign) - 1.0) : (1.0 - sqrt(2.0 * (1.0 - ign)));
+    col = clamp(col + float3(tri * (1.20 / 255.0)), 0.0, 1.0);
+    return half4(col, 1.0);
+}
+"""
+
+private object DaybreakShaderPool {
+    @Volatile private var failed = false
+
+    fun createShader(): Any? {
+        if (failed || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        return try {
+            android.graphics.RuntimeShader(AGSL_DAYBREAK)
+        } catch (_: Throwable) {
+            failed = true
+            null
+        }
+    }
+
+    fun drawAgsl(
+        canvas: android.graphics.Canvas,
+        shaderObj: Any,
+        paint: android.graphics.Paint,
+        w: Float,
+        h: Float,
+        phase: Float,
+        strength: Float,
+        base: Color,
+        c1: Color,
+        c2: Color,
+        c3: Color
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val sh = shaderObj as android.graphics.RuntimeShader
+        sh.setFloatUniform("uRes", w, h)
+        sh.setFloatUniform("uPhase", phase)
+        sh.setFloatUniform("uStrength", strength)
+        sh.setFloatUniform("uBase", base.red, base.green, base.blue)
+        sh.setFloatUniform("uC1", c1.red, c1.green, c1.blue)
+        sh.setFloatUniform("uC2", c2.red, c2.green, c2.blue)
+        sh.setFloatUniform("uC3", c3.red, c3.green, c3.blue)
+        paint.shader = sh
+        canvas.drawRect(0f, 0f, w, h, paint)
+    }
+}
+
+private val GAUSSIAN_STOPS = floatArrayOf(0f, 0.16f, 0.34f, 0.52f, 0.70f, 0.86f, 1f)
+private val GAUSSIAN_ALPHAS = floatArrayOf(1.00f, 0.90f, 0.68f, 0.42f, 0.20f, 0.055f, 0f)
+
+/**
+ * High-quality banding-free Daybreak dynamic background shared across Browser & Aurex Player:
+ *  - `bgGlow == 0%`: pure OLED black (`#000000`) / crisp light (`#ECEFF6`), zero GPU work.
+ *  - API 33+ (Android 13-16): single-pass 32-bit float AGSL `RuntimeShader` with Gaussian-Hermite falloff,
+ *    linear-light mixing, liquid domain warp, and Triangular IGN dithering (zero concentric banding rings!).
+ *  - API 24-32: native hardware-dithered 7-stop Gaussian `RadialGradient` fallback.
+ *  - Driven by process-wide monotonic VSync phase (`DAYBREAK_LOOP_MS`) so the loop is C∞ seamless with
+ *    zero start/end jump and 100% phase-locked across Home, Tabs, Settings, and Aurex Player.
+ */
+/** Zero-allocation unit RadialGradient cache for Android 7-12 (rebuilds ONLY when color/strength changes). */
+private class DaybreakFallbackCache {
+    private var keyArgb: Int = 0
+    private var keyAlpha: Int = -1
+    private var unitGrad: android.graphics.RadialGradient? = null
+    private val stopsBuf = IntArray(GAUSSIAN_STOPS.size)
+    private val matrix = android.graphics.Matrix()
+
+    fun draw(
+        canvas: android.graphics.Canvas,
+        paint: android.graphics.Paint,
+        w: Float,
+        h: Float,
+        cx: Float,
+        cy: Float,
+        rx: Float,
+        ry: Float,
+        color: Color,
+        alphaScale: Float
+    ) {
+        if (rx <= 1f || ry <= 1f || alphaScale <= 0.004f) return
+        val rgb = color.toArgb() and 0x00FFFFFF
+        val aKey = (alphaScale * 255f).toInt().coerceIn(0, 255)
+        var g = unitGrad
+        if (g == null || rgb != keyArgb || aKey != keyAlpha) {
+            keyArgb = rgb
+            keyAlpha = aKey
+            for (i in GAUSSIAN_ALPHAS.indices) {
+                val a = (aKey * GAUSSIAN_ALPHAS[i]).toInt().coerceIn(0, 255)
+                stopsBuf[i] = (a shl 24) or rgb
+            }
+            g = android.graphics.RadialGradient(
+                0f, 0f, 1f, stopsBuf, GAUSSIAN_STOPS, android.graphics.Shader.TileMode.CLAMP
+            )
+            unitGrad = g
+        }
+        matrix.setScale(rx, ry)
+        matrix.postTranslate(cx, cy)
+        g.setLocalMatrix(matrix)
+        paint.shader = g
+        canvas.drawRect(0f, 0f, w, h, paint)
+    }
+}
+
 @Composable
 fun AppBackground(modifier: Modifier = Modifier) {
-    val pureBase = if (LocalPalette.current.dark) Color.Black else Color(0xFFECEFF6)
-    Box(modifier.fillMaxSize().background(pureBase))
+    val dark = LocalPalette.current.dark
+    val strength = LocalGlassStyle.current.bgGlow.coerceIn(0f, 1f)
+    val baseMix = (strength * 2.5f).coerceIn(0f, 1f)
+    val targetBase = if (dark) {
+        androidx.compose.ui.graphics.lerp(DaybreakWall.PureDarkBase, DaybreakWall.DarkBase, baseMix)
+    } else {
+        androidx.compose.ui.graphics.lerp(DaybreakWall.PureLightBase, DaybreakWall.LightBase, baseMix)
+    }
+    val targetC1 = if (dark) DaybreakWall.Dark1 else DaybreakWall.Light1
+    val targetC2 = if (dark) DaybreakWall.Dark2 else DaybreakWall.Light2
+    val targetC3 = if (dark) DaybreakWall.Dark3 else DaybreakWall.Light3
+    val spec = if (PerfTier.low) tween<Color>(durationMillis = 0) else tween<Color>(durationMillis = 450)
+    val base by animateColorAsState(targetBase, spec, label = "daybreakBase")
+    val c1 by animateColorAsState(targetC1, spec, label = "daybreakWall1")
+    val c2 by animateColorAsState(targetC2, spec, label = "daybreakWall2")
+    val c3 by animateColorAsState(targetC3, spec, label = "daybreakWall3")
+
+    val agslShader = remember { DaybreakShaderPool.createShader() }
+    val hasAgsl = agslShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    // Low-end phones & thermally warm devices render crisp static Daybreak glow (0% idle GPU & 0% extra battery).
+    val animateDrift = strength > 0.005f && !PerfTier.low && !PerfTier.thermalWarm &&
+        !PerfTier.reducedMotion && !PerfTier.powerSaveMode
+    val minEmitNs = if (hasAgsl) 0L else 33_333_333L
+    val phaseState = DaybreakClock.phaseState
+    LaunchedEffect(animateDrift, minEmitNs) {
+        if (!animateDrift) return@LaunchedEffect
+        while (true) {
+            withFrameNanos { frameNanos ->
+                DaybreakClock.tick(frameNanos, minEmitNs)
+            }
+        }
+    }
+
+    val nativePaint = remember {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.DITHER_FLAG).apply {
+            isDither = true
+        }
+    }
+    val fb1 = remember { DaybreakFallbackCache() }
+    val fb2 = remember { DaybreakFallbackCache() }
+    val fb3 = remember { DaybreakFallbackCache() }
+
+    Box(
+        modifier
+            .fillMaxSize()
+            .background(base)
+            .drawBehind {
+                if (strength <= 0.005f) return@drawBehind
+                val w = size.width
+                val h = size.height
+                if (w <= 1f || h <= 1f) return@drawBehind
+                val p = if (animateDrift) phaseState.floatValue else DaybreakClock.phaseState.floatValue
+                val canvas = drawContext.canvas.nativeCanvas
+
+                if (hasAgsl && agslShader != null) {
+                    DaybreakShaderPool.drawAgsl(
+                        canvas = canvas,
+                        shaderObj = agslShader,
+                        paint = nativePaint,
+                        w = w,
+                        h = h,
+                        phase = p,
+                        strength = strength,
+                        base = base,
+                        c1 = c1,
+                        c2 = c2,
+                        c3 = c3
+                    )
+                    return@drawBehind
+                }
+
+                // Android 7-12 zero-allocation dithered 7-stop Gaussian fallback (0 RadialGradient allocs/frame!)
+                val s1 = sin(p.toDouble()).toFloat()
+                val cs1 = cos(p.toDouble()).toFloat()
+                val s2 = sin((p * 2f).toDouble()).toFloat()
+                val cs2 = cos((p * 2f).toDouble()).toFloat()
+                val s1b = sin((p + 2.0943951f).toDouble()).toFloat()
+                val cs1b = cos((p + 2.0943951f).toDouble()).toFloat()
+                val s1c = sin((p + 4.1887902f).toDouble()).toFloat()
+                val cs1c = cos((p + 4.1887902f).toDouble()).toFloat()
+
+                fb3.draw(
+                    canvas, nativePaint, w, h,
+                    cx = w * (0.42f + 0.22f * s1c), cy = h * (0.92f + 0.10f * cs1c),
+                    rx = w * (0.76f + 0.07f * s2), ry = h * (0.48f + 0.05f * s1),
+                    color = c3, alphaScale = strength
+                )
+                fb2.draw(
+                    canvas, nativePaint, w, h,
+                    cx = w * (0.84f + 0.16f * cs1b), cy = h * (0.30f + 0.16f * s1b),
+                    rx = w * (0.58f + 0.07f * cs1), ry = h * (0.42f + 0.05f * s1b),
+                    color = c2, alphaScale = strength
+                )
+                fb1.draw(
+                    canvas, nativePaint, w, h,
+                    cx = w * (0.20f + 0.20f * s1), cy = h * (0.10f + 0.13f * cs1),
+                    rx = w * (0.64f + 0.07f * cs1b), ry = h * (0.44f + 0.05f * cs2),
+                    color = c1, alphaScale = strength
+                )
+            }
+    )
 }
 
 /**
@@ -735,55 +1102,67 @@ val Separator: Color
  */
 fun Modifier.groupedSurface(shape: Shape = CardShape, reactive: Boolean = false): Modifier = composed {
     val p = LocalPalette.current
+    val s = LocalGlassStyle.current
     val dark = p.dark
+    val glow = s.bgGlow.coerceIn(0f, 1f)
     val highFidelity = Build.VERSION.SDK_INT >= 29 && !PerfTier.low
 
     val touch = if (LocalWindowInteractive.current && reactive && highFidelity) remember { GlassTouch() } else null
     val scope = if (touch != null) rememberCoroutineScope() else null
     val root: Modifier = if (touch != null && scope != null) this.glassPressTilt(touch, scope) else this
 
-    val fillBrush = remember(dark) {
+    // Smoothly adapts card translucency from solid-frosted at 0% glow to translucent Daybreak glass at 100% glow.
+    val glowStep = (glow * 20f).toInt()
+    val fillBrush = remember(dark, glowStep) {
+        val t = glowStep / 20f
         if (dark) {
+            val topA = 0.90f - 0.34f * t
+            val midA = 0.90f - 0.32f * t
+            val botA = 0.93f - 0.28f * t
             Brush.verticalGradient(
-                0f to Color(0xFF252C3B).copy(alpha = 0.90f),
-                0.48f to Color(0xFF1F2533).copy(alpha = 0.90f),
-                1f to Color(0xFF191E2A).copy(alpha = 0.93f)
+                0f to Color(0xFF2E344B).copy(alpha = topA),
+                0.48f to Color(0xFF23283D).copy(alpha = midA),
+                1f to Color(0xFF1A1E30).copy(alpha = botA)
             )
         } else {
+            // Matches daybreak-background.css (--glass: rgba(255,255,255,0.58)) at 100% glow for true frosted translucency
+            val topA = 0.96f - 0.30f * t
+            val botA = 0.94f - 0.38f * t
             Brush.verticalGradient(
-                0f to Color.White.copy(alpha = 0.97f),
-                1f to Color(0xFFF7F9FD).copy(alpha = 0.96f)
+                0f to Color.White.copy(alpha = topA),
+                1f to Color(0xFFF4F7FF).copy(alpha = botA)
             )
         }
     }
-    val rim = remember(dark) {
+    val rim = remember(dark, glowStep) {
+        val t = glowStep / 20f
         if (dark) {
             Brush.verticalGradient(
-                0f to Color.White.copy(alpha = 0.30f),
-                0.50f to Color.White.copy(alpha = 0.15f),
-                1f to Color.White.copy(alpha = 0.13f)
+                0f to Color.White.copy(alpha = 0.28f - 0.06f * t),
+                0.50f to Color.White.copy(alpha = 0.14f),
+                1f to Color.White.copy(alpha = 0.11f)
             )
         } else {
             Brush.verticalGradient(
-                0f to Color.White.copy(alpha = 0.96f),
-                0.5f to Color(0xFF0F172A).copy(alpha = 0.08f),
-                1f to Color(0xFF0F172A).copy(alpha = 0.14f)
+                0f to Color.White.copy(alpha = 0.95f),
+                0.55f to Color.White.copy(alpha = 0.72f * t + 0.20f * (1f - t)),
+                1f to Color(0xFF28325A).copy(alpha = 0.14f)
             )
         }
     }
     val base: Modifier = (
         if (!PerfTier.low) {
             root.shadow(
-                elevation = if (dark) 6.dp else 4.dp,
+                elevation = if (dark) 6.dp else 7.dp,
                 shape = shape,
                 clip = false,
-                ambientColor = Color.Black.copy(alpha = if (dark) 0.24f else 0.07f),
-                spotColor = Color.Black.copy(alpha = if (dark) 0.34f else 0.12f)
+                ambientColor = if (dark) Color.Black.copy(alpha = 0.24f) else Color(0xFF28325A).copy(alpha = 0.10f),
+                spotColor = if (dark) Color.Black.copy(alpha = 0.34f) else Color(0xFF28325A).copy(alpha = 0.18f)
             )
         } else root
     ).clip(shape).background(fillBrush)
 
-    base.border(0.95.dp, rim, shape)
+    base.border(if (dark) 0.95.dp else 1.05.dp, rim, shape)
 }
 
 /**

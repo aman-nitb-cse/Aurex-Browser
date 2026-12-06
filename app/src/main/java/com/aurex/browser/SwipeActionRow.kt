@@ -63,6 +63,9 @@ fun SwipeActionRow(
     cornerDp: Dp = 16.dp,
     deleteIcon: ImageVector = AppleIcons.Delete,
     deleteDesc: String = "Delete",
+    springBackOnDelete: Boolean = false,
+    iconPaddingDp: Dp = 22.dp,
+    iconSizeDp: Dp = 23.dp,
     content: @Composable () -> Unit
 ) {
     val style = LocalGlassStyle.current
@@ -164,8 +167,13 @@ fun SwipeActionRow(
                             when {
                                 (deleteOn && x >= threshold) || flickRight -> {
                                     Haptics.fire(view, Hx.WARN)
-                                    offset.animateTo(size.width * 1.08f, tween(185, easing = FastOutLinearInEasing))
-                                    onDeleteNow()
+                                    if (springBackOnDelete) {
+                                        onDeleteNow()
+                                        offset.animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 440f))
+                                    } else {
+                                        offset.animateTo(size.width * 1.08f, tween(185, easing = FastOutLinearInEasing))
+                                        onDeleteNow()
+                                    }
                                 }
                                 (shareOn && canShare && x <= -threshold) || flickLeft -> {
                                     Haptics.fire(view, Hx.SUCCESS)
@@ -208,8 +216,8 @@ fun SwipeActionRow(
                     tint = Color.White,
                     modifier = Modifier
                         .align(if (deleting) Alignment.CenterStart else Alignment.CenterEnd)
-                        .padding(horizontal = 22.dp)
-                        .size(23.dp)
+                        .padding(horizontal = iconPaddingDp)
+                        .size(iconSizeDp)
                         .graphicsLayer {
                             val x = if (isDragging) liveX else offset.value
                             val a = ((abs(x) - 14.dp.toPx()) / 48.dp.toPx()).coerceIn(0f, 1f)

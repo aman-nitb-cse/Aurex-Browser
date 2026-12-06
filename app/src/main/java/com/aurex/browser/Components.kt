@@ -497,7 +497,8 @@ fun GlassSlider(
     steps: Int = 0,
     bufferedFraction: Float = 0f,
     segments: List<Triple<Float, Float, Color>> = emptyList(),
-    onValueChangeFinished: (() -> Unit)? = null
+    onValueChangeFinished: (() -> Unit)? = null,
+    onValueChangeCancelled: (() -> Unit)? = null
 ) {
     val view = LocalView.current
     val dark = LocalPalette.current.dark
@@ -576,7 +577,8 @@ fun GlassSlider(
                     },
                     onDragCancel = {
                         dragging = false
-                        onValueChangeFinished?.invoke()
+                        if (onValueChangeCancelled != null) onValueChangeCancelled()
+                        else onValueChangeFinished?.invoke()
                     }
                 ) { change: PointerInputChange, _ ->
                     update(change.position.x, size.width.toFloat(), pad)
@@ -960,57 +962,128 @@ fun GlassProgressBar(
     }
 }
 
-private val SITE_BADGE_COLORS = listOf(
-    Color(0xFF0A84FF), Color(0xFF40C8E0), Color(0xFFBF5AF2),
-    Color(0xFFFF375F), Color(0xFFFF9F0A), Color(0xFF30D158)
+private val DAYBREAK_ICON_FILLS = listOf(
+    Brush.verticalGradient(listOf(Color(0xFF4DA3FF), Color(0xFF0A6CFF))),
+    Brush.verticalGradient(listOf(Color(0xFFFF6B5E), Color(0xFFF0322A))),
+    Brush.verticalGradient(listOf(Color(0xFFFFB340), Color(0xFFFF8A00))),
+    Brush.verticalGradient(listOf(Color(0xFF5DDB7E), Color(0xFF22B14C))),
+    Brush.verticalGradient(listOf(Color(0xFF5AD2E8), Color(0xFF1E9DB8))),
+    Brush.verticalGradient(listOf(Color(0xFF6C6F7A), Color(0xFF3A3C45))),
+    Brush.verticalGradient(listOf(Color(0xFF7F7DF0), Color(0xFF4745C9))),
+    Brush.verticalGradient(listOf(Color(0xFFC77DF0), Color(0xFF9340C9))),
+    Brush.verticalGradient(listOf(Color(0xFFFF7A9C), Color(0xFFF0305F)))
 )
 private val SITE_BADGE_SHEEN = Brush.verticalGradient(
-    0f to Color.White.copy(alpha = 0.16f),
-    0.55f to Color.Transparent,
-    1f to Color.Black.copy(alpha = 0.10f)
+    0f to Color.White.copy(alpha = 0.24f),
+    0.45f to Color.Transparent,
+    1f to Color.Black.copy(alpha = 0.12f)
 )
-private val SITE_BADGE_FILLS = SITE_BADGE_COLORS.map { c ->
-    Brush.linearGradient(listOf(c.copy(alpha = 0.92f), c.copy(alpha = 0.48f)))
-}
+
+private val DARK_GLASS_ICON_PLATE = Brush.verticalGradient(
+    0f to Color(0xFF343D5C).copy(alpha = 0.64f),
+    0.5f to Color(0xFF242B43).copy(alpha = 0.72f),
+    1f to Color(0xFF181D30).copy(alpha = 0.82f)
+)
+private val LIGHT_GLASS_ICON_PLATE = Brush.verticalGradient(
+    0f to Color.White.copy(alpha = 0.88f),
+    1f to Color(0xFFEEF3FE).copy(alpha = 0.74f)
+)
+private val GLASS_ICON_TOP_SHEEN = Brush.verticalGradient(
+    0f to Color.White.copy(alpha = 0.16f),
+    0.45f to Color.Transparent
+)
 
 @Composable
 fun SiteBadge(host: String, size: Dp = 38.dp, letter: String? = null, bitmap: Bitmap? = null) {
     val ctx = LocalContext.current
-    val fillBrush = SITE_BADGE_FILLS[abs(host.hashCode()) % SITE_BADGE_FILLS.size]
-    val shape = remember(size) { RoundedCornerShape(size * 0.32f) }
-    val innerShape = remember(size) { RoundedCornerShape(size * 0.16f) }
-    var icon by remember(host, bitmap) {
-        mutableStateOf(bitmap ?: Favicons.cached(host))
+    val dark = LocalPalette.current.dark
+    val cleanHost = host.lowercase().removePrefix("www.").trim()
+    val colorIdx = remember(cleanHost) {
+        var sum = 0
+        for (i in cleanHost.indices) sum += cleanHost[i].code
+        abs(sum) % DAYBREAK_ICON_FILLS.size
     }
-    LaunchedEffect(host, bitmap) {
-        if (bitmap != null) {
-            icon = bitmap
-        } else if (icon == null) {
-            icon = Favicons.load(ctx, host)
+    val fillBrush = DAYBREAK_ICON_FILLS[colorIdx]
+    val shape = remember(size) { RoundedCornerShape(size * 0.26f) }
+    val innerShape = remember(size) { RoundedCornerShape(size * 0.16f) }
+    val favVer = Favicons.version
+    var entry by remember(cleanHost, bitmap, favVer) {
+        mutableStateOf(
+            if (bitmap != null && !bitmap.isRecycled) FaviconEntry(bitmap, bitmap, FaviconKind.ADAPTIVE_GLYPH)
+            else Favicons.cachedEntry(cleanHost)
+        )
+    }
+    LaunchedEffect(cleanHost, bitmap, favVer) {
+        if (bitmap != null && !bitmap.isRecycled) {
+            entry = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                Favicons.classifyExisting(bitmap)
+            }
+        } else if (entry == null) {
+            entry = Favicons.loadEntry(ctx, cleanHost)
         }
     }
-    val imgBmp = remember(icon) { icon?.asImageBitmap() }
+    val curEntry = entry
+    val rawBmp = curEntry?.bitmapFor(dark)
+    val imgBmp = remember(rawBmp) { rawBmp?.takeIf { !it.isRecycled }?.asImageBitmap() }
+    val fullBleed = curEntry?.kind == FaviconKind.FULL_BLEED
+
+    val plateBrush: Brush? = when {
+        imgBmp == null -> null
+        fullBleed -> null
+        dark -> DARK_GLASS_ICON_PLATE
+        else -> LIGHT_GLASS_ICON_PLATE
+    }
+    val rimBrush = remember(dark, fullBleed, imgBmp != null) {
+        when {
+            imgBmp == null -> Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.44f), Color.White.copy(alpha = 0.14f)))
+            fullBleed -> Brush.verticalGradient(listOf(Color.White.copy(alpha = if (dark) 0.26f else 0.72f), Color.White.copy(alpha = if (dark) 0.08f else 0.18f)))
+            dark -> Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.30f), Color.White.copy(alpha = 0.09f)))
+            else -> Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.96f), Color(0xFF28325A).copy(alpha = 0.12f)))
+        }
+    }
+    val elevMod = if (!PerfTier.low) {
+        Modifier.shadow(
+            elevation = if (dark) 6.dp else 5.dp,
+            shape = shape,
+            clip = false,
+            ambientColor = if (dark) Color.Black.copy(alpha = 0.36f) else Color(0xFF1E2A5E).copy(alpha = 0.12f),
+            spotColor = if (dark) Color.Black.copy(alpha = 0.54f) else Color(0xFF1E2A5E).copy(alpha = 0.20f)
+        )
+    } else Modifier
+
     Box(
         Modifier
             .size(size)
+            .then(elevMod)
             .clip(shape)
-            .background(fillBrush)
-            .background(SITE_BADGE_SHEEN),
+            .then(
+                when {
+                    imgBmp != null && plateBrush != null -> Modifier.background(plateBrush).background(GLASS_ICON_TOP_SHEEN)
+                    imgBmp != null -> Modifier
+                    else -> Modifier.background(fillBrush).background(SITE_BADGE_SHEEN)
+                }
+            )
+            .border(if (dark) 0.90.dp else 1.0.dp, rimBrush, shape),
         contentAlignment = Alignment.Center
     ) {
         if (imgBmp != null) {
             Image(
                 bitmap = imgBmp,
                 contentDescription = null,
-                modifier = Modifier.size(size * 0.72f).clip(innerShape),
-                contentScale = ContentScale.Fit
+                modifier = if (fullBleed) Modifier.fillMaxSize().clip(shape)
+                           else Modifier.size(size * 0.64f).clip(innerShape),
+                contentScale = if (fullBleed) ContentScale.Crop else ContentScale.Fit,
+                filterQuality = if (PerfTier.low) androidx.compose.ui.graphics.FilterQuality.Low else androidx.compose.ui.graphics.FilterQuality.High
             )
         } else {
+            val ch = letter?.trim()?.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString()
+                ?: cleanHost.firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString()
+                ?: "•"
             Text(
-                letter?.take(1)?.uppercase() ?: host.trim().firstOrNull()?.uppercase() ?: "?",
+                ch,
                 color = Color.White,
-                fontSize = (size.value * 0.40f).sp,
-                fontWeight = FontWeight.Bold
+                fontSize = (size.value * 0.44f).sp,
+                fontWeight = FontWeight.SemiBold
             )
         }
     }

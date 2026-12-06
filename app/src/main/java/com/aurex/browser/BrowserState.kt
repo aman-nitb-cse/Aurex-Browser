@@ -312,12 +312,50 @@ internal fun isMetaCdnHost(urlOrHost: String?): Boolean = hostMatches(urlOrHost,
  * Meta correlates its apps: a flag raised on Facebook or Threads follows the Instagram account. So every Meta
  * site is left alone as a PAGE: no scripts, no bridges, no cookies replayed, real user agent, real visibility.
  */
+/**
+ * Strict hands-off social accounts: zero JS injection, zero exposed Aurex bridges, zero telemetry/ad blocking,
+ * zero synthetic headers, real visibility/focus, and zero external cookie replay.
+ * Prevents anti-bot / integrity / automation flags and account bans across Meta, TikTok, Snapchat, LinkedIn,
+ * Discord, WhatsApp Web, and Telegram Web.
+ */
 private val HANDS_OFF_DOMAINS = arrayOf(
-    "instagram.com", "instagr.am", "cdninstagram.com", "fbcdn.net",     // Instagram videos also come from fbcdn
+    "instagram.com", "instagr.am", "cdninstagram.com", "fbcdn.net",
     "facebook.com", "fb.com", "fb.me", "fb.watch", "fbsbx.com",
-    "meta.com", "threads.net", "threads.com", "messenger.com"
+    "meta.com", "threads.net", "threads.com", "messenger.com",
+    "whatsapp.com", "wa.me",
+    "tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-us.com", "byteoversea.com", "ibytedtos.com", "muscdn.com",
+    "snapchat.com", "snap.com", "sc-cdn.net",
+    "linkedin.com", "licdn.com",
+    "discord.com", "discordapp.com", "discordapp.net",
+    "telegram.org"
 )
 private val META_CDN_DOMAINS = arrayOf("instagram.com", "instagr.am", "cdninstagram.com", "fbcdn.net")
+
+/**
+ * Extended social & high-security account domains whose session cookies must NEVER be replayed by a second
+ * HTTP client (OkHttp / yt-dlp / Downloader / Stream Sniffer), and which must NEVER receive Canvas/WebGL/Audio
+ * fingerprint spoofing or fetch/XHR monkey-patching.
+ */
+private val NO_COOKIE_REPLAY_DOMAINS = arrayOf(
+    "x.com", "twitter.com", "twimg.com", "t.co",
+    "reddit.com", "redd.it", "redditstatic.com", "redditmedia.com",
+    "pinterest.com", "pinimg.com",
+    "twitch.tv", "quora.com", "tumblr.com", "bsky.app", "mastodon.social"
+)
+private val FP_EXEMPT_ACCOUNT_DOMAINS = arrayOf(
+    "google.com", "google.co.in", "youtube.com", "github.com", "gitlab.com",
+    "chatgpt.com", "openai.com", "claude.ai", "anthropic.com",
+    "apple.com", "icloud.com", "microsoft.com", "live.com", "microsoftonline.com",
+    "amazon.in", "amazon.com", "flipkart.com", "spotify.com",
+    "paypal.com", "stripe.com", "razorpay.com", "paytm.com", "phonepe.com",
+    "sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com", "axisbank.com", "kotak.com"
+)
+
+internal fun isNoCookieReplayHost(urlOrHost: String?): Boolean =
+    isHandsOffHost(urlOrHost) || hostMatches(urlOrHost, NO_COOKIE_REPLAY_DOMAINS)
+
+internal fun isSocialOrAuthFpExemptHost(urlOrHost: String?): Boolean =
+    isNoCookieReplayHost(urlOrHost) || hostMatches(urlOrHost, FP_EXEMPT_ACCOUNT_DOMAINS)
 private val TRUSTED_DOWNLOAD_DOMAINS = arrayOf(
     "github.com", "githubusercontent.com", "githubassets.com",
     "gitlab.com", "codeberg.org", "bitbucket.org",
@@ -341,7 +379,7 @@ private fun hostMatches(urlOrHost: String?, domains: Array<String>): Boolean {
  * Instagram gets none: its session must never be replayed by another client.
  */
 internal fun siteCookie(url: String?): String? {
-    if (url.isNullOrBlank() || isHandsOffHost(url)) return null
+    if (url.isNullOrBlank() || isNoCookieReplayHost(url)) return null
     return runCatching { android.webkit.CookieManager.getInstance().getCookie(url) }.getOrNull()
 }
 
@@ -496,14 +534,6 @@ var hls=sd.hlsManifestUrl;if(hls)send(hls);
 var dash=sd.dashManifestUrl;if(dash)send(dash);
 }catch(e){}
 }
-function scanInstagram(){
-try{
-var host=location.hostname||'';
-if(host.indexOf('instagram')<0&&host.indexOf('instagr.am')<0)return;
-var sd=window._sharedData;
-if(sd){
-try{JSON.stringify(sd).replace(/"video_url":"([^"]+)"/g,function(m,u){send(decodeURIComponent(u));});}catch(e){}
-}
 var addl=window.__additionalDataLoaded;
 if(!addl){
 window.__additionalDataLoaded=function(endpoint,data){
@@ -614,7 +644,7 @@ if(!any)notPlaying();
 },true);
 });
 document.addEventListener('yt-navigate-finish',function(){setTimeout(scanPlayerResponse,400);},{passive:true});
-scanPlayerResponse();scanInstagram();scan();setTimeout(scanPlayerResponse,2500);setInterval(function(){if(!document.hidden)scan();},7000);
+scanPlayerResponse();scan();setTimeout(scanPlayerResponse,2500);setInterval(function(){if(!document.hidden)scan();},7000);
 })()"""
 
 /**
@@ -730,7 +760,7 @@ try{
  * reach into it), so the hostname alone is not enough - the frame's ancestors and referrer are checked too.
  */
 private const val HANDS_OFF_FRAME_JS = """(function(){
- var re=/(^|\.)(instagram\.com|instagr\.am|cdninstagram\.com|fbcdn\.net|facebook\.com|fb\.com|fb\.me|fb\.watch|fbsbx\.com|meta\.com|threads\.net|threads\.com|messenger\.com)$/i;
+ var re=/(^|\.)(instagram\.com|instagr\.am|cdninstagram\.com|fbcdn\.net|facebook\.com|fb\.com|fb\.me|fb\.watch|fbsbx\.com|meta\.com|threads\.net|threads\.com|messenger\.com|whatsapp\.com|wa\.me|tiktok\.com|tiktokv\.com|tiktokcdn\.com|tiktokcdn-us\.com|byteoversea\.com|ibytedtos\.com|muscdn\.com|snapchat\.com|snap\.com|sc-cdn\.net|linkedin\.com|licdn\.com|discord\.com|discordapp\.com|discordapp\.net|telegram\.org)$/i;
  function host(o){try{return String(o).replace(/^[a-z-]+:\/\//i,'').split(/[\/:?#]/)[0];}catch(e){return '';}}
  try{if(re.test(location.hostname||''))return true;}catch(e){}
  try{var a=location.ancestorOrigins;if(a){for(var i=0;i<a.length;i++){if(re.test(host(a[i])))return true;}}}catch(e){}
@@ -817,13 +847,12 @@ try{
        if(!fu||fu.indexOf('http')!==0)return;
        var ct=String((r.headers&&r.headers.get&&r.headers.get('content-type'))||'').toLowerCase();
        var cl=parseInt((r.headers&&r.headers.get&&r.headers.get('content-length'))||'0',10)||0;
-       if(ct.indexOf('mpegurl')>=0){
-        r.clone().text().then(function(t){inspectText(fu,t);}).catch(function(){sendHls(fu,false,0);});
+       if(ct.indexOf('mpegurl')>=0||ct.indexOf('dash+xml')>=0){
+        r.clone().text().then(function(t){inspectText(fu,t);}).catch(function(){if(ct.indexOf('mpegurl')>=0)sendHls(fu,false,0);else send(fu);});
         return;
        }
        if(cl>600000)return;
-       if(ct&&(ct.indexOf('video/')===0||ct.indexOf('audio/')===0||ct.indexOf('font/')===0||ct.indexOf('javascript')>=0||ct.indexOf('css')>=0||ct.indexOf('html')>=0||ct.indexOf('json')>=0))return;
-       if(ct.indexOf('image/')===0&&fu.toLowerCase().indexOf('m3u8')<0&&fu.toLowerCase().indexOf('playlist')<0)return;
+       if(!/(?:\.(?:m3u8|mpd)(?:[?#]|$)|mpegurl|chunklist|playlist|manifest|master\.m3u)/i.test(fu))return;
        r.clone().text().then(function(t){inspectText(fu,t);}).catch(function(){});
       }catch(e){}
      }).catch(function(){});
@@ -849,6 +878,9 @@ try{
       if(x.status<200||x.status>=300)return;
       var u=x.responseURL||x.__axU||'';
       if(!u)return;
+      var xct=String((x.getResponseHeader&&x.getResponseHeader('content-type'))||'').toLowerCase();
+      var maybeManifest=xct.indexOf('mpegurl')>=0||xct.indexOf('dash+xml')>=0||/(?:\.(?:m3u8|mpd)(?:[?#]|$)|mpegurl|chunklist|playlist|manifest|master\.m3u)/i.test(u);
+      if(!maybeManifest)return;
       if(!x.responseType||x.responseType==='text'){
        var t=x.responseText;
        if(t&&t.length<=800000)inspectText(u,t);
@@ -1001,9 +1033,66 @@ if(document.head||document.documentElement)apply();
 else document.addEventListener('DOMContentLoaded',apply,{once:true});
 }catch(e){}})();"""
 
-private fun earlyScript(h264: Boolean, desktopMode: Boolean, floatingBottom: Boolean, adScripts: String): String {
+/**
+ * Lightweight Slow-Network DOM optimizer (only injected when Network-Aware Loading is ON
+ * and the device is on a slow/congested/Data-Saver link):
+ *  - Marks off-screen <img> and <iframe> as loading="lazy" + decoding="async"
+ *  - Prevents unplayed <video>/<audio> elements from eagerly preloading megabytes in the background
+ *  - Removes speculative <link rel="prefetch"> / <link rel="prerender"> waste
+ */
+private const val SLOW_NET_JS = """(function(){try{
+if(window.__axSlowNet)return;window.__axSlowNet=1;
+function slim(root){
+ try{
+  if(!root||!root.querySelectorAll)return;
+  var vh=window.innerHeight||800;
+  var imgs=root.querySelectorAll('img:not([loading])');
+  for(var i=0;i<imgs.length&&i<140;i++){
+   var im=imgs[i];
+   try{
+    var r=im.getBoundingClientRect();
+    if(r.top>vh*1.05){im.setAttribute('loading','lazy');im.setAttribute('fetchpriority','low');}
+    if(!im.hasAttribute('decoding'))im.setAttribute('decoding','async');
+   }catch(e){}
+  }
+  var frs=root.querySelectorAll('iframe:not([loading])');
+  for(var j=0;j<frs.length&&j<24;j++){
+   try{
+    var fr=frs[j],rf=fr.getBoundingClientRect();
+    if(rf.top>vh*1.05)fr.setAttribute('loading','lazy');
+   }catch(e){}
+  }
+  var meds=root.querySelectorAll('video:not([autoplay]),audio:not([autoplay])');
+  for(var k=0;k<meds.length&&k<24;k++){
+   try{if(meds[k].paused&&meds[k].getAttribute('preload')!=='none')meds[k].setAttribute('preload','none');}catch(e){}
+  }
+  var pfs=root.querySelectorAll('link[rel="prefetch"],link[rel="prerender"]');
+  for(var m=0;m<pfs.length;m++){try{pfs[m].remove();}catch(e){}}
+ }catch(e){}
+}
+function startSlim(){
+ slim(document);
+ try{
+  var tm=0;
+  var mo=new MutationObserver(function(){
+   if(tm)return;
+   tm=setTimeout(function(){tm=0;slim(document);},220);
+  });
+  if(document.documentElement){
+   mo.observe(document.documentElement,{childList:true,subtree:true});
+   setTimeout(function(){try{mo.disconnect();}catch(e){}},3500);
+  }
+ }catch(e){}
+}
+if(document.readyState==='loading'){
+ document.addEventListener('DOMContentLoaded',startSlim,{once:true});
+}else{startSlim();}
+}catch(e){}})();"""
+
+private fun earlyScript(h264: Boolean, desktopMode: Boolean, floatingBottom: Boolean, slowNet: Boolean, adScripts: String): String {
     val body = EARLY_CHROME_COMPAT_JS + "\n;" + DarkEngine.JS + "\n;" + EARLY_TOUCH_JS +
         "\n;" + PasswordVault.PASSWORD_JS +
+        (if (slowNet) "\n;" + SLOW_NET_JS else "") +
         (if (floatingBottom) "\n;" + FLOATING_BAR_INSET_JS else "") +
         (if (desktopMode) "\n;" + DESKTOP_VIEWPORT_JS else "") +
         (if (h264) EARLY_H264_JS else "") + "\n;" + PIP_JS +
@@ -3198,11 +3287,129 @@ setTimeout(reportAudio,140);
 setInterval(function(){
 if(audioPipOn||pipOn||!document.hidden){reportAudio();}
 },1000);
-window.__lqPip={armTransition:armTransition,qualities:qualities,setQuality:setQuality,setSource:setSource,setPlay:setPlay,mute:mute,fit:fit,info:info,seekAbs:seekAbs,rate:rate,syncOut:syncOut,syncIn:syncIn,enter:enter,exit:exit,toggle:toggle,pause:pause,resume:resume,seek:seek,report:report,revive:revive,enterAudio:enterAudio,exitAudio:exitAudio,setAudioPlay:setAudioPlay,toggleAudio:toggleAudio,nextTrack:nextTrack,prevTrack:prevTrack,hasNextTrack:hasNextTrack,hasAudio:hasAudio,reportAudio:reportAudio};
+var ytAudioObjs=[],ytAudioMeta=[],ytAudSwTok=0;
+function ytTrackInfo(t){
+ try{
+  if(!t||typeof t!=='object')return null;
+  var name='',id='',isDef=false;
+  if(typeof t.name==='string'&&t.name)name=t.name;
+  if(typeof t.displayName==='string'&&t.displayName)name=t.displayName;
+  if(typeof t.id==='string'&&t.id)id=t.id;
+  if(t.isDefault===true)isDef=true;
+  if(!name){
+   for(var k in t){
+    try{
+     var v=t[k];
+     if(v&&typeof v==='object'){
+      if(typeof v.name==='string'&&v.name){name=v.name;if(typeof v.id==='string'&&v.id)id=id||v.id;if(v.isDefault===true)isDef=true;break;}
+      if(typeof v.displayName==='string'&&v.displayName){name=v.displayName;if(typeof v.id==='string'&&v.id)id=id||v.id;break;}
+     }
+    }catch(e){}
+   }
+  }
+  if(!name&&typeof t.getLanguageName==='function'){try{name=String(t.getLanguageName()||'');}catch(e){}}
+  if(!name&&typeof t.toString==='function'){try{var ts=String(t.toString());if(ts&&ts!=='[object Object]')name=ts;}catch(e){}}
+  return name?{n:name,id:id||name,d:isDef}:null;
+ }catch(e){return null;}
+}
+function audioTracks(){
+ try{
+  var y=ytp();
+  if(!y||typeof y.getAvailableAudioTracks!=='function')return '';
+  var raw=y.getAvailableAudioTracks();
+  if(!raw||raw.length<2){ytAudioObjs=[];ytAudioMeta=[];return '';}
+  var curObj=(typeof y.getAudioTrack==='function')?y.getAudioTrack():null;
+  var curInfo=ytTrackInfo(curObj);
+  var list=[],objs=[],meta=[],curIdx=0;
+  for(var i=0;i<raw.length;i++){
+   var info=ytTrackInfo(raw[i]);
+   if(!info)continue;
+   var idx=list.length;
+   objs.push(raw[i]);
+   meta.push(info);
+   list.push({i:idx,n:info.n});
+   if(curInfo&&(info.id===curInfo.id||info.n===curInfo.n)){curIdx=idx;}
+  }
+  ytAudioObjs=objs;
+  ytAudioMeta=meta;
+  if(list.length<2)return '';
+  return JSON.stringify({l:list,c:curIdx});
+ }catch(e){return '';}
+}
+function setAudioTrack(idx){
+ try{
+  var i=parseInt(idx,10);
+  var y=ytp();
+  if(!y||typeof y.setAudioTrack!=='function')return;
+  var wantMeta=ytAudioMeta[i]||null;
+  var t=null;
+  // Always grab a fresh track instance from YouTube's live player so stale objects never trigger a reload
+  if(typeof y.getAvailableAudioTracks==='function'){
+   var fresh=y.getAvailableAudioTracks()||[];
+   if(wantMeta){
+    for(var j=0;j<fresh.length;j++){
+     var fi=ytTrackInfo(fresh[j]);
+     if(fi&&(fi.id===wantMeta.id||fi.n===wantMeta.n)){t=fresh[j];break;}
+    }
+   }
+   if(!t&&fresh[i])t=fresh[i];
+  }
+  if(!t)t=ytAudioObjs[i];
+  if(!t)return;
+  // Skip if already on the requested audio track
+  try{
+   var curObj=y.getAudioTrack&&y.getAudioTrack();
+   var curI=ytTrackInfo(curObj),tI=ytTrackInfo(t);
+   if(curI&&tI&&(curI.id===tI.id||curI.n===tI.n))return;
+  }catch(e){}
+  var v=cur();
+  var savedT=0;
+  try{if(y.getCurrentTime&&!isAd(y)){var ct=y.getCurrentTime();if(isFinite(ct)&&ct>0)savedT=ct;}}catch(e){}
+  if(!(savedT>0)&&v&&isFinite(v.currentTime)&&v.currentTime>0)savedT=v.currentTime;
+  var wasPlaying=v?(!v.paused&&!v.ended):true;
+  var tok=++ytAudSwTok;
+  // Guard PIP_JS so YouTube's brief MSE audio buffer swap never latches userPaused=true or stalls!
+  allowUntil=Math.max(allowUntil,Date.now()+3500);
+  if(wasPlaying){
+   pipTransUntil=Math.max(pipTransUntil,Date.now()+3500);
+   userPaused=false;
+   window.__aurexExplicitUserPause=false;
+  }
+  y.setAudioTrack(t);
+  // Seamless position + playback continuity guard: if YouTube's MSE swap resets to 0:00 or pauses, snap back immediately!
+  var checks=0,restoredSeek=false;
+  var iv=setInterval(function(){
+   try{
+    checks++;
+    if(tok!==ytAudSwTok||checks>28){clearInterval(iv);sync_();return;}
+    var v2=cur(),y2=ytp();
+    if(!v2||!v2.isConnected)return;
+    var nowT=v2.currentTime||0;
+    try{if(y2&&y2.getCurrentTime&&!isAd(y2)){var yc=y2.getCurrentTime();if(isFinite(yc)&&yc>=0)nowT=yc;}}catch(e){}
+    if(savedT>2.0&&nowT<savedT-1.8&&!restoredSeek&&v2.readyState>=1){
+     restoredSeek=true;
+     try{
+      if(y2&&y2.seekTo&&!isAd(y2))y2.seekTo(savedT,true);
+      else v2.currentTime=savedT;
+     }catch(e){try{v2.currentTime=savedT;}catch(e2){}}
+    }
+    if(wasPlaying&&v2.paused&&!v2.ended&&!window.__aurexExplicitUserPause){
+     allow=true;try{if(y2&&y2.playVideo&&!isAd(y2))y2.playVideo();}catch(e){}allow=false;
+     doPlay(v2);
+    }
+    if(checks>=6&&!v2.seeking&&v2.readyState>=3&&(!wasPlaying||!v2.paused)&&(savedT<=2.0||nowT>=savedT-1.5)){
+     clearInterval(iv);
+     sync_();
+    }
+   }catch(e){clearInterval(iv);}
+  },90);
+ }catch(e){}
+}
+window.__lqPip={armTransition:armTransition,qualities:qualities,setQuality:setQuality,audioTracks:audioTracks,setAudioTrack:setAudioTrack,setSource:setSource,setPlay:setPlay,mute:mute,fit:fit,info:info,seekAbs:seekAbs,rate:rate,syncOut:syncOut,syncIn:syncIn,enter:enter,exit:exit,toggle:toggle,pause:pause,resume:resume,seek:seek,report:report,revive:revive,enterAudio:enterAudio,exitAudio:exitAudio,setAudioPlay:setAudioPlay,toggleAudio:toggleAudio,nextTrack:nextTrack,prevTrack:prevTrack,hasNextTrack:hasNextTrack,hasAudio:hasAudio,reportAudio:reportAudio};
 report();
 reportAudio();
 })()"""
-private val PIP_JS: String by lazy { buildString(81146) { append(PIP_JS_P1); append(PIP_JS_P2); append(PIP_JS_P3); append(PIP_JS_P4) } }
+private val PIP_JS: String by lazy { buildString(85600) { append(PIP_JS_P1); append(PIP_JS_P2); append(PIP_JS_P3); append(PIP_JS_P4) } }
 
 /** Keeps YouTube media playing when the page becomes hidden / browser enters PiP. */
 private const val YT_BACKGROUND_JS = """(function(){
@@ -3366,7 +3573,7 @@ class BrowserState(private val act: Activity) {
     /** Quick Tab Tray layout: false = Soul-style compact vertical list, true = horizontal cards. */
     var quickTabCards by mutableStateOf(prefs.getBoolean("quickTabCards", false))
     /** Prefer cached page when pressing Back so already-loaded pages don't reload unnecessarily. */
-    var keepBackPageLoaded by mutableStateOf(prefs.getBoolean("keepBackPage", true))
+    var keepBackPageLoaded by mutableStateOf(true)
     /** Auto-close inactive normal tabs after N days (0 = Off, 1, 7, 30). */
     var autoCloseTabsDays by mutableIntStateOf(prefs.getInt("autoCloseTabsDays", 0))
     /** In-app split-screen secondary tab id (-1 = off). */
@@ -3421,6 +3628,7 @@ class BrowserState(private val act: Activity) {
     /** Quality sheet shown while a download is being prepared (null = hidden). */
     var qualityPrompt by mutableStateOf<QualityPrompt?>(null)
     private var lastPrefetch = ""
+    private val cacheFallbackTried = HashMap<Int, String>()
     val blocker = AdBlocker(act)
 
     /** Smart popup / redirect guard (PopupGuard.kt). Declared before the first tab is created. */
@@ -3478,6 +3686,7 @@ class BrowserState(private val act: Activity) {
         sitePermissionPrompt = null
         earlyHandles.values.forEach { runCatching { it.remove() } }
         earlyHandles.clear()
+        earlyScriptSigs.clear()
         tabs.forEach { t ->
             (t.web as? AurexWebView)?.onBackdropDirty = null
         }
@@ -3530,6 +3739,15 @@ class BrowserState(private val act: Activity) {
     // Appearance / feel
     var accent by mutableIntStateOf(0xFF0A84FF.toInt()) // fixed Apple system blue
     var glass by mutableFloatStateOf(prefs.getFloat("glass", 0.86f))
+    /** Daybreak dynamic background glow intensity (0f = Off / pure base, 1f = 100% maximum glow). */
+    var bgGlow by mutableFloatStateOf(run {
+        if (!prefs.getBoolean("mig_bgglow_100", false)) {
+            val cur = prefs.getFloat("bgGlow", 1.0f)
+            val next = if (kotlin.math.abs(cur - 0.75f) < 0.01f) 1.0f else cur.coerceIn(0f, 1f)
+            prefs.edit().putBoolean("mig_bgglow_100", true).putFloat("bgGlow", next).apply()
+            next
+        } else prefs.getFloat("bgGlow", 1.0f).coerceIn(0f, 1f)
+    })
     var haptics by mutableStateOf(prefs.getBoolean("haptics", true))
     /** 0 = Off, 1 = Light, 2 = Medium, 3 = Strong. */
     var hapticLevel by mutableIntStateOf(
@@ -3551,14 +3769,19 @@ class BrowserState(private val act: Activity) {
     /** Allow opening supported app links (UPI, WhatsApp, Telegram, Play Store, Maps, Zoom, etc.) in external apps. */
     var openInApps by mutableStateOf(prefs.getBoolean("openInApps", true))
     /** Skip background prefetches on metered/slow mobile data and fall back to cached pages when offline. */
-    var networkAware by mutableStateOf(prefs.getBoolean("networkAware", true))
+    var networkAware by mutableStateOf(true)
     var autoHide by mutableStateOf(prefs.getBoolean("autoHide", true))
     var barVisible by mutableStateOf(true)
     var toolbarLocked by mutableStateOf(false)
     var themeMode by mutableIntStateOf(prefs.getInt("themeMode", ThemeModes.AUTO).coerceIn(ThemeModes.AUTO, ThemeModes.DARK))
-    var darkWeb by mutableIntStateOf(prefs.getInt("darkWeb", DarkWebModes.AUTO))
-    /** Sites where the user switched the dark page filter off (menu: "Dark mode"). Host without "www.". */
+    var darkWeb by mutableIntStateOf(run {
+        val raw = prefs.getInt("darkWeb", DarkWebModes.ON)
+        if (raw == DarkWebModes.OFF) DarkWebModes.OFF else DarkWebModes.ON
+    })
+    /** Sites where the user switched dark mode off while global Dark websites is ON. Host without "www.". */
     var darkOffHosts by mutableStateOf(prefs.getStringSet("darkOffHosts", emptySet()).orEmpty().toSet())
+    /** Sites where the user switched dark mode on while global Dark websites is OFF. Host without "www.". */
+    var darkOnHosts by mutableStateOf(prefs.getStringSet("darkOnHosts", emptySet()).orEmpty().toSet())
     var textZoom by mutableIntStateOf(prefs.getInt("textZoom", 100))
     var backgroundPlay by mutableStateOf(prefs.getBoolean("backgroundPlay", true))
     var autoPip by mutableStateOf(prefs.getBoolean("autoPip", true))
@@ -3584,10 +3807,13 @@ class BrowserState(private val act: Activity) {
     private val mediaDetect: Boolean get() = mediaPlayerEnabled && videoDownload
     /** Document-start scripts per tab; declared before init so restored tabs can use it. */
     private val earlyHandles = HashMap<Int, ScriptHandler>()
+    private val earlyScriptSigs = HashMap<Int, String>()
     var pipMode by mutableStateOf(false)
 
     /** True from the first moment the system starts the app -> PiP animation; hides the player controls early. */
     var pipEntering by mutableStateOf(false)
+    /** Solid black veil held in MainActivity while handing off System PiP directly into PlayerActivity (zero browser flash). */
+    var playerHandoffBlackout by mutableStateOf(false)
     /** In-app player mode: the page's own video is full-window with native controls on top (see InlinePlayer.kt). */
     var inlinePlayer by mutableStateOf(false)
     /** Opened from the page's fullscreen button on a landscape video: rotate to landscape once. */
@@ -3660,8 +3886,7 @@ class BrowserState(private val act: Activity) {
     }
 
     // Swipe controls preferences
-    var swipeTabClose by mutableStateOf(prefs.getBoolean("swipeTabClose", false))
-    var swipeDownloadDelete by mutableStateOf(prefs.getBoolean("swipeDownloadDelete", false))
+    var swipeTabClose by mutableStateOf(true)
     /** Skip the quality sheet and always download the highest quality. */
     var alwaysBestQuality by mutableStateOf(prefs.getBoolean("dlAlwaysBest", false))
     /** When true, deleting a download from Aurex also deletes the saved file from local device storage. */
@@ -3686,13 +3911,13 @@ class BrowserState(private val act: Activity) {
         } else prefs.getBoolean("pullToRefresh", true)
     })
     /** Press and hold the Tabs button on the toolbar: a new tab opens with the address bar and keyboard ready. */
-    var holdTabsNewTab by mutableStateOf(prefs.getBoolean("holdTabsNew", true))
+    var holdTabsNewTab by mutableStateOf(true)
     /** Press and hold the three-dot menu button on the toolbar: Settings opens. */
-    var holdMenuSettings by mutableStateOf(prefs.getBoolean("holdMenuSettings", true))
+    var holdMenuSettings by mutableStateOf(true)
     /** Press and hold the Bookmark button on the toolbar to open the Bookmarks list. */
-    var holdBookmarkList by mutableStateOf(prefs.getBoolean("holdBookmarkList", true))
+    var holdBookmarkList by mutableStateOf(true)
     /** Press and hold the + (New tab) button to open a Private tab with the keyboard ready. */
-    var holdNewTabPrivate by mutableStateOf(prefs.getBoolean("holdNewTabPrivate", true))
+    var holdNewTabPrivate by mutableStateOf(true)
     /** Tab that should start in address-bar edit mode (keyboard up) the moment it is shown; -1 = none. */
     var editTabId by mutableIntStateOf(-1)
 
@@ -3735,7 +3960,8 @@ class BrowserState(private val act: Activity) {
             true
         } else prefs.getBoolean("autoplay", true)
     })
-    var showHomeBrand by mutableStateOf(prefs.getBoolean("homeBrand", true))
+    var showHomeDate by mutableStateOf(prefs.getBoolean("homeDate", true))
+    var showHomeClock by mutableStateOf(prefs.getBoolean("homeClock", true))
     var showHomeSites by mutableStateOf(prefs.getBoolean("homeSites", true))
     var showHomeFrequent by mutableStateOf(prefs.getBoolean("homeFrequent", true))
     var showRecent by mutableStateOf(prefs.getBoolean("homeRecent", true))
@@ -3849,10 +4075,38 @@ private val EMPTY_GIF = byteArrayOf(
             live?.onMemoryPressure(aggressive)
         }
 
-        /** Called when local/cinema PlayerActivity starts playing so any browser Audio Pill / Mini-PiP pauses & closes. */
-        fun onExternalPlayerStarting() {
+        /** Keeps live BrowserState.autoLandscape synced when toggled from Player Settings inside PlayerActivity. */
+        fun syncAutoLandscape(on: Boolean) {
             val st = live ?: return
-            st.act.runOnUiThread { st.claimMediaFocus(null) }
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                st.autoLandscape = on
+            } else {
+                st.act.runOnUiThread { st.autoLandscape = on }
+            }
+        }
+
+        /** Called by [MediaCoordinator] whenever Aurex Player takes media focus. */
+        fun pauseAllBrowserMedia(dismissCard: Boolean) {
+            val st = live ?: return
+            val run = {
+                if (st.inlinePlayer) st.inlinePlayer = false
+                if (st.pipMode || st.pipEntering) {
+                    st.pipMode = false
+                    st.pipEntering = false
+                    st.togglePipVideoFullscreenCss(false)
+                }
+                if (st.miniPipTabId >= 0) {
+                    st.exitMiniPip(returnToTab = false, pauseVideo = true, stopService = dismissCard)
+                }
+                st.pauseOtherMediaTabs(-1)
+                st.mediaTab = null
+                if (dismissCard) {
+                    MediaNotif.stop()
+                    BrowserMediaService.live?.dismissNow()
+                }
+            }
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) run()
+            else st.act.runOnUiThread(run)
         }
     }
 
@@ -4087,10 +4341,10 @@ private val EMPTY_GIF = byteArrayOf(
             .putBoolean("pgSmart", smartGuard).putBoolean("pgRedirect", redirectGuard).putBoolean("pgStrict", guardStrict)
             .putInt("pgPopups", popupsBlocked).putInt("pgRedirects", redirectsBlocked)
             .putStringSet("pgTrusted", trustedSites.toSet())
-            .putStringSet("darkOffHosts", darkOffHosts)
+            .putStringSet("darkOffHosts", darkOffHosts).putStringSet("darkOnHosts", darkOnHosts)
             .putInt("accent", accent)
             .remove("wallpaperAccent").remove("matchSiteColor").remove("dynamicAccent").remove("perfMode").remove("followSysFont")
-            .putFloat("glass", glass)
+            .putFloat("glass", glass).putFloat("bgGlow", bgGlow)
             .putBoolean("haptics", hapticLevel > 0).putInt("hapticLevel", hapticLevel)
             .putBoolean("reducedMotion", reducedMotion)
             .putBoolean("dynamicIsland", dynamicIsland).putBoolean("glow", glow)
@@ -4108,10 +4362,10 @@ private val EMPTY_GIF = byteArrayOf(
             .putBoolean("desktop", desktop).putBoolean("js", jsEnabled)
             .putBoolean("noimg", blockImages).putInt("engine", engine)
             .putBoolean("autoplay", autoplay)
-            .putBoolean("homeBrand", showHomeBrand).putBoolean("homeSites", showHomeSites).putBoolean("homeFrequent", showHomeFrequent).putBoolean("homeRecent", showRecent).remove("homeOffline").remove("homeGreeting").remove("homePrivacy").remove("homeActions").remove("homeWallpaper").putBoolean("compactUi", compactUi).putInt("newTabBehavior", newTabBehavior).putString("newTabCustomUrl", newTabCustomUrl)
+            .putBoolean("homeDate", showHomeDate).putBoolean("homeClock", showHomeClock).remove("homeBrand").putBoolean("homeSites", showHomeSites).putBoolean("homeFrequent", showHomeFrequent).putBoolean("homeRecent", showRecent).remove("homeOffline").remove("homeGreeting").remove("homePrivacy").remove("homeActions").remove("homeWallpaper").putBoolean("compactUi", compactUi).putInt("newTabBehavior", newTabBehavior).putString("newTabCustomUrl", newTabCustomUrl)
             .putBoolean("media", mediaPlayerEnabled)
             .putBoolean("swipeTabClose", swipeTabClose)
-            .putBoolean("swipeDownloadDelete", swipeDownloadDelete).putBoolean("dlAlwaysBest", alwaysBestQuality).putBoolean("dlDeleteLocalFile", deleteLocalFiles)
+            .putBoolean("dlAlwaysBest", alwaysBestQuality).putBoolean("dlDeleteLocalFile", deleteLocalFiles)
             .putBoolean("swipeLinkTabSwitch", swipeLinkTabSwitch)
             .putBoolean("swipeDlDelete", swipeDlRightDelete).putBoolean("swipeDlShare", swipeDlLeftShare)
             .putBoolean("swipeTabCardClose", swipeTabCardClose)
@@ -4142,17 +4396,6 @@ private val EMPTY_GIF = byteArrayOf(
             ed.putString("history", history.joinToString("\n") { "${it.time}\t${it.url}\t${Uri.encode(it.title)}" })
         }
         ed.apply()
-    }
-
-    fun deleteRecentDownload() {
-        val recent = downloads.items.firstOrNull()
-        if (recent == null) {
-            notify("No recent downloads to delete")
-            return
-        }
-        val rmFile = deleteLocalFiles
-        downloads.deleteWithFile(recent, deleteFile = rmFile)
-        notify(if (rmFile) "Recent download & local file deleted" else "Recent download removed · local file kept")
     }
 
     fun closeCurrentTab() {
@@ -4399,6 +4642,7 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     fun onPause() {
+        runCatching { CookieManager.getInstance().flush() }
         saveSession()
         save()
     }
@@ -4431,10 +4675,10 @@ private val EMPTY_GIF = byteArrayOf(
         else -> isSystemDark()
     }
 
-    fun darkWebEnabled(darkTheme: Boolean = effectiveDarkTheme()): Boolean = when (darkWeb) {
-        DarkWebModes.ON -> true
-        DarkWebModes.OFF -> false
-        else -> darkTheme
+    fun darkWebEnabled(darkTheme: Boolean = effectiveDarkTheme()): Boolean {
+        @Suppress("UNUSED_EXPRESSION")
+        darkTheme
+        return darkWeb != DarkWebModes.OFF
     }
 
     private fun hostOf(url: String?): String =
@@ -4445,14 +4689,34 @@ private val EMPTY_GIF = byteArrayOf(
         return k.isNotEmpty() && darkOffHosts.any { k == it || k.endsWith(".$it") }
     }
 
-    /** Dark page filter active for this address (global mode on AND not switched off for the site). */
-    fun darkOnFor(url: String?): Boolean = darkWebEnabled() && !isDarkOffHost(hostOf(url))
+    fun isDarkOnHost(host: String?): Boolean {
+        val k = DarkEngine.hostKey(host)
+        return k.isNotEmpty() && darkOnHosts.any { k == it || k.endsWith(".$it") }
+    }
+
+    /** Dark mode active for this address (respects global switch + per-site override in both ON and OFF modes). */
+    fun darkOnFor(url: String?): Boolean {
+        val h = hostOf(url)
+        return if (darkWebEnabled()) !isDarkOffHost(h) else isDarkOnHost(h)
+    }
+
+    private fun darkCfgJsonForHost(host: String?): String {
+        val handsOff = isHandsOffHost(host)
+        val siteDark = if (darkWebEnabled()) !isDarkOffHost(host) else isDarkOnHost(host)
+        val nativeDark = siteDark && !handsOff && DarkEngine.isNativeHost(host)
+        val on = siteDark && !handsOff
+        val light = !siteDark && !handsOff
+        return "{\"on\":$on,\"light\":$light,\"nativeDark\":$nativeDark}"
+    }
 
     fun toggleDarkForSite(tab: Tab) {
         val key = DarkEngine.hostKey(hostOf(tab.url))
         if (key.isEmpty()) return
-        if (!darkWebEnabled()) { notify("Dark websites are off · turn them on in Settings"); return }
-        darkOffHosts = if (key in darkOffHosts) darkOffHosts - key else darkOffHosts + key
+        if (darkWebEnabled()) {
+            darkOffHosts = if (key in darkOffHosts) darkOffHosts - key else darkOffHosts + key
+        } else {
+            darkOnHosts = if (key in darkOnHosts) darkOnHosts - key else darkOnHosts + key
+        }
         save()
         val nowDark = darkOnFor(tab.url)
         tab.web?.let { w ->
@@ -4463,25 +4727,37 @@ private val EMPTY_GIF = byteArrayOf(
         if (DarkEngine.needsReloadOnFlip(key) && tab.url.startsWith("http", true)) {
             reloadForThemeChange(tab)
         }
-        notify(if (key in darkOffHosts) "Dark mode off for $key" else "Dark mode on for $key")
+        notify(if (nowDark) "Dark mode on for $key" else "Dark mode off for $key")
     }
 
-    /** Live re-read of the config in every page (no reload). */
+    /** Sends ~70-byte fast config push first; falls back to full injection ONLY if DarkEngine wasn't loaded yet. */
+    private fun pushDarkConfig(view: WebView, url: String) {
+        if (!url.startsWith("http", true) || isHandsOffHost(url)) return
+        val cfgJson = darkCfgJsonForHost(hostOf(url))
+        if (hasDocStartScript) {
+            view.evaluateJavascript(DarkEngine.fastApplyJs(cfgJson)) { res ->
+                if (res != "1" && runCatching { view.url }.getOrNull() == url) {
+                    runCatching { view.evaluateJavascript(DarkEngine.applyJs(cfgJson), null) }
+                }
+            }
+        } else {
+            view.evaluateJavascript(DarkEngine.applyJs(cfgJson), null)
+        }
+    }
+
+    /** Live push of the exact dark/light config into every open page (works even if bridge wasn't attached yet). */
     fun refreshDarkEngine() {
-        tabs.forEach { t -> t.web?.evaluateJavascript(DarkEngine.REFRESH_JS, null) }
+        tabs.forEach { t ->
+            val w = t.web ?: return@forEach
+            val u = runCatching { w.url }.getOrNull()?.takeIf { it.startsWith("http", true) } ?: t.url
+            pushDarkConfig(w, u)
+        }
     }
 
     /** Page config asked by the document-start engine (runs on a WebView thread). */
     private inner class DarkBridge {
         @android.webkit.JavascriptInterface
-        fun cfg(host: String?): String {
-            val handsOff = isHandsOffHost(host)
-            val siteDark = darkWebEnabled() && !isDarkOffHost(host)
-            val nativeDark = siteDark && !handsOff && DarkEngine.isNativeHost(host)
-            val on = siteDark && !handsOff && !nativeDark
-            val light = !siteDark && !handsOff
-            return "{\"on\":$on,\"light\":$light,\"nativeDark\":$nativeDark}"
-        }
+        fun cfg(host: String?): String = darkCfgJsonForHost(host)
     }
 
     /** Enables Android Credential Manager / WebAuthn Passkeys when supported by the installed WebView/AndroidX runtime. */
@@ -4646,18 +4922,18 @@ private val EMPTY_GIF = byteArrayOf(
      * Turning dark websites off ALWAYS disables both algorithmic darkening and legacy force-dark.
      */
     private fun applyDarkWeb(web: WebView, enabled: Boolean, url: String? = null) {
-        val u = url ?: runCatching { web.url }.getOrNull()
-        val host = hostOf(u)
-        val native = enabled && !isDarkOffHost(host) && !isHandsOffHost(host) && DarkEngine.isNativeHost(host)
+        @Suppress("UNUSED_EXPRESSION")
+        enabled
+        @Suppress("UNUSED_EXPRESSION")
+        url
         runCatching {
+            // Keep Chromium's blind algorithmic darkener OFF at all times so it NEVER double-inverts DarkEngine v3!
+            // Native dark sites still receive prefers-color-scheme: dark via Sec-CH header, matchMedia, and CSS promotion.
             if (Build.VERSION.SDK_INT >= 33) {
-                WebSettingsCompat.setAlgorithmicDarkeningAllowed(web.settings, native)
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(web.settings, false)
             } else {
                 @Suppress("DEPRECATION")
-                WebSettingsCompat.setForceDark(
-                    web.settings,
-                    if (native) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
-                )
+                WebSettingsCompat.setForceDark(web.settings, WebSettingsCompat.FORCE_DARK_OFF)
             }
         }
     }
@@ -4700,7 +4976,7 @@ private val EMPTY_GIF = byteArrayOf(
         val activeTab = tabs.getOrNull(current)
         tabs.forEach { t ->
             val w = t.web ?: return@forEach
-            val siteDark = darkEnabled && !isDarkOffHost(hostOf(t.url))
+            val siteDark = darkOnFor(t.url)
             w.setBackgroundColor(if (siteDark) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
             applyDarkWeb(w, siteDark, t.url)
         }
@@ -4714,21 +4990,15 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
-    /** Sets the tri-state dark-website mode and refreshes live pages immediately. */
+    /** Switches smart Dark websites ON (auto-detects dark sites, darkens light sites) or OFF. */
     fun setDarkWebMode(mode: Int) {
         val prev = darkWebEnabled()
-        darkWeb = mode.coerceIn(DarkWebModes.AUTO, DarkWebModes.OFF)
+        darkWeb = if (mode == DarkWebModes.OFF) DarkWebModes.OFF else DarkWebModes.ON
         val now = darkWebEnabled()
         save()
         applySettings()
         syncWebTheme(effectiveDarkTheme(), forceReloadActive = prev != now)
-        notify(
-            when (darkWeb) {
-                DarkWebModes.ON -> "Dark websites always on"
-                DarkWebModes.OFF -> "Dark websites off"
-                else -> "Dark websites follow the app"
-            }
-        )
+        notify(if (now) "Dark websites on (auto)" else "Dark websites off")
     }
 
     // ── Tabs ─────────────────────────────────────────────────────────────────
@@ -4935,7 +5205,7 @@ private val EMPTY_GIF = byteArrayOf(
             if (t.url.isNotBlank() && t.pendingUrl == null) {
                 t.pendingUrl = t.url
             }
-            earlyHandles.remove(t.id)?.remove()
+            earlyScriptSigs.remove(t.id); earlyHandles.remove(t.id)?.remove()
             t.web = null
             runCatching {
                 (w as? AurexWebView)?.onBackdropDirty = null
@@ -5052,16 +5322,47 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     /** (Re)installs the scripts that must run before the page's own: touch fix + H.264 for YouTube. */
+    private val hasDocStartScript: Boolean by lazy {
+        runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }.getOrDefault(false)
+    }
+
+    /** Fast O(1) suffix filter on IO thread: skips media-sniff regexes for JS/CSS/image/font assets. */
+    private fun isStaticNonMediaUrl(url: String): Boolean {
+        val q = url.indexOf('?')
+        val h = url.indexOf('#')
+        val end = when {
+            q >= 0 && h >= 0 -> minOf(q, h)
+            q >= 0 -> q
+            h >= 0 -> h
+            else -> url.length
+        }
+        val dot = url.lastIndexOf('.', end - 1)
+        if (dot < 0 || end - dot > 6) return false
+        return when (url.substring(dot + 1, end).lowercase()) {
+            "js", "mjs", "css", "png", "jpg", "jpeg", "webp", "gif", "svg", "ico",
+            "woff", "woff2", "ttf", "otf", "eot", "json", "map", "wasm" -> true
+            else -> false
+        }
+    }
+
     private fun installEarlyScript(tab: Tab) {
         val w = tab.web ?: return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+        val h264 = !SiteQualityPrefs.needsHiResCodecs(act)
+        val desk = desktopOnFor(tab.url)
+        val floatBot = overlayToolbar && !barTop
+        val slowNet = networkAware && NetworkAdvisor.isSlowOrDataSaver(act)
+        val langJs = AppLang.webScript()
+        val sig = "$h264|$desk|$floatBot|$slowNet|$adblock|$popupBlock|$smartGuard|$gpcEnabled|$fingerprintShield|${blocker.ruleCount}|${langJs.hashCode()}"
+        if (earlyHandles.containsKey(tab.id) && earlyScriptSigs[tab.id] == sig) return
         runCatching {
             earlyHandles.remove(tab.id)?.remove()
             earlyHandles[tab.id] = WebViewCompat.addDocumentStartJavaScript(
                 w,
-                earlyScript(!SiteQualityPrefs.needsHiResCodecs(act), desktopOnFor(tab.url), overlayToolbar && !barTop, adEarlyScripts() + AppLang.webScript()),
+                earlyScript(h264, desk, floatBot, slowNet, adEarlyScripts() + langJs),
                 setOf("*")
             )
+            earlyScriptSigs[tab.id] = sig
         }
     }
 
@@ -5108,8 +5409,9 @@ private val EMPTY_GIF = byteArrayOf(
         val prevSplitSec = splitSecondaryTab
         if (recordHistory) recordClosedTab(t)
         if (linkMenu?.tabId == t.id) linkMenu = null
-        earlyHandles.remove(t.id)?.let { runCatching { it.remove() } }
+        earlyScriptSigs.remove(t.id); earlyHandles.remove(t.id)?.let { runCatching { it.remove() } }
         topHosts.remove(t.id)
+        cacheFallbackTried.remove(t.id)
         guard.forget(t.id)
         shotSession?.let { if (it.owns(t.web)) it.cancel() }
         destroyTabWeb(t)
@@ -5183,7 +5485,7 @@ private val EMPTY_GIF = byteArrayOf(
         var closedCount = 0
         toClose.forEach { t ->
             recordClosedTab(t)
-            earlyHandles.remove(t.id)?.let { runCatching { it.remove() } }
+            earlyScriptSigs.remove(t.id); earlyHandles.remove(t.id)?.let { runCatching { it.remove() } }
             topHosts.remove(t.id)
             guard.forget(t.id)
             destroyTabWeb(t)
@@ -5220,7 +5522,7 @@ private val EMPTY_GIF = byteArrayOf(
                 splitTabId = -1
                 splitFocusSecondary = false
             }
-            earlyHandles.remove(t.id)?.let { runCatching { it.remove() } }
+            earlyScriptSigs.remove(t.id); earlyHandles.remove(t.id)?.let { runCatching { it.remove() } }
             topHosts.remove(t.id)
             guard.forget(t.id)
             shotSession?.let { if (it.owns(t.web)) it.cancel() }
@@ -5461,7 +5763,7 @@ private val EMPTY_GIF = byteArrayOf(
             return false
         }
         if (tab.url.isNotBlank() && tab.pendingUrl == null) tab.pendingUrl = tab.url
-        earlyHandles.remove(tab.id)?.let { runCatching { it.remove() } }
+        earlyScriptSigs.remove(tab.id); earlyHandles.remove(tab.id)?.let { runCatching { it.remove() } }
         destroyTabWeb(tab)
         return true
     }
@@ -5656,6 +5958,7 @@ private val EMPTY_GIF = byteArrayOf(
             newTab("", incognito = tab.incognito, defer = false, select = true)
         } else {
             tab.error = null
+            cacheFallbackTried.remove(tab.id)
             tab.web?.loadUrl("about:blank")
             tab.url = ""
             barVisible = true
@@ -5730,6 +6033,9 @@ private val EMPTY_GIF = byteArrayOf(
 
     private fun hasOtherActiveMedia(exceptTabId: Int): Boolean {
         if (miniPipTabId >= 0 && miniPipTabId != exceptTabId && miniPipPlaying) return true
+        if (PlayerActivity.isActivelyPlaying()) return true
+        if (LocalVideoPip.active && LocalVideoPip.isPlaying) return true
+        if (AudioEngine.hasTrack && AudioEngine.isPlaying) return true
         return tabs.any { it.id != exceptTabId && (it.videoPlaying || it.audioPlaying) }
     }
 
@@ -5760,8 +6066,13 @@ private val EMPTY_GIF = byteArrayOf(
 
     /** Pauses every tab other than [exceptTabId] that is currently playing video/audio (and pauses TTS). */
     private fun pauseOtherMediaTabs(exceptTabId: Int) {
+        val cur = tabs.getOrNull(current)
         tabs.forEach { other ->
-            if (other.id != exceptTabId && (other.videoPlaying || other.audioPlaying || (other.web as? AurexWebView)?.backgroundMediaActive == true)) {
+            val aw = other.web as? AurexWebView
+            val activeInTab = other.videoPlaying || other.audioPlaying || other.videoActive ||
+                aw?.backgroundMediaActive == true || aw?.isMediaPlaying == true ||
+                (exceptTabId == -1 && other === cur && (pipMode || inlinePlayer))
+            if (other.id != exceptTabId && activeInTab) {
                 pauseTabMedia(other)
             }
         }
@@ -5781,6 +6092,9 @@ private val EMPTY_GIF = byteArrayOf(
         val winId = winner?.id ?: -1
         if (miniPipTabId >= 0 && miniPipTabId != winId) {
             exitMiniPip(returnToTab = false, pauseVideo = true, stopService = (winner == null))
+        }
+        if (winner != null) {
+            MediaCoordinator.claim(MediaOwner.BROWSER, act.applicationContext, browserTabId = winner.id)
         }
         pauseOtherMediaTabs(winId)
     }
@@ -5829,8 +6143,12 @@ private val EMPTY_GIF = byteArrayOf(
             val substantialSilent = (width >= 260 && height >= 160 && (durSec == 0 || durSec >= 8))
             if (!recentTouch && !substantialSilent) return false
         }
-        // Even if the previous Audio Pill / Mini-PiP was PAUSED, dismiss it cleanly once foreground media starts!
-        if (isTabVisible(tab) && miniPipTabId >= 0 && miniPipTabId != tab.id) {
+        // Even if the previous Audio Pill / Mini-PiP / Aurex Player PiP was PAUSED, dismiss it cleanly once foreground media starts!
+        if (isTabVisible(tab) && (
+            (miniPipTabId >= 0 && miniPipTabId != tab.id) ||
+            LocalVideoPip.active ||
+            AudioEngine.hasTrack
+        )) {
             claimMediaFocus(tab)
         }
         return true
@@ -5870,7 +6188,7 @@ private val EMPTY_GIF = byteArrayOf(
                     null
                 )
             }
-            if (stopService && mediaTab === t) stopMediaService()
+            if (stopService && mediaTab === t) stopMediaService(t)
         } else {
             val now = System.currentTimeMillis()
             if (wasPlaying) {
@@ -5922,7 +6240,12 @@ private val EMPTY_GIF = byteArrayOf(
         val w = t.web ?: return miniPipPlaying
         val aw = w as? AurexWebView
         val want = !miniPipPlaying
-        if (want) pauseOtherMediaTabs(t.id)
+        if (want) {
+            claimMediaFocus(t)
+            startMediaService(t, force = true)
+        } else {
+            pauseMediaService(t)
+        }
         miniPipPlaying = want
         miniPipBuffering = false
         miniPipSkipUntil = 0L
@@ -6194,18 +6517,24 @@ private val EMPTY_GIF = byteArrayOf(
             // makes a signed-in Instagram session look odd; Instagram gets a plain, header-for-header normal load.
             val hdr = HashMap<String, String>()
             val hostKey = hostOf(url).lowercase().removePrefix("www.")
-            if (hostKey.isNotEmpty()) sitePrivacy.touchSite(hostKey)
+            if (hostKey.isNotEmpty()) {
+                sitePrivacy.touchSite(hostKey)
+                AurexDns.prewarm(hostOf(url))
+            }
             if (adblock && hostKey.isNotEmpty() && blocker.isBadwareHost(hostKey) && hostKey !in badwareBypassHosts) {
                 showBadwareWarning(tab, url, hostKey)
                 return
             }
+            val slowLink = networkAware && NetworkAdvisor.isSlowOrDataSaver(act)
             if (!isHandsOffHost(url)) {
                 if (dnt) hdr["DNT"] = "1"
                 if (gpcEnabled) hdr["Sec-GPC"] = "1"
+                if (slowLink || blockImages) hdr["Save-Data"] = "on"
                 hdr["Sec-CH-Prefers-Color-Scheme"] = if (darkOnFor(url)) "dark" else "light"
                 AppLang.webHeader()?.let { hdr["Accept-Language"] = it }
             }
             val w = wakeWeb(tab)
+            (w as? AurexWebView)?.sniffEnabled = videoDownload && !slowLink && !isNoCookieReplayHost(url)
             runCatching {
                 w.settings.cacheMode = when {
                     tab.incognito -> WebSettings.LOAD_NO_CACHE
@@ -7043,7 +7372,7 @@ private val EMPTY_GIF = byteArrayOf(
         val shortcut = androidx.core.content.pm.ShortcutInfoCompat.Builder(act, uniqueId)
             .setShortLabel(label)
             .setLongLabel(label)
-            .setIcon(androidx.core.graphics.drawable.IconCompat.createWithBitmap(iconBmp))
+            .setIcon(androidx.core.graphics.drawable.IconCompat.createWithAdaptiveBitmap(iconBmp))
             .setIntent(launchIntent)
             .build()
         val ok = runCatching {
@@ -7071,9 +7400,9 @@ private val EMPTY_GIF = byteArrayOf(
             color = 0xFF1C2333.toInt()
         }
         val rect = android.graphics.RectF(0f, 0f, size.toFloat(), size.toFloat())
-        canvas.drawRoundRect(rect, 44f, 44f, bgPaint)
+        canvas.drawRect(rect, bgPaint)
         if (iconSource != null && iconSource.width >= 16 && iconSource.height >= 16) {
-            val pad = 32
+            val pad = 48
             val dst = android.graphics.Rect(pad, pad, size - pad, size - pad)
             canvas.drawBitmap(iconSource, null, dst, filterPaint)
         } else {
@@ -7220,6 +7549,7 @@ private val EMPTY_GIF = byteArrayOf(
 
     private val META_COOKIE_SITES = listOf(
         "https://www.instagram.com/" to "instagram.com",
+        "https://m.instagram.com/" to "instagram.com",
         "https://i.instagram.com/" to "instagram.com",
         "https://accountscenter.instagram.com/" to "instagram.com",
         "https://www.facebook.com/" to "facebook.com",
@@ -7232,7 +7562,7 @@ private val EMPTY_GIF = byteArrayOf(
         "https://www.messenger.com/" to "messenger.com"
     )
     /** Cookies the sites mark HttpOnly (the cookie manager hands them over without the flag, so it is put back). */
-    private val META_HTTP_ONLY = setOf("sessionid", "xs", "datr", "sb", "fr")
+    private val META_HTTP_ONLY = setOf("sessionid", "xs", "datr", "sb", "fr", "rur", "auth_token", "ct0", "sid_tt", "sessionid_ss")
 
     private fun snapshotMetaCookies(): List<KeptCookie> {
         val cm = CookieManager.getInstance()
@@ -7253,8 +7583,10 @@ private val EMPTY_GIF = byteArrayOf(
         val cm = CookieManager.getInstance()
         for (c in keep) {
             val httpOnly = if (c.name in META_HTTP_ONLY) "; HttpOnly" else ""
+            // RFC 6265: __Host- cookies MUST be host-only (no Domain attribute) or Chromium silently rejects them!
+            val domainAttr = if (c.name.startsWith("__Host-", ignoreCase = true)) "" else "; Domain=." + c.domain
             runCatching {
-                cm.setCookie(c.url, c.name + "=" + c.value + "; Domain=." + c.domain + "; Path=/; Secure; Max-Age=31536000" + httpOnly)
+                cm.setCookie(c.url, c.name + "=" + c.value + domainAttr + "; Path=/; Secure; Max-Age=31536000" + httpOnly)
             }
         }
         runCatching { cm.flush() }
@@ -7264,6 +7596,26 @@ private val EMPTY_GIF = byteArrayOf(
     private fun removeCookiesKeepingMeta() {
         val keep = snapshotMetaCookies()
         CookieManager.getInstance().removeAllCookies { restoreMetaCookies(keep) }
+    }
+
+    /**
+     * Clears WebStorage (`localStorage` / `IndexedDB`) for every origin EXCEPT hands-off social origins
+     * so Instagram / Facebook never end up with valid session cookies + suddenly wiped device localStorage
+     * (which looks like a stolen/replayed cookie jar and triggers checkpoints!).
+     */
+    private fun clearWebStorageKeepingSocial() {
+        runCatching {
+            val ws = WebStorage.getInstance()
+            ws.getOrigins { raw ->
+                val map = raw as? Map<*, *> ?: return@getOrigins
+                for (k in map.keys) {
+                    val origin = k?.toString().orEmpty()
+                    if (origin.isNotEmpty() && !isNoCookieReplayHost(origin)) {
+                        runCatching { ws.deleteOrigin(origin) }
+                    }
+                }
+            }
+        }
     }
 
     // ── Advanced Privacy & Security Helpers ──────────────────────────────────
@@ -7298,7 +7650,7 @@ private val EMPTY_GIF = byteArrayOf(
         }
         if (clearOnExitCookies) {
             removeCookiesKeepingMeta()
-            runCatching { WebStorage.getInstance().deleteAllData() }
+            clearWebStorageKeepingSocial()
         }
         if (clearOnExitCache) {
             tabs.forEach { runCatching { it.web?.clearCache(true) } }
@@ -7383,7 +7735,7 @@ private val EMPTY_GIF = byteArrayOf(
 
     fun clearCookies() {
         removeCookiesKeepingMeta()
-        WebStorage.getInstance().deleteAllData()
+        clearWebStorageKeepingSocial()
         tabs.forEach { it.web?.clearCache(true) }
         notify("Cookies & site data cleared · Instagram / Facebook login kept")
     }
@@ -7396,7 +7748,7 @@ private val EMPTY_GIF = byteArrayOf(
     fun clearBrowsingData() {
         historyClearedEarly = true; history.clear(); historyDirty = true
         removeCookiesKeepingMeta()
-        WebStorage.getInstance().deleteAllData()
+        clearWebStorageKeepingSocial()
         tabs.forEach {
             it.web?.clearCache(true)
             it.web?.clearHistory()
@@ -7452,17 +7804,17 @@ private val EMPTY_GIF = byteArrayOf(
         reducedMotion = false; PerfTier.applyReducedMotion(false)
         dynamicIsland = true; NotifIsland.enabled = true; glow = true
         barTop = false; overlayToolbar = true; autoHide = true; openInApps = true; networkAware = true; textZoom = 100
-        themeMode = ThemeModes.AUTO; darkWeb = DarkWebModes.AUTO; darkOffHosts = emptySet()
+        themeMode = ThemeModes.AUTO; darkWeb = DarkWebModes.ON; darkOffHosts = emptySet(); darkOnHosts = emptySet()
         backgroundPlay = true; autoPip = true; mediaFab = true
-        sponsorBlock = true; SponsorBlock.resetConfig(act, keepStats = false); autoLandscape = true; defaultVideoQuality = 0
+        sponsorBlock = true; SponsorBlock.resetConfig(act, keepStats = false); PlayerPrefs.reset(act); autoLandscape = true; defaultVideoQuality = 0
         SiteQualityPrefs.clearAllHosts(act); siteQualityVersion++; downloadFab = true
         setVideoDownload(true, quiet = true)
         val wasDesktop = desktop; desktop = false; jsEnabled = true; blockImages = false; engine = 0; SiteZoomPrefs.clearAll(act); CustomSearchEngines.clearAll(act)
-        autoplay = true; showHomeBrand = true; showHomeSites = true; showHomeFrequent = true; showRecent = true; compactUi = false; newTabBehavior = NewTabModes.START_PAGE; newTabCustomUrl = ""; SiteDesktopPrefs.clearAll(act)
+        autoplay = true; bgGlow = 1.0f; showHomeDate = true; showHomeClock = true; showHomeSites = true; showHomeFrequent = true; showRecent = true; compactUi = false; newTabBehavior = NewTabModes.START_PAGE; newTabCustomUrl = ""; SiteDesktopPrefs.clearAll(act)
         toolbarRows = 0; toolbarItems = DEFAULT_TOOLBAR_ITEMS.split(','); toolbarLeft = 0; toolbarTop = -1
         tabViewMode = 0; autoCloseTabsDays = 0; splitRatio = 0.5f; miniPipWidthFrac = 0f; closeSplitScreen(); exitMiniPip(returnToTab = false, pauseVideo = true)
         mediaPlayerEnabled = true
-        alwaysBestQuality = false; swipeTabClose = false; swipeDownloadDelete = false; swipeLinkTabSwitch = true; deleteLocalFiles = false; DlPrefs.reset(act); downloads.onSettingsChanged()
+        alwaysBestQuality = false; swipeTabClose = true; swipeLinkTabSwitch = true; deleteLocalFiles = false; DlPrefs.reset(act); downloads.onSettingsChanged()
         swipeDlRightDelete = true; swipeDlLeftShare = true; swipeTabCardClose = true; swipeLibraryActions = true; swipeEdgeBack = true; pullToRefresh = true
         holdTabsNewTab = true; holdMenuSettings = true; holdBookmarkList = true; holdNewTabPrivate = true; tabsBottom = false; quickTabCards = false; keepBackPageLoaded = true; StartWallpaper.clear(act)
         resetMenu()
@@ -7560,6 +7912,118 @@ private val EMPTY_GIF = byteArrayOf(
         val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         cm.setPrimaryClip(ClipData.newPlainText("URL", url))
         notify("Link copied")
+    }
+
+    /** True for HTTP(S) or inline `data:image/...` image sources supported by [copyImage]. */
+    private fun isCopyableImageUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val u = url.trim()
+        return u.startsWith("http://", true) || u.startsWith("https://", true) || u.startsWith("data:image/", true)
+    }
+
+    /**
+     * Copies the actual image (HTTP/HTTPS or inline `data:image/...`) into Android's system clipboard
+     * via [androidx.core.content.FileProvider] (`ClipData.newUri`) so it pastes cleanly into WhatsApp,
+     * Telegram, Instagram, Notes, Gmail, Gboard, and HyperOS clipboard history.
+     * Transcodes WebP/AVIF to lossless PNG for universal paste compatibility while keeping JPG/PNG/GIF intact.
+     */
+    fun copyImage(tab: Tab, imageUrl: String) {
+        val u = imageUrl.trim()
+        if (!isCopyableImageUrl(u)) {
+            notify("Could not copy image")
+            return
+        }
+        val app = act.applicationContext
+        val ua = runCatching { tab.web?.settings?.userAgentString }.getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36"
+        val ref = tab.url.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        val ck = if (tab.incognito) null else siteCookie(u)
+        Thread({
+            val file: java.io.File? = try {
+                val maxBytes = 20 * 1024 * 1024
+                val rawBytes: ByteArray? = if (u.startsWith("data:image/", true)) {
+                    val comma = u.indexOf(',')
+                    if (comma <= 0) null
+                    else {
+                        val meta = u.substring(0, comma)
+                        val payload = u.substring(comma + 1)
+                        if (meta.contains(";base64", ignoreCase = true)) {
+                            android.util.Base64.decode(payload, android.util.Base64.DEFAULT)
+                        } else {
+                            java.net.URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+                        }
+                    }
+                } else {
+                    val rb = okhttp3.Request.Builder()
+                        .url(u)
+                        .header("User-Agent", ua)
+                        .header("Accept", "image/png,image/jpeg,image/webp,image/gif,image/*;q=0.9,*/*;q=0.5")
+                    if (!ref.isNullOrBlank()) rb.header("Referer", ref)
+                    if (!ck.isNullOrBlank()) rb.header("Cookie", ck)
+                    AurexHttp.shared.newCall(rb.build()).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val body = resp.body ?: return@use null
+                        if (body.contentLength() > maxBytes.toLong()) return@use null
+                        val bytes = body.bytes()
+                        if (bytes.size > maxBytes) null else bytes
+                    }
+                }
+                if (rawBytes == null || rawBytes.size < 12) null
+                else {
+                    val isPng = rawBytes[0] == 0x89.toByte() && rawBytes[1] == 0x50.toByte() &&
+                        rawBytes[2] == 0x4E.toByte() && rawBytes[3] == 0x47.toByte()
+                    val isJpg = rawBytes[0] == 0xFF.toByte() && rawBytes[1] == 0xD8.toByte() &&
+                        rawBytes[2] == 0xFF.toByte()
+                    val isGif = rawBytes[0] == 'G'.code.toByte() && rawBytes[1] == 'I'.code.toByte() &&
+                        rawBytes[2] == 'F'.code.toByte() && rawBytes[3] == '8'.code.toByte()
+
+                    val dir = java.io.File(app.cacheDir, "clipboard_images").apply { mkdirs() }
+                    dir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(5)?.forEach { runCatching { it.delete() } }
+
+                    val stamp = System.currentTimeMillis()
+                    if (isGif) {
+                        java.io.File(dir, "img_$stamp.gif").also { it.writeBytes(rawBytes) }
+                    } else if (isPng || isJpg) {
+                        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                            val ext = if (isPng) "png" else "jpg"
+                            java.io.File(dir, "img_$stamp.$ext").also { it.writeBytes(rawBytes) }
+                        } else null
+                    } else {
+                        // WebP / AVIF / BMP / ICO -> transcode to lossless PNG for 100% paste compatibility
+                        val bmp = android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                        if (bmp != null) {
+                            try {
+                                java.io.File(dir, "img_$stamp.png").also { f ->
+                                    f.outputStream().use { out ->
+                                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                    }
+                                }
+                            } finally {
+                                runCatching { bmp.recycle() }
+                            }
+                        } else null
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            act.runOnUiThread {
+                val ok = if (file != null && file.isFile && file.length() > 0L) {
+                    runCatching {
+                        val uri = androidx.core.content.FileProvider.getUriForFile(act, "${act.packageName}.files", file)
+                        val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newUri(act.contentResolver, "Image", uri))
+                        true
+                    }.getOrDefault(false)
+                } else false
+                if (ok) Haptics.fire(null, Hx.SUCCESS)
+                else Haptics.fire(null, Hx.ERROR)
+                notify(if (ok) "Image copied" else "Could not copy image")
+            }
+        }, "aurex-copy-img").apply { isDaemon = true; start() }
     }
 
     /** Copies a sensitive password with Android 13+ keyboard hiding and 30-second automatic clipboard wipe. */
@@ -8517,14 +8981,14 @@ private val EMPTY_GIF = byteArrayOf(
                 WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
                     val fallbackUrl = if (type == WebView.HitTestResult.SRC_ANCHOR_TYPE) hit.extra.orEmpty() else ""
                     val fallbackImg = if (type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
-                        hit.extra?.trim()?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                        hit.extra?.trim()?.takeIf { isCopyableImageUrl(it) }
                     } else null
                     val h = android.os.Handler(android.os.Looper.getMainLooper()) { msg ->
                         val data = msg.data
                         val resolvedUrl = data.getString("url").orEmpty().ifBlank { fallbackUrl }.trim()
                         val resolvedTitle = data.getString("title").orEmpty().trim()
                         val resolvedImg = data.getString("src")?.trim()
-                            ?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+                            ?.takeIf { isCopyableImageUrl(it) }
                             ?: fallbackImg
                         val validLink = isContextMenuUrl(resolvedUrl)
                         if (validLink || !resolvedImg.isNullOrBlank()) {
@@ -8543,7 +9007,7 @@ private val EMPTY_GIF = byteArrayOf(
                 }
                 WebView.HitTestResult.IMAGE_TYPE -> {
                     val img = hit.extra?.trim().orEmpty()
-                    if (img.startsWith("http://", true) || img.startsWith("https://", true)) {
+                    if (isCopyableImageUrl(img)) {
                         Haptics.fire(this@apply, Hx.TAP)
                         linkMenu = LinkContextMenuState(tabId = tab.id, url = "", title = "", imageUrl = img)
                         true
@@ -8617,6 +9081,8 @@ private val EMPTY_GIF = byteArrayOf(
 
         webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                val scheme = request.url.scheme
+                if (scheme == null || (scheme != "https" && scheme != "http" && !scheme.equals("https", true) && !scheme.equals("http", true))) return null
                 val url = request.url.toString()
                 val reqHost = request.url.host.orEmpty()
                 if (request.isForMainFrame) topHosts[tab.id] = reqHost.lowercase()
@@ -8635,7 +9101,7 @@ private val EMPTY_GIF = byteArrayOf(
                     }
                     return null
                 }
-                if (isSub && blocker.isYoutubeEssential(url, reqHost, pageHost)) return null
+                if (isSub && (blocker.isGithubEssential(reqHost, pageHost) || blocker.isYoutubeEssential(url, reqHost, pageHost))) return null
                 if (!isSub && !isHandsOffHost(reqHost) && vetPopup(tab, url)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
                 }
@@ -8662,7 +9128,7 @@ private val EMPTY_GIF = byteArrayOf(
                         }
                     }
                 }
-                if (mediaDetect && !request.isForMainFrame) {
+                if (mediaDetect && isSub && !isStaticNonMediaUrl(url)) {
                     // The Referer of the request is the FRAME that asked (the embed player), which is what the
                     // video host expects when the link is played or saved later.
                     val frameRef = request.requestHeaders?.get("Referer") ?: request.requestHeaders?.get("referer")
@@ -8746,7 +9212,8 @@ private val EMPTY_GIF = byteArrayOf(
                         return true
                     }
                 }
-                if (request.isForMainFrame && !metaNav && adblock && (request.isRedirect || !request.hasGesture()) &&
+                if (request.isForMainFrame && !metaNav && adblock && !guard.isSearchEngine(guardPageHost(tab)) &&
+                    (request.isRedirect || !request.hasGesture()) &&
                     blocker.shouldBlock(uri.toString())
                 ) {
                     act.runOnUiThread { blocked = blocked + 1; quietNotify("Blocked an ad redirect") }
@@ -8835,10 +9302,11 @@ private val EMPTY_GIF = byteArrayOf(
                 tab.url = if (url == "about:blank") "" else url
                 if (url.startsWith("http", true)) {
                     val siteDesk = desktopOnFor(url)
-                    (view as? AurexWebView)?.setPreferredUa(if (siteDesk) DESKTOP_UA else null)
+                    (view as? AurexWebView)?.setPreferredUaForUrl(if (siteDesk) DESKTOP_UA else null, url)
                     val isSpotifyPage = hostOf(url).let { h -> h == "spotify.com" || h.endsWith(".spotify.com") }
+                    val needsCrossSiteCookies = thirdPartyCookies || isSpotifyPage || isNoCookieReplayHost(url)
                     runCatching {
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(view, !tab.incognito && (thirdPartyCookies || isSpotifyPage))
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(view, !tab.incognito && needsCrossSiteCookies)
                     }
                     tab.loadedDesktop = siteDesk
                     tab.loadedDarkWeb = darkOnFor(url)
@@ -8910,13 +9378,13 @@ private val EMPTY_GIF = byteArrayOf(
                         return
                     }
                     val safe = AdultFilter.safeSearchUrl(url)
-                    if (safe != null) {
+                    if (safe != null && !isReload && safe != tab.url && url.substringBefore('#') != tab.url.substringBefore('#')) {
                         view.loadUrl(safe)
                         return
                     }
                     if (!isReload) {
                         view.postDelayed({
-                            if (blockAdult && runCatching { view.url }.getOrNull() == url) {
+                            if (blockAdult && !isHandsOffHost(url) && runCatching { view.url }.getOrNull() == url) {
                                 view.evaluateJavascript(AdultFilter.SCAN_JS, null)
                             }
                         }, 600L)
@@ -8938,6 +9406,9 @@ private val EMPTY_GIF = byteArrayOf(
                         }
                         tab.media.clear(); tab.videoSrcs.clear(); tab.mediaRef.clear()
                         tab.hlsUrls.clear(); tab.hlsMasterUrls.clear(); tab.hlsDuration.clear(); tab.hlsOrder.clear()
+                        if (tab === mediaTab && (tab.videoPlaying || tab.audioPlaying)) {
+                            refreshMediaInfo(tab)
+                        }
                     }
                     saveSession()
                 }
@@ -8947,8 +9418,9 @@ private val EMPTY_GIF = byteArrayOf(
             }
 
             override fun onPageCommitVisible(view: WebView, url: String) {
-                // Inject before first paint so ads and popups never flash.
+                // Inject before first paint so ads, popups, and white flashes never show.
                 injectProtection(view, url)
+                pushDarkConfig(view, url)
                 (view as? AurexWebView)?.notifyBackdropDirty()
             }
 
@@ -8989,25 +9461,33 @@ private val EMPTY_GIF = byteArrayOf(
                 if (!tab.incognito && url.startsWith("http")) recordHistory(url, tab.title)
                 prefetchPage(tab, url)
                 injectProtection(view, url)
-                if (blockAdult && url.startsWith("http", true)) view.evaluateJavascript(AdultFilter.SCAN_JS, null)
+                val isSlowNow = networkAware && NetworkAdvisor.isSlowOrDataSaver(act)
                 val isYt = url.contains("youtube.com") || url.contains("youtu.be") ||
                     url.contains("youtube-nocookie.com")
                 if (backgroundPlay && isYt) {
                     view.evaluateJavascript(YT_BACKGROUND_JS, null)
-                    // Fix 3: re-apply the full visibility spoof after the page has loaded
-                    // (YouTube's SPA may replace its player on navigation).
                     view.evaluateJavascript(AUREX_YT_VISIBILITY_JS, null)
                 }
                 if (isYt) attachSponsorBlock(view, url)
                 applySiteVideoQuality(view, url)
-                if (!isHandsOffHost(url)) {
-                    if (mediaPlayerEnabled) {
-                        view.evaluateJavascript(MEDIA_JS, null)
+                val runPostLoad = {
+                    if (blockAdult && url.startsWith("http", true) && !isHandsOffHost(url)) view.evaluateJavascript(AdultFilter.SCAN_JS, null)
+                    if (!isHandsOffHost(url)) {
+                        if (mediaPlayerEnabled) {
+                            view.evaluateJavascript(MEDIA_JS, null)
+                        }
+                        if (!hasDocStartScript) {
+                            view.evaluateJavascript(PIP_JS, null)
+                            if (url.startsWith("http", true)) {
+                                view.evaluateJavascript(PasswordVault.PASSWORD_JS, null)
+                            }
+                        }
                     }
-                    view.evaluateJavascript(PIP_JS, null)
-                    if (url.startsWith("http", true)) {
-                        view.evaluateJavascript(PasswordVault.PASSWORD_JS, null)
-                    }
+                }
+                if (isSlowNow) {
+                    view.postDelayed({ if (runCatching { view.url }.getOrNull() == url) runPostLoad() }, 240L)
+                } else {
+                    runPostLoad()
                 }
                 if (tab.freshReloadOnce || tab.restoreCacheOnFinish) {
                     val wasFresh = tab.freshReloadOnce
@@ -9025,13 +9505,31 @@ private val EMPTY_GIF = byteArrayOf(
                 val darkEnabled = darkOnFor(url)
                 view.setBackgroundColor(if (darkEnabled) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
                 applyDarkWeb(view, darkEnabled, url)
-                // WebViews without document-start scripts: the engine is injected here instead (idempotent).
-                if (!isHandsOffHost(url)) view.evaluateJavascript(DarkEngine.JS + "\n;" + DarkEngine.REFRESH_JS, null)
+                pushDarkConfig(view, url)
                 saveSession()
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
                 if (request.isForMainFrame) {
+                    val failUrl = request.url?.toString().orEmpty()
+                    val code = error.errorCode
+                    val transientNetErr = code == ERROR_TIMEOUT || code == ERROR_HOST_LOOKUP ||
+                        code == ERROR_CONNECT || code == ERROR_IO
+                    // Slow/flaky internet rescue: if the live load timed out or dropped, try serving a cached copy once!
+                    if (networkAware && !tab.incognito && transientNetErr &&
+                        failUrl.startsWith("http", true) &&
+                        cacheFallbackTried[tab.id] != failUrl &&
+                        view.settings.cacheMode != WebSettings.LOAD_CACHE_ONLY
+                    ) {
+                        cacheFallbackTried[tab.id] = failUrl
+                        tab.restoreCacheOnFinish = true
+                        runCatching {
+                            view.settings.cacheMode = WebSettings.LOAD_CACHE_ONLY
+                            view.loadUrl(failUrl)
+                        }
+                        return
+                    }
+                    cacheFallbackTried.remove(tab.id)
                     if (tab.restoreCacheOnFinish) {
                         tab.restoreCacheOnFinish = false
                         runCatching {
@@ -9133,7 +9631,7 @@ private val EMPTY_GIF = byteArrayOf(
                 act.runOnUiThread {
                     if (live !== this@BrowserState) return@runOnUiThread
                     val savedUrl = tab.url.takeIf { it.startsWith("http", true) || it.startsWith("file:", true) }
-                    earlyHandles.remove(tab.id)?.let { runCatching { it.remove() } }
+                    earlyScriptSigs.remove(tab.id); earlyHandles.remove(tab.id)?.let { runCatching { it.remove() } }
                     if (tab.web === view) tab.web = null
                     runCatching {
                         (view as? AurexWebView)?.onBackdropDirty = null
@@ -9201,6 +9699,7 @@ private val EMPTY_GIF = byteArrayOf(
 
             override fun onReceivedIcon(view: WebView, icon: Bitmap) {
                 tab.favicon = icon
+                Favicons.saveFromWebView(act, view.url ?: tab.url, icon)
             }
 
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
@@ -9224,7 +9723,12 @@ private val EMPTY_GIF = byteArrayOf(
                 nt.popupGuardUntil = now + 6000
                 nt.openerHost = pageHostOf(tab)
                 val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
-                transport.webView = wakeWeb(nt)
+                val childWeb = wakeWeb(nt)
+                val tappedHref = guard.lastClickUrl(tab.id)
+                if (isHandsOffHost(nt.openerHost) || isHandsOffHost(tappedHref)) {
+                    (childWeb as? AurexWebView)?.hideBridgesBeforeLoad()
+                }
+                transport.webView = childWeb
                 resultMsg.sendToTarget()
                 // A window that never loads anything is shown anyway after a moment (scripted pages that fill it later).
                 act.window.decorView.postDelayed({ revealPopup(nt) }, 2500)
@@ -9770,7 +10274,7 @@ private val EMPTY_GIF = byteArrayOf(
                 val host = uri.host?.lowercase().orEmpty()
                 val pageHost = pageHostOf(tab)
                 if (host.isEmpty() || host.endsWith("googlevideo.com") || !isSiteAdblockOn(pageHost)) return false
-                if (blocker.isYoutubeEssential(url, host, pageHost)) return false
+                if (blocker.isGithubEssential(host, pageHost) || blocker.isYoutubeEssential(url, host, pageHost)) return false
                 if (pageHost == "spotify.com" || pageHost.endsWith(".spotify.com")) {
                     if (host == "spotify.com" || host.endsWith(".spotify.com") ||
                         host == "scdn.co" || host.endsWith(".scdn.co") ||
@@ -9790,8 +10294,7 @@ private val EMPTY_GIF = byteArrayOf(
         @JavascriptInterface
         fun fpExempt(): Boolean {
             val h = pageHostOf(tab)
-            val isSpotify = h == "spotify.com" || h.endsWith(".spotify.com")
-            return !fingerprintShield || isHandsOffHost(h) || isSpotify || !isSiteFingerprintOn(h)
+            return !fingerprintShield || isSocialOrAuthFpExemptHost(h) || !isSiteFingerprintOn(h)
         }
 
         @JavascriptInterface
@@ -10035,7 +10538,7 @@ private val EMPTY_GIF = byteArrayOf(
 
                     // Fix 5: keep the AurexWebView renderer alive and start the foreground service.
                     (tab.web as? AurexWebView)?.backgroundMediaActive = backgroundPlay
-                    if (!wasPlaying) startMediaService(tab)
+                    if (!wasPlaying || mediaTab !== tab || !MediaCoordinator.isOwner(MediaOwner.BROWSER, tab.id)) startMediaService(tab)
                 } else {
                     // Video stopped or paused: remember when, the clock itself is only reused when
                     // playback resumes within 2.5 s (see above); a longer pause re-measures from zero.
@@ -10049,9 +10552,9 @@ private val EMPTY_GIF = byteArrayOf(
                     if (wasPlaying && !inAnyPip) {
                         (tab.web as? AurexWebView)?.backgroundMediaActive = false
                         // A paused video keeps its player card (play button, progress); only a vanished one removes it.
-                        if (state == 2) pauseMediaService(tab) else stopMediaService()
+                        if (state == 2) pauseMediaService(tab) else stopMediaService(tab)
                     } else if (state == 0 && !inAnyPip && now >= pipTrustUntil && mediaTab === tab) {
-                        stopMediaService()
+                        stopMediaService(tab)
                     } else if (state == 0 && tab.id == miniPipTabId && !miniPipAudioOnly && now >= pipTrustUntil) {
                         // Video vanished / navigated away inside Mini-PiP: close empty PiP window cleanly!
                         exitMiniPip(returnToTab = false, pauseVideo = false)
@@ -10134,15 +10637,15 @@ private val EMPTY_GIF = byteArrayOf(
                         }
                     }
                     (tab.web as? AurexWebView)?.backgroundMediaActive = backgroundPlay
-                    if (!wasAudio || metaChanged) startMediaService(tab)
+                    if (!wasAudio || metaChanged || mediaTab !== tab || !MediaCoordinator.isOwner(MediaOwner.BROWSER, tab.id)) startMediaService(tab)
                 } else {
                     if (wasAudio) tab.audioStoppedAt = now
                     if (state == 0) tab.audioPlayingStableSince = 0L
                     if (wasAudio && !inAnyPip) {
                         (tab.web as? AurexWebView)?.backgroundMediaActive = false
-                        if (state == 2) pauseMediaService(tab) else stopMediaService()
+                        if (state == 2) pauseMediaService(tab) else stopMediaService(tab)
                     } else if (state == 0 && !inAnyPip && now >= pipTrustUntil && mediaTab === tab) {
-                        stopMediaService()
+                        stopMediaService(tab)
                     }
                 }
             }
@@ -10199,7 +10702,7 @@ private val EMPTY_GIF = byteArrayOf(
                         tab.videoHeight = videoHeight
                     }
                     (tab.web as? AurexWebView)?.backgroundMediaActive = backgroundPlay
-                    if (!wasActive) startMediaService(tab)
+                    if (!wasActive || mediaTab !== tab || !MediaCoordinator.isOwner(MediaOwner.BROWSER, tab.id)) startMediaService(tab)
                 } else {
                     if (wasActive) {
                         if (System.currentTimeMillis() < pipTrustUntil) return@runOnUiThread
@@ -10230,9 +10733,17 @@ private val EMPTY_GIF = byteArrayOf(
 
     /** Tap on the player card: close what covers the page and show the tab whose video plays. */
     fun showMediaPage() {
-        val t = mediaTab?.takeIf { it in tabs } ?: tabs.getOrNull(current) ?: return
+        val t = mediaTab?.takeIf { it in tabs }
+            ?: miniPipTab?.takeIf { it in tabs }
+            ?: tabs.firstOrNull { it.audioPlaying || it.videoPlaying }
+            ?: tabs.getOrNull(current)
+            ?: return
         openPanelRequest = null
         closePanelsTick++
+        if (t.id == miniPipTabId) {
+            exitMiniPip(returnToTab = true, pauseVideo = false)
+            return
+        }
         if (tabs.indexOf(t) != current) selectTab(t)
     }
 
@@ -10240,30 +10751,39 @@ private val EMPTY_GIF = byteArrayOf(
     fun mediaWeb(): AurexWebView? =
         ((mediaTab?.takeIf { it in tabs } ?: tabs.getOrNull(current))?.web) as? AurexWebView
 
-    /** Video paused: keep the card (so it can be resumed from there); the service frees its locks after a few seconds. */
+    /** Video paused: keep the card ONLY if [tab] is still the active media owner (prevents old paused tabs overwriting Dynamic Island!). */
     fun pauseMediaService(tab: Tab? = null) {
+        val target = tab ?: mediaTab ?: return
+        if (target !== mediaTab) return
+        if (!MediaCoordinator.isOwner(MediaOwner.BROWSER, target.id)) return
         runCatching {
             act.startService(
-                mediaIntent(tab ?: mediaTab ?: tabs.getOrNull(current), true)
+                mediaIntent(target, true)
                     .putExtra(BrowserMediaService.EXTRA_PAUSED, true)
             )
         }
     }
 
-    /** The page title arrived / changed while its video plays: refresh the notification text. */
+    /** The page title/URL arrived or changed while its video plays: refresh Dynamic Island ONLY for the active media tab! */
     fun refreshMediaInfo(tab: Tab) {
         if (!tab.videoPlaying && !tab.audioPlaying) return
+        if (tab !== mediaTab) return
+        if (!MediaCoordinator.isOwner(MediaOwner.BROWSER, tab.id)) return
         runCatching { act.startService(mediaIntent(tab, true)) }
     }
 
     fun startMediaService(tab: Tab? = null, force: Boolean = false) {
-        val target = tab ?: tabs.getOrNull(current)
-        if (!force && !backgroundPlay && !pipMode && !pipEntering && target?.id != miniPipTabId) return
+        val target = tab ?: tabs.getOrNull(current) ?: return
+        if (!force && !backgroundPlay && !pipMode && !pipEntering && target.id != miniPipTabId) return
+        // Atomically claim unified media ownership (silences PlayerActivity, LocalVideoPip, AudioEngine, and other tabs!)
+        MediaCoordinator.claim(MediaOwner.BROWSER, act.applicationContext, browserTabId = target.id)
+        pauseOtherMediaTabs(target.id)
         runCatching {
             mediaTab = target
             MediaNotif.start(act.applicationContext) { mediaWeb() }
             val intent = mediaIntent(target, true)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                intent.putExtra(BrowserMediaService.EXTRA_EXPECT_FGS, true)
                 act.startForegroundService(intent)
             } else {
                 act.startService(intent)
@@ -10276,7 +10796,7 @@ private val EMPTY_GIF = byteArrayOf(
         val tab = tabs.getOrNull(current) ?: return
         if (tab.videoPlaying || tab.audioPlaying) return
         (tab.web as? AurexWebView)?.backgroundMediaActive = false
-        stopMediaService()
+        stopMediaService(tab)
     }
 
     /**
@@ -10284,12 +10804,16 @@ private val EMPTY_GIF = byteArrayOf(
      * and is simply updated when the next one starts, instead of vanishing and popping back. If nothing follows
      * within a few seconds the service removes it.
      */
-    private fun stopMediaService() {
+    private fun stopMediaService(tab: Tab? = null, force: Boolean = false) {
+        if (!force) {
+            if (tab != null && tab !== mediaTab) return
+            if (!MediaCoordinator.isOwner(MediaOwner.BROWSER, tab?.id ?: -1)) return
+        }
         runCatching {
             act.startService(
                 Intent(act, BrowserMediaService::class.java)
-                    .putExtra(BrowserMediaService.EXTRA_PLAYING, true)
-                    .putExtra(BrowserMediaService.EXTRA_HOLD, true)
+                    .putExtra(BrowserMediaService.EXTRA_PLAYING, !force)
+                    .putExtra(BrowserMediaService.EXTRA_HOLD, !force)
             )
         }
     }

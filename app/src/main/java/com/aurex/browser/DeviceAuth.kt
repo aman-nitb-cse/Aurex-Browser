@@ -22,6 +22,8 @@ import androidx.core.content.ContextCompat
 object DeviceAuth {
 
     private var counter = 0
+    @Volatile var promptActive: Boolean = false
+        private set
 
     /** True when the phone has a PIN / pattern / password (or biometrics behind one). */
     fun isAvailable(ctx: Context): Boolean {
@@ -40,9 +42,11 @@ object DeviceAuth {
             return
         }
         var done = false
+        promptActive = true
         fun finish(ok: Boolean) {
             if (done) return
             done = true
+            promptActive = false
             onResult(ok)
         }
         try {

@@ -183,12 +183,19 @@ class AdBlocker(private val ctx: Context) {
                 hostCount = hosts.size
             }
             rebuildEngine()
+            // Give the user's first webpage 100% of link bandwidth before checking for background filter updates.
+            kotlinx.coroutines.delay(4_500L)
             refresh(false)
         }
     }
 
     fun refresh(force: Boolean = false) {
         scope.launch {
+            if (!force) {
+                // On slow/congested/offline/Data-Saver links, skip 15-20 MB background list refreshes;
+                // bundled & cached lists already protect the user with zero latency!
+                if (!NetworkAdvisor.isOnline(ctx) || NetworkAdvisor.isSlowOrDataSaver(ctx)) return@launch
+            }
             if (!busy.compareAndSet(false, true)) return@launch
             try {
                 main.post { updating = true }
@@ -198,9 +205,12 @@ class AdBlocker(private val ctx: Context) {
                     val out = StringBuilder()
                     LISTS.forEach { url ->
                         runCatching {
-                            val req = Request.Builder().url(url)
-                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/3.1.1")
-                                .build()
+                            val rb = Request.Builder().url(url)
+                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/4.0.0")
+                            if (cache.exists() && cache.length() > 2000) {
+                                rb.header("If-Modified-Since", httpDate(cache.lastModified()))
+                            }
+                            val req = rb.build()
                             http.newCall(req).execute().use { r ->
                                 if (r.isSuccessful) r.body?.string()?.let { out.append(it).append('\n') }
                             }
@@ -237,7 +247,7 @@ class AdBlocker(private val ctx: Context) {
     /** Downloads one list to disk (streamed, 304-aware). Returns true when new content was stored. */
     private fun download(url: String, f: File): Boolean {
         return try {
-            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/3.1.1")
+            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/4.0.0")
             if (f.exists() && f.length() > 2000) rb.header("If-Modified-Since", httpDate(f.lastModified()))
             http.newCall(rb.build()).execute().use { r ->
                 if (r.code == 304) {
@@ -399,8 +409,22 @@ class AdBlocker(private val ctx: Context) {
 
     /** Main-frame redirect / popup check: the target of such a jump is by definition a third party. */
     fun shouldBlock(url: String): Boolean {
-        val host = runCatching { android.net.Uri.parse(url).host ?: "" }.getOrDefault("")
-        if (host.isNotEmpty() && engine.check(url, host, "", 0, true) == 1) return true
+        val uri = runCatching { android.net.Uri.parse(url) }.getOrNull()
+        val host = uri?.host.orEmpty()
+        if (host.isNotEmpty()) {
+            val h = host.lowercase().removePrefix("www.")
+            if (isEssential(h) || isGithubEssential(h, h)) return false
+            val path = uri?.path.orEmpty().lowercase()
+            // Never block organic search-engine result hops (Google /url?, Bing /ck/a, DuckDuckGo /l/?)
+            val isSearchHop = ((h.startsWith("google.") && h.length <= 14) && (path == "/url" || path == "/search" || path == "/m/search")) ||
+                (h == "bing.com" && (path.startsWith("/ck/") || path == "/search")) ||
+                (h == "duckduckgo.com" && (path.startsWith("/l/") || path == "/")) ||
+                (h == "search.brave.com")
+            if (isSearchHop) return false
+        }
+        val r = if (host.isNotEmpty()) engine.check(url, host, "", 0, true) else 0
+        if (r == 1) return true
+        if (r == 2) return false
         return (host.isNotEmpty() && blocks(host)) || blocksUrl(url)
     }
 
@@ -409,11 +433,34 @@ class AdBlocker(private val ctx: Context) {
      * so a site the lists whitelist is not broken by them); then the host list / URL patterns.
      */
     fun shouldBlockRequest(url: String, reqHost: String, pageHost: String, type: Int): Boolean {
-        if (isEssential(reqHost) || isSpotifyEssential(url, reqHost, pageHost) || isYoutubeEssential(url, reqHost, pageHost)) return false
+        if (isEssential(reqHost) || isGithubEssential(reqHost, pageHost) || isSpotifyEssential(url, reqHost, pageHost) || isYoutubeEssential(url, reqHost, pageHost)) return false
         val r = engine.check(url, reqHost, pageHost, type, false)
         if (r == 1) return true
         if (r == 2) return false
-        return blocks(reqHost) || blocksUrl(url)
+        if (blocks(reqHost)) return true
+        if (isStaticAppCdn(reqHost)) return false
+        return blocksUrl(url)
+    }
+
+    /** Core GitHub web app & asset CDN hosts must never be blocked (prevents React UI hydration crash loops). */
+    internal fun isGithubEssential(reqHost: String, pageHost: String): Boolean {
+        val h = reqHost.lowercase()
+        if (h == "collector.github.com" || h.endsWith(".collector.github.com")) return false
+        if (h == "github.githubassets.com" || h == "githubassets.com" || h.endsWith(".githubassets.com") ||
+            h == "githubusercontent.com" || h.endsWith(".githubusercontent.com") ||
+            h == "api.github.com" || h == "alive.github.com" || h == "githubstatus.com"
+        ) {
+            return true
+        }
+        val p = pageHost.lowercase()
+        val onGh = p == "github.com" || p.endsWith(".github.com")
+        return onGh && (h == "github.com" || h.endsWith(".github.com"))
+    }
+
+    /** Known developer & app static asset CDNs: filter lists decide, never generic heuristic URL regexes. */
+    private fun isStaticAppCdn(host: String): Boolean {
+        val h = host.lowercase()
+        return STATIC_APP_CDNS.any { h == it || h.endsWith(".$it") }
     }
 
     /** Captcha, login and payment hosts: a page cannot work without them, so no list or heuristic may block them. */
@@ -551,9 +598,20 @@ class AdBlocker(private val ctx: Context) {
         }
 
         private val ESSENTIAL = listOf(
-            "recaptcha.net", "hcaptcha.com", "challenges.cloudflare.com", "gstatic.com", "accounts.google.com",
-            "login.microsoftonline.com", "appleid.apple.com", "razorpay.com", "paytm.com", "phonepe.com", "stripe.com",
-            "stripe.network", "paypal.com", "payu.in", "cashfree.com", "billdesk.com", "juspay.in", "ccavenue.com"
+            // Captcha, bot-attestation & anti-fraud challenges (blocking these triggers instant social account locks!)
+            "recaptcha.net", "hcaptcha.com", "challenges.cloudflare.com", "turnstile.cloudflare.com",
+            "arkoselabs.com", "funcaptcha.com", "geetest.com", "datadome.co", "captcha-delivery.com",
+            "perimeterx.net", "px-cdn.net", "px-cloud.net",
+            // Auth, SSO & payments
+            "gstatic.com", "accounts.google.com", "login.microsoftonline.com", "appleid.apple.com",
+            "appleid.cdn-apple.com", "idmsa.apple.com", "auth0.com", "okta.com", "duosecurity.com",
+            "razorpay.com", "paytm.com", "phonepe.com", "stripe.com", "stripe.network", "paypal.com",
+            "payu.in", "cashfree.com", "billdesk.com", "juspay.in", "ccavenue.com"
+        )
+        private val STATIC_APP_CDNS = listOf(
+            "githubassets.com", "githubusercontent.com", "jsdelivr.net", "unpkg.com",
+            "cdnjs.cloudflare.com", "ajax.googleapis.com", "fonts.googleapis.com", "fonts.gstatic.com",
+            "redditstatic.com", "abs.twimg.com", "gitlab-static.net", "sstatic.net"
         )
         private const val MAX_LIST_BYTES = 40L * 1024 * 1024
 
@@ -577,9 +635,9 @@ class AdBlocker(private val ctx: Context) {
 
         private val URL_RULES = listOf(
             Regex("""/pagead/|/adsbygoogle|/adserver|/adservice|/get_midroll|/api/stats/ads""", RegexOption.IGNORE_CASE),
-            Regex("""[-_./](ad|ads|adv|advert|advertisement|sponsor|sponsored)[-_./=]""", RegexOption.IGNORE_CASE),
-            Regex("""[-_./](tracker|tracking|pixel|beacon|telemetry|analytics|collect|metrics)[-_./=]""", RegexOption.IGNORE_CASE),
-            Regex("""[-_./](popunder|popup|interstitial|prebid|bidder|rtb|impression|clicktrack|clickid|affiliate)[-_./=]""", RegexOption.IGNORE_CASE),
+            Regex("""/(ad|ads|adv|advert|advertisement|sponsor|sponsored)(/|\?|$)""", RegexOption.IGNORE_CASE),
+            Regex("""/(tracker|tracking|pixel|beacon|telemetry|analytics|collect|metrics)(/|\?|$)""", RegexOption.IGNORE_CASE),
+            Regex("""/(popunder|interstitial|prebid|bidder|rtb|clicktrack|clickid)(/|\?|$)""", RegexOption.IGNORE_CASE),
             Regex("""\.(gif|png|jpg)(\?|#)?.*(utm_|ad_|adid|click|impression|track)""", RegexOption.IGNORE_CASE),
             Regex("""(doubleclick|googlesyndication|googleadservices|googleads|adnxs|taboola|outbrain|popads|propellerads|exoclick|adsterra|amazon-adsystem|adsrvr|rubiconproject|pubmatic|openx|criteo|moatads|teads|adform|yieldmo|smartadserver)\.(net|com|org|io)""", RegexOption.IGNORE_CASE),
             Regex("""(youtube\.com|youtube-nocookie\.com)/(pagead|get_midroll_info|api/stats/ads|pcs/activeview|api/stats/atr|ptracking)""", RegexOption.IGNORE_CASE),
@@ -1030,6 +1088,7 @@ try{
 if(window.__aurexNetGuard)return;
 var B=window.AurexAdGuard;
 if(!B||typeof B.blocked!=='function')return;
+if(typeof B.fpExempt==='function'&&B.fpExempt()===true)return;
 window.__aurexNetGuard=true;
 var seen={},cnt=0,dead='';
 try{var bu=URL.createObjectURL(new Blob(['']));URL.revokeObjectURL(bu);dead=bu;}catch(e){}
@@ -1095,7 +1154,7 @@ guardSrc(HTMLIFrameElement.prototype,16);
 var SA=Element.prototype.setAttribute;
 Element.prototype.setAttribute=function(n,v){
  try{
-  if(dead&&typeof n==='string'&&n.length===3&&n.toLowerCase()==='src'){
+  if(dead&&(n==='src'||n==='SRC')){
    var t=this.tagName;
    if((t==='SCRIPT'&&blk(v,1))||(t==='IMG'&&blk(v,2))||(t==='IFRAME'&&blk(v,16)))return SA.call(this,n,dead);
   }

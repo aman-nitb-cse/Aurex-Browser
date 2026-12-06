@@ -720,6 +720,15 @@ object YtDlpEngine {
         val aExactBytes: Long = -1L
     )
 
+    /** One selectable audio track (e.g. YouTube multi-language dubbed / original audio). */
+    class AudioTrackOption(
+        val id: String,
+        val label: String,
+        val url: String,
+        val headers: Map<String, String> = emptyMap(),
+        val isDefault: Boolean = false
+    )
+
     /** [heights] = every video height the site offers (any protocol), for the quality picker. */
     class ResolvedMedia(
         val title: String,
@@ -736,7 +745,9 @@ object YtDlpEngine {
         val directM4aHeaders: Map<String, String> = emptyMap(),
         val directM4aExactBytes: Long = -1L,
         val bestAudioExt: String = "",
-        val audioBitrateKbps: Double = 0.0
+        val audioBitrateKbps: Double = 0.0,
+        /** Selectable multi-language audio tracks (populated when YouTube video offers > 1 track). */
+        val audioTracks: List<AudioTrackOption> = emptyList()
     )
 
     /** Accurate final file-size prediction for M4A / MP3 audio downloads (never uses video size!). */
@@ -1116,6 +1127,53 @@ object YtDlpEngine {
             if (abr > 0.0) abr else tbr
         } ?: 0.0
         vOnlyHeights.forEach { h -> val v = sizes[h] ?: 0L; if (v > 0) sizes[h] = v + audioSize }
+        val ytAudioTracks: List<AudioTrackOption> = if (isYoutubeUrl(pageUrl) && audioOnly.size > 1) {
+            val grouped = LinkedHashMap<String, MutableList<org.json.JSONObject>>()
+            for (af in audioOnly) {
+                val langRaw = af.str("language")?.trim().orEmpty()
+                if (langRaw.isEmpty()) continue
+                val note = af.str("format_note").orEmpty()
+                val lowNote = note.lowercase()
+                val isOrig = lowNote.contains("original")
+                val isDesc = lowNote.contains("descriptive")
+                val role = when {
+                    isDesc -> "desc"
+                    isOrig -> "orig"
+                    else -> ""
+                }
+                val key = "${langRaw.lowercase()}|$role"
+                grouped.getOrPut(key) { ArrayList() }.add(af)
+            }
+            if (grouped.size > 1) {
+                val built = ArrayList<AudioTrackOption>(grouped.size)
+                for ((key, list) in grouped) {
+                    val best = list.maxWithOrNull(
+                        compareBy<org.json.JSONObject>(
+                            { if (it.str("ext") == "m4a") 1 else 0 },
+                            { it.optDouble("abr", it.optDouble("tbr", 0.0)) }
+                        )
+                    ) ?: continue
+                    val u = best.str("url") ?: continue
+                    val langCode = key.substringBefore('|')
+                    val role = key.substringAfter('|', "")
+                    val loc = java.util.Locale.forLanguageTag(langCode)
+                    val baseName = loc.getDisplayName(java.util.Locale.ENGLISH)
+                        .takeIf { it.isNotBlank() && !it.equals(langCode, true) }
+                        ?: langCode.uppercase(java.util.Locale.US)
+                    val note = best.str("format_note").orEmpty()
+                    val isOrig = role == "orig" || note.contains("original", true)
+                    val isDef = isOrig || best.optInt("language_preference", 0) > 0
+                    val label = when {
+                        role == "desc" -> "$baseName (Descriptive)"
+                        isOrig -> "$baseName (Original)"
+                        else -> baseName
+                    }
+                    built.add(AudioTrackOption(key, label, u, headersOf(best), isDef))
+                }
+                built.sortWith(compareByDescending<AudioTrackOption> { it.isDefault }.thenBy { it.label })
+                if (built.size > 1) built else emptyList()
+            } else emptyList()
+        } else emptyList()
         return ResolvedMedia(
             root.str("title").orEmpty(), choices, ua,
             allHeights.toList().sortedDescending(), sizes,
@@ -1125,7 +1183,8 @@ object YtDlpEngine {
             directM4aHeaders = m4aCandidate?.let { headersOf(it) } ?: emptyMap(),
             directM4aExactBytes = m4aCandidate?.optLong("filesize", -1L)?.takeIf { it > 0L } ?: -1L,
             bestAudioExt = bestAudio?.str("ext").orEmpty().lowercase(),
-            audioBitrateKbps = audioBr
+            audioBitrateKbps = audioBr,
+            audioTracks = ytAudioTracks
         )
     }
 
@@ -1240,7 +1299,7 @@ object YtDlpEngine {
      */
     fun writeCookies(ctx: Context, id: Int, pageUrl: String, header: String?): File? {
         if (header.isNullOrBlank()) return null
-        if (isHandsOffHost(pageUrl)) return null
+        if (isHandsOffHost(pageUrl) || isNoCookieReplayHost(pageUrl)) return null
         return runCatching {
             val host = URI(pageUrl).host ?: return null
             val domain = "." + host.removePrefix("www.").removePrefix("m.")

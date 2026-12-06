@@ -21,7 +21,6 @@ import org.json.JSONObject
 import java.net.InetAddress
 import java.net.URLEncoder
 import java.text.DateFormat
-import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -55,6 +54,7 @@ object AurexDns : Dns {
 
     private data class CacheEntry(val addrs: List<InetAddress>, val expiresAtMs: Long)
     private val cache = ConcurrentHashMap<String, CacheEntry>()
+    @Volatile private var dohBackoffUntilMs: Long = 0L
 
     // Dedicated lightweight bootstrap client that resolves ONLY the DoH server hostname via bootstrap IPs.
     private val dohHttp: OkHttpClient by lazy {
@@ -73,6 +73,33 @@ object AurexDns : Dns {
                 }
             })
             .build()
+    }
+
+    private val prewarmExec by lazy {
+        java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+            Thread(r, "aurex-dns-warm").apply { isDaemon = true }
+        }
+    }
+    private val recentPrewarm = ConcurrentHashMap<String, Long>()
+
+    /** Asynchronously warms OS & DoH DNS cache for [host] in parallel with WebView navigation start. */
+    fun prewarm(host: String) {
+        val h = host.trim().lowercase()
+        if (h.isEmpty() || !h.contains('.') || h == "localhost" || isIpLiteral(h)) return
+        val now = System.currentTimeMillis()
+        val prev = recentPrewarm[h]
+        if (prev != null && now - prev < 180_000L) return
+        if (recentPrewarm.size > 200) recentPrewarm.clear()
+        recentPrewarm[h] = now
+        runCatching {
+            prewarmExec.execute {
+                runCatching {
+                    // Warm OS netd DNS cache (used directly by Chromium WebView) + DoH cache if enabled
+                    InetAddress.getAllByName(h)
+                    if (activeEndpoint().isNotEmpty()) lookup(h)
+                }
+            }
+        }
     }
 
     fun configure(newMode: Int, newCustomUrl: String) {
@@ -99,16 +126,24 @@ object AurexDns : Dns {
         }
         val key = hostname.lowercase()
         val now = System.currentTimeMillis()
-        cache[key]?.let { hit ->
-            if (now < hit.expiresAtMs && hit.addrs.isNotEmpty()) return hit.addrs
+        val cached = cache[key]
+        if (cached != null && now < cached.expiresAtMs && cached.addrs.isNotEmpty()) return cached.addrs
+        // If DoH recently timed out on a slow/restricted link, skip straight to system DNS for 45s instead of stalling every request!
+        if (now < dohBackoffUntilMs) {
+            return runCatching { Dns.SYSTEM.lookup(hostname) }.getOrElse {
+                if (cached != null && cached.addrs.isNotEmpty()) cached.addrs else throw it
+            }
         }
         val resolved = runCatching { queryDohJson(ep, key) }.getOrNull()
         if (!resolved.isNullOrEmpty()) {
             if (cache.size > 400) cache.clear()
-            cache[key] = CacheEntry(resolved, now + 180_000L)
+            cache[key] = CacheEntry(resolved, now + 600_000L)
             return resolved
         }
-        return Dns.SYSTEM.lookup(hostname)
+        dohBackoffUntilMs = now + 45_000L
+        return runCatching { Dns.SYSTEM.lookup(hostname) }.getOrElse {
+            if (cached != null && cached.addrs.isNotEmpty()) cached.addrs else throw it
+        }
     }
 
     private fun queryDohJson(endpoint: String, host: String): List<InetAddress> {
@@ -203,7 +238,10 @@ try{
  if(window.__aurexFp)return;window.__aurexFp=1;
  var B=window.AurexAdGuard;
  if(B&&typeof B.fpExempt==='function'&&B.fpExempt()===true)return;
- var seed=((Date.now()&255)^0x5A)||37;
+ var hostStr=location.hostname||'a';
+ var hSeed=0x5A;
+ for(var hi=0;hi<hostStr.length;hi++){hSeed=((hSeed*31)+hostStr.charCodeAt(hi))&255;}
+ var seed=(hSeed^0x3D)||37;
  /* 1. Hardware & memory normalization */
  try{
   if(typeof Navigator!=='undefined'&&Navigator.prototype){

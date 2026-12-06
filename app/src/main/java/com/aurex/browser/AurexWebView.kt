@@ -247,54 +247,84 @@ class AurexWebView(context: Context) : WebView(context) {
     }
 
     @Volatile private var wantedUa: String? = null
-    // -1 = unset, 0 = raw WebView (hands-off Meta), 1 = Chrome Mobile, 2 = Chrome Desktop
+    // -1 = unset, 1 = Chrome Mobile (all mobile sites incl. Instagram/Meta), 2 = Chrome Desktop (non-Meta only)
     private var appliedUaMode: Int = -1
 
     /** The user agent the user asked for on ordinary sites (null = standard Chrome Mobile). Main thread. */
     fun setPreferredUa(ua: String?) {
+        val changed = wantedUa != ua
         wantedUa = ua
-        applyUaFor(runCatching { url }.getOrNull(), force = true)
+        applyUaFor(runCatching { url }.getOrNull(), force = changed)
     }
 
-    private fun applyUaFor(target: String?, force: Boolean = false) {
+    /** Lightweight per-navigation UA sync: only mutates WebSettings when switching Mobile <-> Desktop. */
+    fun setPreferredUaForUrl(ua: String?, targetUrl: String?) {
+        val changed = wantedUa != ua
+        wantedUa = ua
+        applyUaFor(targetUrl ?: runCatching { url }.getOrNull(), force = changed)
+    }
+
+    /**
+     * Applies Chrome Mobile (mode 1) or Chrome Desktop (mode 2).
+     * Because ALL mobile sites (including Instagram/Meta) share the exact same standard Chrome-for-Android
+     * mobile UA & Client Hints, normal mobile browsing NEVER calls `settings.userAgentString = ...` mid-load,
+     * eliminating Chromium's internal "UA changed during navigation -> reload previous page" bug completely!
+     */
+    private fun applyUaFor(target: String?, force: Boolean = false): Boolean {
         val handsOff = isHandsOffHost(target)
-        val nextMode = when {
-            handsOff -> 0
-            wantedUa != null -> 2
-            else -> 1
-        }
-        if (!force && nextMode == appliedUaMode) return
+        val nextMode = if (!handsOff && wantedUa != null) 2 else 1
+        val prevMode = appliedUaMode
+        if (!force && nextMode == prevMode) return false
         appliedUaMode = nextMode
+        var mutated = false
         runCatching {
-            val nextUa = when (nextMode) {
-                0 -> rawMobileUa
-                2 -> wantedUa
-                else -> chromeMobileUa
-            }
-            if (!nextUa.isNullOrBlank()) {
+            val nextUa = if (nextMode == 2) wantedUa else chromeMobileUa
+            if (!nextUa.isNullOrBlank() && settings.userAgentString != nextUa) {
                 settings.userAgentString = nextUa
                 cachedUa = nextUa
+                mutated = true
             }
             if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
-                val meta = when (nextMode) {
-                    0 -> rawMobileMeta
-                    2 -> desktopUaMeta
-                    else -> chromeMobileMeta
+                val meta = if (nextMode == 2) desktopUaMeta else chromeMobileMeta
+                if (meta != null && (mutated || nextMode != prevMode)) {
+                    WebSettingsCompat.setUserAgentMetadata(settings, meta)
                 }
-                if (meta != null) WebSettingsCompat.setUserAgentMetadata(settings, meta)
             }
-            settings.useWideViewPort = true
-            settings.loadWithOverviewMode = true
-            // Clear any saved zoomed-out desktop scale so Mobile mode renders at exact 100% phone width!
-            if (nextMode != 2) setInitialScale(0)
+            if (prevMode == 2 && nextMode != 2) {
+                // Reset desktop zoom scale only when leaving Desktop Mode
+                settings.useWideViewPort = true
+                settings.loadWithOverviewMode = true
+                setInitialScale(0)
+            }
+        }
+        return mutated
+    }
+
+    /** Proactively strips all Aurex JS bridges before a child popup window (`onCreateWindow`) loads a social host. */
+    fun hideBridgesBeforeLoad() {
+        if (!bridgesExposed) return
+        bridgesExposed = false
+        for (name in bridges.keys) {
+            super.removeJavascriptInterface(name)
         }
     }
 
-    /** Back / forward never call loadUrl: the page they go to is looked up in the history list first. */
+    /** Toggles JS bridges for hands-off social hosts ONLY (never mutates User-Agent or triggers a Chromium reload). */
+    private fun syncBridgesOnly(target: String?) {
+        if (target.isNullOrEmpty() || !target.startsWith("http", ignoreCase = true)) return
+        val expose = !isHandsOffHost(target)
+        if (expose == bridgesExposed) return
+        bridgesExposed = expose
+        for ((name, obj) in bridges) {
+            if (expose) super.addJavascriptInterface(obj, name) else super.removeJavascriptInterface(name)
+        }
+    }
+
+    /** Back / forward never call loadUrl: sync JS bridges for the destination history item without touching UA. */
     private fun syncForHistory(delta: Int) {
         runCatching {
             val list = copyBackForwardList()
-            list.getItemAtIndex(list.currentIndex + delta)?.url?.let { syncBridgesFor(it) }
+            list.getItemAtIndex(list.currentIndex + delta)?.url?.let { syncBridgesOnly(it) }
         }
     }
 
@@ -313,16 +343,11 @@ class AurexWebView(context: Context) : WebView(context) {
         super.goBackOrForward(steps)
     }
 
-    /** Main thread. Call with the address that is ABOUT to load (http / https only; anything else is ignored). */
+    /** Main thread. Syncs UA (only if Mobile <-> Desktop changed) and JS bridges before an explicit `loadUrl`. */
     fun syncBridgesFor(target: String?) {
         if (target.isNullOrEmpty() || !target.startsWith("http", ignoreCase = true)) return
         applyUaFor(target)
-        val expose = !isHandsOffHost(target)
-        if (expose == bridgesExposed) return
-        bridgesExposed = expose
-        for ((name, obj) in bridges) {
-            if (expose) super.addJavascriptInterface(obj, name) else super.removeJavascriptInterface(name)
-        }
+        syncBridgesOnly(target)
     }
 
     override fun loadUrl(url: String) {
@@ -705,6 +730,7 @@ class AurexWebView(context: Context) : WebView(context) {
             if (!req.method.equals("GET", ignoreCase = true)) return
             val url = req.url?.toString() ?: return
             if (url.length > MAX_URL_LEN) return
+            if (isHandsOffHost(cachedPageUrl) || isHandsOffHost(url) || isNoCookieReplayHost(cachedPageUrl)) return
             val kind = classify(url) ?: return
             val hdr = req.requestHeaders
             val referer = hdr?.get("Referer") ?: hdr?.get("referer") ?: cachedPageUrl
@@ -852,7 +878,7 @@ class AurexWebView(context: Context) : WebView(context) {
     private fun process(c: Candidate) {
         try {
             // Instagram: no background probing, no cookies, nothing of ours.
-            if (isHandsOffHost(c.url) || isHandsOffHost(c.pageUrl)) return
+            if (isHandsOffHost(c.url) || isHandsOffHost(c.pageUrl) || isNoCookieReplayHost(c.url) || isNoCookieReplayHost(c.pageUrl)) return
             val isBlob = c.kind == AurexStreamKind.BLOB
             val cookieUrl = if (isBlob) c.pageUrl else c.url
             val cookie = siteCookie(cookieUrl)
@@ -1005,14 +1031,32 @@ class AurexWebView(context: Context) : WebView(context) {
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     private inner class SniffingClient(private val d: WebViewClient) : WebViewClient() {
 
+        private fun handleNativeTransition(target: String?): Boolean {
+            if (target.isNullOrEmpty() || !target.startsWith("http", ignoreCase = true)) return false
+            syncBridgesOnly(target)
+            // Only when a Desktop-mode tab (mode 2) crosses into a mobile-only Meta host (mode 1) does UA change;
+            // stop the pending navigation first so Chromium cannot queue a reload of the old page, then load target cleanly.
+            val nextMode = if (!isHandsOffHost(target) && wantedUa != null) 2 else 1
+            if (appliedUaMode != -1 && nextMode != appliedUaMode) {
+                stopLoading()
+                applyUaFor(target)
+                post { super@AurexWebView.loadUrl(target) }
+                return true
+            }
+            return false
+        }
+
         override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-            syncBridgesFor(url)
-            return d.shouldOverrideUrlLoading(view, url)
+            if (d.shouldOverrideUrlLoading(view, url)) return true
+            return handleNativeTransition(url)
         }
 
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-            if (request != null && request.isForMainFrame) syncBridgesFor(request.url?.toString())
-            return d.shouldOverrideUrlLoading(view, request)
+            if (d.shouldOverrideUrlLoading(view, request)) return true
+            if (request != null && request.isForMainFrame) {
+                return handleNativeTransition(request.url?.toString())
+            }
+            return false
         }
 
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -1046,7 +1090,7 @@ class AurexWebView(context: Context) : WebView(context) {
                 if (target != null && target.startsWith("http", ignoreCase = true) &&
                     isHandsOffHost(target) == bridgesExposed
                 ) {
-                    post { syncBridgesFor(target) }
+                    post { syncBridgesOnly(target) }
                 }
             }
             return d.shouldInterceptRequest(view, request)

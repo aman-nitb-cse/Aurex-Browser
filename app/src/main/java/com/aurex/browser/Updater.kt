@@ -358,6 +358,7 @@ class UpdateState(private val app: Context) {
         if (checking) return
         if (!manual) {
             if (!auto) return
+            if (!NetworkAdvisor.isOnline(app) || NetworkAdvisor.isSlowOrDataSaver(app)) return
             if (System.currentTimeMillis() - prefs.getLong(Updater.KEY_LAST, 0L) < 3L * 3600_000L) return
         }
         checking = true

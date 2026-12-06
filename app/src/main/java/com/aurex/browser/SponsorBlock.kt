@@ -451,7 +451,7 @@ internal object SponsorBlock {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             connectTimeout = 4_500
             readTimeout = 5_000
-            setRequestProperty("User-Agent", "AurexBrowser/3.1.1")
+            setRequestProperty("User-Agent", "AurexBrowser/4.0.0")
             setRequestProperty("Accept", "application/json")
         }
         return try {

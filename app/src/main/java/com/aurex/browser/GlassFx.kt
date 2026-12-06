@@ -239,7 +239,7 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
         override fun run() {
             settleCheckPosted = false
             val w = attachedWeb ?: return
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.low || PerfTier.thermalWarm || isRecordingNow) return
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.low || PerfTier.thermalWarm || PerfTier.powerSaveMode || isRecordingNow) return
             if (liveWindows <= 0 && !allowScrollSnapshots) return
             val settleMs = if (PerfTier.balanced) 420L else 360L
             val sinceScroll = SystemClock.uptimeMillis() - lastScrollEvtMs
@@ -378,7 +378,7 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
         // Avoid continuous software WebView.draw() polling (major CPU/thermal drain on webpages):
         // a single crisp snapshot on window open + settle captures real page content with 0% idle heat.
         val w = attachedWeb ?: return
-        if (liveWindows > 0 && !PerfTier.low && !PerfTier.thermalWarm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (liveWindows > 0 && !PerfTier.low && !PerfTier.thermalWarm && !PerfTier.powerSaveMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             if (webBitmap == null) scheduleWebSnapshot(force = true)
         }
     }
@@ -409,7 +409,7 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
 
     fun scheduleWebSnapshot(force: Boolean = false, settleOnly: Boolean = false) {
         val w = attachedWeb ?: return
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.low || PerfTier.thermalWarm || isRecordingNow) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.low || PerfTier.thermalWarm || PerfTier.powerSaveMode || isRecordingNow) return
         if (activeConsumers <= 0 && !force) return
 
         val now = SystemClock.uptimeMillis()
@@ -459,7 +459,7 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
 
     private fun captureWebNow() {
         val w = attachedWeb ?: return
-        if (PerfTier.low || PerfTier.thermalWarm || isRecordingNow || !w.isAttachedToWindow || w.visibility != View.VISIBLE) return
+        if (PerfTier.low || PerfTier.thermalWarm || PerfTier.powerSaveMode || isRecordingNow || !w.isAttachedToWindow || w.visibility != View.VISIBLE) return
         val vw = w.width
         val vh = w.height
         if (vw < 16 || vh < 16) return

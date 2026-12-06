@@ -1,24 +1,28 @@
 package com.aurex.browser
 
 /**
- * Smart Bidirectional Dark & Light Website Engine, independent of the Android system theme.
+ * Smart Universal Dark & Light Website Engine (DarkEngine v3):
  *
+ *  - Works cleanly on EVERY website with zero Chromium double-inversion (BrowserState disables
+ *    WebView's blind algorithmic darkener so DarkEngine has 100% deterministic control).
  *  - Dark websites ON:
  *      1. Native dark first: reports `prefers-color-scheme: dark`, sends `Sec-CH-Prefers-Color-Scheme: dark`,
- *         and lets modern dark-capable websites render their true native dark theme with zero CSS filter.
- *      2. Smart OLED fallback: if a website renders a genuinely light page (checked across 9 viewport points,
- *         body/html background, dark-mode attributes, and foreground text contrast), applies a crisp neutral
- *         OLED dark filter (`invert(0.94) hue-rotate(180deg) contrast(104%)` on `#ffffff` root) while
- *         counter-inverting photos, thumbnails, videos, canvas, and embeds cleanly.
- *      3. Cross-origin iframes never run the invert filter independently (prevents double-inverted players).
- *  - Dark websites OFF (Light theme, Dark websites = Off, or per-site off):
- *      * Removes dark filter immediately, forces `prefers-color-scheme: light` & `color-scheme: light only`,
- *        and neutralizes `@media (prefers-color-scheme: dark)` stylesheet rules cleanly.
+ *         and promotes `@media (prefers-color-scheme: dark)` CSS rules even when Android is in Light mode.
+ *      2. Automatic pixel-accurate detection: samples a 16-point viewport grid, primary content containers,
+ *         CSS background gradients, and visible text luminance.
+ *           - If the website is genuinely dark already -> leaves its real native dark theme untouched AND
+ *             smoothly darkens any stubborn bright-white cards/modals/tables inside it.
+ *           - If the website is white/light (or dark-header + white-body) -> installs sleek OLED Smart Dark
+ *             (`invert(0.925) hue-rotate(180deg) contrast(103%)`) while counter-inverting only true media
+ *             (photos, videos, canvas, cross-origin players) so zero cards/headers stay white.
+ *  - Dark websites OFF:
+ *      * Removes dark filter & stubborn-block patches immediately, forces `prefers-color-scheme: light`
+ *        and `color-scheme: light only`, and neutralizes `@media (prefers-color-scheme: dark)` rules.
  */
 internal object DarkEngine {
     /**
      * Hosts with native dark themes or dark-first video UIs:
-     * WebView's native dark / `prefers-color-scheme: dark` is used directly, never the CSS invert filter.
+     * Given a brief grace window to render natively before smart verification checks if the page stayed light.
      */
     private val NATIVE_HOSTS = Regex(
         """(^|\.)(youtube|youtu|youtube-nocookie|google|github|gitlab|reddit|x|twitter|duckduckgo|bing|chatgpt|openai|claude|stackoverflow|discord|spotify|vimeo|dailymotion|twitch|netflix|primevideo|hotstar|jiocinema|pornhub|xvideos\d*|xnxx\d*|xhamster\d*|spankbang|eporner|redtube|youporn|tube8|perverzija)\."""
@@ -29,7 +33,7 @@ internal object DarkEngine {
         """(^|\.)(youtube|youtu|youtube-nocookie|google|bing|duckduckgo|search\.brave|github|gitlab|reddit|wikipedia|wikimedia|vimeo|dailymotion|twitch|netflix|primevideo|hotstar|jiocinema|x|twitter|chatgpt|openai|claude|stackoverflow)\."""
     )
 
-    /** Hosts that use native darkening / prefers-color-scheme instead of the CSS invert filter. */
+    /** Hosts that prefer native darkening / prefers-color-scheme before falling back to smart OLED dark. */
     fun isNativeHost(host: String?): Boolean = !host.isNullOrBlank() && NATIVE_HOSTS.containsMatchIn(host.lowercase())
 
     /** Hosts that benefit from a clean no-cache reload with `Sec-CH-Prefers-Color-Scheme` on dark<->light flip. */
@@ -37,27 +41,38 @@ internal object DarkEngine {
 
     fun hostKey(host: String?): String = host.orEmpty().lowercase().removePrefix("www.")
 
-    const val REFRESH_JS = "window.__aurexDark&&window.__aurexDark.refresh();"
+    /** Fast ~70-byte config push when DOCUMENT_START_SCRIPT already installed `window.__aurexDark` (returns "1" if applied, "0" if missing). */
+    fun fastApplyJs(cfgJson: String): String =
+        "(function(){if(window.__aurexDark){window.__aurexDark.apply($cfgJson);return 1;}return 0;})()"
 
-    /** Idempotent: safe to run as document-start script AND again from onPageFinished. */
+    /** Full fallback injection used ONLY if `fastApplyJs` reported `window.__aurexDark` missing (legacy WebViews). */
+    fun applyJs(cfgJson: String): String =
+        "(function(){if(!window.__aurexDark){$JS}if(window.__aurexDark){window.__aurexDark.apply($cfgJson);}})();"
+
+    /** Idempotent: safe to run as document-start script AND again from onPageCommitVisible / onPageFinished. */
     val JS = """(function(){
 if(window.__aurexDark)return;
 if(!/^https?:${'$'}/.test(location.protocol))return;
-var API=window.AurexDark;if(!API)return;
 var IS_TOP=(window===window.top);
-var H=location.hostname||'',ID='aurex-dark',LID='aurex-light',NID='aurex-dark-native';
+var H=location.hostname||'',ID='aurex-dark',LID='aurex-light',PID='aurex-dark-patch';
 var cfg={on:false,light:false,nativeDark:false};
-var tm=0,mo=null,lmo=null,pend=new Map(),timers=[];
-var INV='invert(0.94) hue-rotate(180deg)';
+var pushedCfg=null;
+var tm=0,mo=null,rootMo=null,lmo=null,pend=new Map(),timers=[];
+var INV='invert(0.925) hue-rotate(180deg)';
 var COUNTER='invert(1) hue-rotate(180deg)';
 var PCS_DARK=/prefers-color-scheme\s*:\s*dark/i;
 var PCS_LIGHT=/prefers-color-scheme\s*:\s*light/i;
 var savedMedia=typeof WeakMap==='function'?new WeakMap():null;
-var patchedRules=[],disabledLinks=[],mqls=[];
+var patchedRules=[],disabledLinks=[],promotedRules=[],promotedLinks=[],mqls=[];
 var origMetaCs=null;
 
 function readCfg(){
- try{cfg=JSON.parse(API.cfg(H));}catch(e){cfg={on:false,light:false,nativeDark:false};}
+ if(pushedCfg){cfg=pushedCfg;return cfg;}
+ try{
+  var API=window.AurexDark;
+  if(API&&typeof API.cfg==='function'){cfg=JSON.parse(API.cfg(H));return cfg;}
+ }catch(e){}
+ cfg={on:false,light:false,nativeDark:false};
  return cfg;
 }
 
@@ -114,18 +129,88 @@ function notifyMqls(){
  for(var i=0;i<mqls.length;i++)try{mqls[i].__sync();}catch(e){}
 }
 
-/* ---- Force Light Mode (neutralizes system-dark prefers-color-scheme: dark!) ---- */
-function patchRuleList(rules){
+/* ---- Promote native @media (prefers-color-scheme: dark) when device is in Light mode ---- */
+function promoteRuleList(rules){
  if(!rules)return;
  for(var i=0;i<rules.length;i++){
-  var r=rules[i];
-  if(!r)continue;
+  var r=rules[i];if(!r)continue;
   try{
    if(r.media&&r.media.mediaText&&PCS_DARK.test(r.media.mediaText)){
     if(savedMedia&&!savedMedia.has(r)){
      savedMedia.set(r,r.media.mediaText);
-     patchedRules.push(r);
+     promotedRules.push(r);
     }
+    r.media.mediaText=r.media.mediaText.replace(/\(?\s*prefers-color-scheme\s*:\s*dark\s*\)?/gi,'all');
+   }
+   if(r.cssRules&&r.cssRules.length)promoteRuleList(r.cssRules);
+  }catch(e){}
+ }
+}
+function promoteDarkCss(){
+ if(!cfg.on)return;
+ // Only needed when Chromium's own CSS media query isn't already matching dark!
+ var sysDark=false;
+ try{sysDark=!!(origMM&&origMM('(prefers-color-scheme: dark)').matches);}catch(e){}
+ if(!sysDark){
+  try{
+   var links=document.querySelectorAll('link[rel~="stylesheet" i][media]');
+   for(var i=0;i<links.length;i++){
+    var lk=links[i],mt=lk.getAttribute('media')||'';
+    if(PCS_DARK.test(mt)&&!lk.hasAttribute('data-ad-origm')){
+     lk.setAttribute('data-ad-origm',mt);
+     lk.setAttribute('media',mt.replace(/\(?\s*prefers-color-scheme\s*:\s*dark\s*\)?/gi,'all'));
+     promotedLinks.push(lk);
+    }
+   }
+  }catch(e){}
+  try{
+   var ss=document.styleSheets;
+   for(var j=0;j<ss.length;j++){
+    try{
+     var s=ss[j];
+     if(s.ownerNode&&(s.ownerNode.id===ID||s.ownerNode.id===LID||s.ownerNode.id===PID))continue;
+     if(s.media&&s.media.mediaText&&PCS_DARK.test(s.media.mediaText)){
+      if(savedMedia&&!savedMedia.has(s)){savedMedia.set(s,s.media.mediaText);promotedRules.push(s);}
+      s.media.mediaText='all';
+      continue;
+     }
+     if(s.cssRules)promoteRuleList(s.cssRules);
+    }catch(e){}
+   }
+  }catch(e){}
+ }
+ try{
+  var html=document.documentElement;
+  if(html&&H.indexOf('wikipedia')>=0&&html.classList){
+   html.classList.remove('skin-theme-clientpref-day');
+   html.classList.add('skin-theme-clientpref-night');
+  }
+ }catch(e){}
+}
+function restorePromotedDarkCss(){
+ if(savedMedia){
+  for(var k=0;k<promotedRules.length;k++){
+   try{var r=promotedRules[k],orig=savedMedia.get(r);if(orig&&r.media)r.media.mediaText=orig;}catch(e){}
+  }
+  promotedRules=[];
+ }
+ for(var i=0;i<promotedLinks.length;i++){
+  try{
+   var lk=promotedLinks[i],om=lk.getAttribute('data-ad-origm');
+   if(om!==null){lk.setAttribute('media',om);lk.removeAttribute('data-ad-origm');}
+  }catch(e){}
+ }
+ promotedLinks=[];
+}
+
+/* ---- Force Light Mode (neutralizes system-dark prefers-color-scheme: dark!) ---- */
+function patchRuleList(rules){
+ if(!rules)return;
+ for(var i=0;i<rules.length;i++){
+  var r=rules[i];if(!r)continue;
+  try{
+   if(r.media&&r.media.mediaText&&PCS_DARK.test(r.media.mediaText)){
+    if(savedMedia&&!savedMedia.has(r)){savedMedia.set(r,r.media.mediaText);patchedRules.push(r);}
     r.media.mediaText=r.media.mediaText.replace(/\(?\s*prefers-color-scheme\s*:\s*dark\s*\)?/gi,'not all');
    }
    if(r.cssRules&&r.cssRules.length)patchRuleList(r.cssRules);
@@ -170,6 +255,7 @@ function stripDarkCss(){
  }catch(e){}
 }
 function applyLight(){
+ restorePromotedDarkCss();
  var h=document.head||document.documentElement;
  if(h&&!document.getElementById(LID)){
   var st=document.createElement('style');
@@ -223,10 +309,7 @@ function clearLight(){
  }catch(e){}
  if(savedMedia){
   for(var k=0;k<patchedRules.length;k++){
-   try{
-    var r=patchedRules[k],orig=savedMedia.get(r);
-    if(orig&&r.media)r.media.mediaText=orig;
-   }catch(e){}
+   try{var r=patchedRules[k],orig=savedMedia.get(r);if(orig&&r.media)r.media.mediaText=orig;}catch(e){}
   }
   patchedRules=[];
  }
@@ -236,92 +319,155 @@ function clearLight(){
  disabledLinks=[];
 }
 
-/* ---- Native Dark Hint (enables sites with built-in dark themes cleanly) ---- */
-function applyNativeHint(){
+/* ---- Stubborn bright-white block fixer for native-dark websites ---- */
+function installPatchCss(){
  var h=document.head||document.documentElement;
- if(h&&!document.getElementById(NID)){
-  var st=document.createElement('style');
-  st.id=NID;
-  st.textContent=':root{color-scheme:dark light;}';
-  h.appendChild(st);
- }
+ if(!h||document.getElementById(PID))return;
+ var st=document.createElement('style');
+ st.id=PID;
+ st.textContent='[data-ad-wfix]{background-color:#161922!important;background-image:none!important;color:#e6e9f2!important;border-color:rgba(255,255,255,0.12)!important;}'
+  +'[data-ad-wfix] h1,[data-ad-wfix] h2,[data-ad-wfix] h3,[data-ad-wfix] h4,[data-ad-wfix] p,[data-ad-wfix] li,[data-ad-wfix] span,[data-ad-wfix] td,[data-ad-wfix] th,[data-ad-wfix] label{color:#e6e9f2!important;}'
+  +'[data-ad-wfix] a{color:#6eb2ff!important;}'
+  +'[data-ad-wfix] input,[data-ad-wfix] textarea,[data-ad-wfix] select{background-color:#1f2433!important;color:#f0f3fc!important;border-color:rgba(255,255,255,0.18)!important;}';
+ h.appendChild(st);
+}
+function clearWhiteBlockPatches(){
+ var st=document.getElementById(PID);if(st)st.remove();
  try{
-  var html=document.documentElement;
-  if(html&&H.indexOf('wikipedia')>=0&&html.classList){
-   html.classList.remove('skin-theme-clientpref-day');
-   html.classList.add('skin-theme-clientpref-night');
-  }
+  var els=document.querySelectorAll('[data-ad-wfix]');
+  for(var i=0;i<els.length;i++)els[i].removeAttribute('data-ad-wfix');
  }catch(e){}
 }
-function clearNativeHint(){var s=document.getElementById(NID);if(s)s.remove();}
+function patchStubbornWhiteBlocks(){
+ if(!IS_TOP||!cfg.on||document.getElementById(ID)||!document.body)return;
+ try{
+  var cand=document.querySelectorAll('main,article,section,aside,form,table,pre,code,[role="dialog"],[role="main"],.card,.modal,.panel');
+  var fixed=0,lim=Math.min(cand.length,80);
+  for(var i=0;i<lim;i++){
+   var el=cand[i];
+   if(!el||el.hasAttribute('data-ad-wfix')||el.offsetParent===null)continue;
+   var cs=getComputedStyle(el);
+   var bgL=parseLum(cs.backgroundColor);
+   if(bgL===null||bgL<0.80)continue;
+   var fgL=parseLum(cs.color);
+   if(fgL!==null&&fgL>0.46)continue;
+   var r=el.getBoundingClientRect();
+   if(r.width<90||r.height<44)continue;
+   if((el.textContent||'').trim().length<12)continue;
+   el.setAttribute('data-ad-wfix','');
+   fixed++;
+  }
+  if(fixed>0)installPatchCss();
+ }catch(e){}
+}
 
-/* ---- Smart True-OLED Dark Filter (top frame ONLY, never inside iframes!) ---- */
+/* ---- Smart OLED Whole-Page Dark Engine (zero double-inversion, zero white cards!) ---- */
 function css(){
- return 'html{background-color:#ffffff!important;min-height:100%!important;filter:'+INV+' contrast(104%)!important;color-scheme:light!important;}'
- +'img:not([data-ad-k]),picture,video,canvas,iframe,embed,object,[data-ad-bg]{filter:'+COUNTER+'!important;}'
- +'picture img,picture source,[data-ad-bg] img,[data-ad-bg] picture,[data-ad-bg] video,[data-ad-bg] canvas,[data-ad-bg] iframe,[data-ad-bg] [data-ad-bg]{filter:none!important;}'
+ return 'html{background-color:#ffffff!important;min-height:100vh!important;filter:'+INV+' contrast(103%)!important;color-scheme:light!important;}'
+ +'body{min-height:100vh!important;}'
+ +'input,textarea,select,button{color-scheme:light!important;}'
+ +'img:not([data-ad-k]),picture,video,canvas,embed,object,[data-ad-bg],[data-ad-xframe]{filter:'+COUNTER+'!important;}'
+ +'picture img,picture source,[data-ad-bg] img,[data-ad-bg] picture,[data-ad-bg] video,[data-ad-bg] canvas,[data-ad-bg] [data-ad-bg]{filter:none!important;}'
  +'svg image{filter:'+COUNTER+'!important;}'
  +':fullscreen,:-webkit-full-screen{filter:'+COUNTER+'!important;background:#000!important;}'
  +':fullscreen video,:fullscreen img,:fullscreen canvas,:fullscreen iframe,:-webkit-full-screen video,:-webkit-full-screen img{filter:none!important;}';
 }
 function install(){
  if(!IS_TOP||window.__lqPipOn)return;
+ clearWhiteBlockPatches();
  if(document.getElementById(ID))return;
- clearNativeHint();
  var st=document.createElement('style');st.id=ID;st.textContent=css();
  (document.head||document.documentElement).appendChild(st);
 }
 function uninstall(){var s=document.getElementById(ID);if(s)s.remove();}
+
 function parseLum(c){
  var m=c&&c.match(/[\d.]+/g);if(!m||m.length<3)return null;
- var a=m.length>3?parseFloat(m[3]):1;if(a<0.45)return null;
+ var a=m.length>3?parseFloat(m[3]):1;if(a<0.38)return null;
  return (0.2126*m[0]+0.7152*m[1]+0.0722*m[2])/255;
+}
+function parseGradLum(bgImg){
+ if(!bgImg||bgImg==='none'||bgImg.indexOf('gradient(')<0)return null;
+ var ms=bgImg.match(/rgba?\([^)]+\)/g);
+ if(!ms||!ms.length)return null;
+ var sum=0,cnt=0;
+ for(var i=0;i<ms.length&&i<6;i++){
+  var l=parseLum(ms[i]);
+  if(l!==null){sum+=l;cnt++;}
+ }
+ return cnt>0?(sum/cnt):null;
 }
 function effBg(el){
  while(el&&el.nodeType===1){
-  var l=parseLum(getComputedStyle(el).backgroundColor);
+  var cs=getComputedStyle(el);
+  var l=parseLum(cs.backgroundColor);
   if(l!==null)return l;
+  var gl=parseGradLum(cs.backgroundImage);
+  if(gl!==null)return gl;
   el=el.parentElement;
  }
  return 1;
 }
-function hasExplicitDarkAttr(){
+function sampleTextDarkRatio(){
  try{
-  var de=document.documentElement,bd=document.body;
-  var els=[de,bd];
-  for(var i=0;i<els.length;i++){
-   var e=els[i];if(!e)continue;
-   if(e.hasAttribute('dark'))return true;
-   var dt=(e.getAttribute('data-theme')||e.getAttribute('data-color-mode')||e.getAttribute('data-bs-theme')||e.getAttribute('theme')||'').toLowerCase();
-   if(dt==='dark'||dt==='night'||dt==='black'||dt==='amoled')return true;
-   var cls=' '+(e.className&&typeof e.className==='string'?e.className:'').toLowerCase()+' ';
-   if(/\s(dark|dark-mode|dark-theme|theme-dark|night-mode|skin-theme-clientpref-night)\s/.test(cls))return true;
+  var nodes=document.querySelectorAll('h1,h2,h3,p,li,a,label,td,span');
+  var total=0,darkTxt=0;
+  var vh=Math.max(innerHeight||640,1);
+  for(var i=0;i<nodes.length&&total<22;i++){
+   var el=nodes[i];
+   if(!el||el.children.length>3)continue;
+   var t=(el.textContent||'').trim();
+   if(t.length<3)continue;
+   var r=el.getBoundingClientRect();
+   if(r.width<16||r.height<8||r.bottom<0||r.top>vh)continue;
+   var fl=parseLum(getComputedStyle(el).color);
+   if(fl===null)continue;
+   total++;
+   if(fl<0.44)darkTxt++;
   }
- }catch(e){}
- return false;
+  return total>=3?(darkTxt/total):null;
+ }catch(e){return null;}
 }
-function pageIsDark(){
+function pageIsTrulyDark(){
  try{
   var body=document.body,de=document.documentElement;
   if(!body||!de)return false;
   var hadFilter=!!document.getElementById(ID);
   if(hadFilter)uninstall();
-  var fgLum=parseLum(getComputedStyle(body).color);
   var bodyBg=parseLum(getComputedStyle(body).backgroundColor);
   var htmlBg=parseLum(getComputedStyle(de).backgroundColor);
   var rootBg=(bodyBg!==null)?bodyBg:((htmlBg!==null)?htmlBg:1);
+  var mainEl=document.querySelector('main,article,[role="main"],#__next,#root,#app,#content,.content');
+  var mainBg=mainEl?effBg(mainEl):rootBg;
   var vw=Math.max(innerWidth||360,1),vh=Math.max(innerHeight||640,1);
-  var pts=[[.5,.15],[.2,.35],[.5,.35],[.8,.35],[.2,.6],[.5,.6],[.8,.6],[.5,.82]];
-  var n=0,d=0;
+  var pts=[
+   [.15,.18],[.38,.18],[.62,.18],[.85,.18],
+   [.15,.40],[.38,.40],[.62,.40],[.85,.40],
+   [.15,.62],[.38,.62],[.62,.62],[.85,.62],
+   [.15,.84],[.38,.84],[.62,.84],[.85,.84]
+  ];
+  var n=0,d=0,bright=0;
   for(var i=0;i<pts.length;i++){
    var el=document.elementFromPoint(vw*pts[i][0],vh*pts[i][1]);
-   if(el){n++;if(effBg(el)<0.42)d++;}
+   if(el){
+    n++;
+    var lum=effBg(el);
+    if(lum<0.38)d++;
+    else if(lum>0.58)bright++;
+   }
   }
+  var darkTextRatio=sampleTextDarkRatio();
   var isDark=false;
-  if(rootBg<0.42&&(!n||d>=Math.ceil(n*0.45)))isDark=true;
-  else if(n>0&&d>=Math.ceil(n*0.55))isDark=true;
-  else if(hasExplicitDarkAttr()&&(rootBg<0.52||(fgLum!==null&&fgLum>0.62)))isDark=true;
-  else if(fgLum!==null&&fgLum>0.68&&rootBg<0.55)isDark=true;
+  // A page is ONLY considered already dark if surfaces are truly dark AND text isn't dark-on-light!
+  if(darkTextRatio!==null&&darkTextRatio>=0.55){
+   isDark=false;
+  }else if(mainBg>0.55&&bright>=Math.ceil(n*0.28)){
+   isDark=false;
+  }else if(n>0&&d>=Math.ceil(n*0.62)&&bright<=Math.floor(n*0.25)){
+   isDark=true;
+  }else if(rootBg<0.34&&mainBg<0.40&&bright<=Math.floor(n*0.25)&&(darkTextRatio===null||darkTextRatio<0.40)){
+   isDark=true;
+  }
   if(hadFilter&&!isDark)install();
   return isDark;
  }catch(e){return false;}
@@ -329,8 +475,13 @@ function pageIsDark(){
 function detect(){
  if(!IS_TOP||!cfg.on||!document.body)return;
  if(window.__lqPipOn){uninstall();return;}
- if(pageIsDark()){uninstall();applyNativeHint();}
- else{install();}
+ promoteDarkCss();
+ if(pageIsTrulyDark()){
+  uninstall();
+  patchStubbornWhiteBlocks();
+ }else{
+  install();
+ }
 }
 var SVG_RE=/\.svg(\?|#|${'$'})|^data:image\/svg|image\/svg/i;
 function markImg(img){
@@ -345,45 +496,98 @@ function markImg(img){
   }
  }catch(e){}
 }
+function markIframe(fr){
+ try{
+  var src=fr.getAttribute('src')||'';
+  var cross=false;
+  if(/^https?:/i.test(src)){
+   try{cross=(new URL(src,location.href).origin!==location.origin);}catch(e){cross=true;}
+  }
+  if(cross){
+   var low=src.toLowerCase();
+   var mediaEmbed=/(youtube|youtu\.be|vimeo|dailymotion|twitch|player|embed|video|stream|maps\.google|recaptcha|hcaptcha|turnstile)/.test(low);
+   if(mediaEmbed)fr.setAttribute('data-ad-xframe','');
+   else if(fr.hasAttribute('data-ad-xframe'))fr.removeAttribute('data-ad-xframe');
+  }else if(fr.hasAttribute('data-ad-xframe')){
+   fr.removeAttribute('data-ad-xframe');
+  }
+ }catch(e){}
+}
 function markBg(el){
  var tn=el.tagName;
  if(!tn||tn==='HTML'||tn==='BODY'||tn==='IMG'||tn==='PICTURE'||tn==='VIDEO'||tn==='CANVAS'||tn==='IFRAME'||tn==='SCRIPT'||tn==='STYLE'||tn==='svg'||tn==='SVG')return;
  if(el.hasAttribute('data-ad-bg'))return;
- var b=getComputedStyle(el).backgroundImage;
+ if(el.children&&el.children.length>2)return;
+ if(el.querySelector&&el.querySelector('p,h1,h2,h3,h4,h5,h6,article,section,main,header,footer,nav,ul,ol,li,table,form,input,textarea,select,button'))return;
+ var txt=(el.textContent||'').trim();
+ if(txt.length>16)return;
+ var cs=getComputedStyle(el);
+ var b=cs.backgroundImage;
  if(!b||b==='none'||b.indexOf('url(')<0)return;
  if(SVG_RE.test(b))return;
+ var bgRep=cs.backgroundRepeat||'';
+ if(bgRep==='repeat'||bgRep==='repeat-x'||bgRep==='repeat-y')return;
  var r=el.getBoundingClientRect();
  if(r.width<24||r.height<24)return;
- if(r.width>=innerWidth*0.92&&r.height>=innerHeight*0.65&&el.children.length>6)return;
+ if(r.width>=innerWidth*0.88&&r.height>=innerHeight*0.52)return;
  el.setAttribute('data-ad-bg','');
 }
-function mark(el){if(el.nodeType!==1)return;if(el.tagName==='IMG')markImg(el);else markBg(el);}
-function queue(n,deep){if(!IS_TOP||!n||n.nodeType!==1)return;pend.set(n,deep||pend.get(n)||false);if(!tm)tm=setTimeout(flush,90);}
+function mark(el){
+ if(el.nodeType!==1)return;
+ if(el.tagName==='IMG')markImg(el);
+ else if(el.tagName==='IFRAME')markIframe(el);
+ else markBg(el);
+}
+function queue(n,deep){if(!IS_TOP||!n||n.nodeType!==1)return;pend.set(n,deep||pend.get(n)||false);if(!tm)tm=setTimeout(flush,80);}
 function flush(){
  tm=0;var c=0,it=pend.entries(),x;
  if(document.hidden||!document.getElementById(ID)){pend.clear();return;}
- while(c<140&&!(x=it.next()).done){
+ while(c<160&&!(x=it.next()).done){
   var n=x.value[0],deep=x.value[1];pend.delete(n);c++;
   if(!n.isConnected)continue;
-  try{mark(n);if(deep&&n.querySelectorAll){var d=n.querySelectorAll('*'),lim=Math.min(d.length,200),i;for(i=0;i<lim;i++)mark(d[i]);for(i=lim;i<d.length;i++)pend.set(d[i],false);}}catch(e){}
+  try{mark(n);if(deep&&n.querySelectorAll){var d=n.querySelectorAll('img,iframe,div,span,a,figure'),lim=Math.min(d.length,220),i;for(i=0;i<lim;i++)mark(d[i]);for(i=lim;i<d.length;i++)pend.set(d[i],false);}}catch(e){}
  }
- if(pend.size)tm=setTimeout(flush,90);
+ if(pend.size)tm=setTimeout(flush,80);
 }
 function observe(){
- if(!IS_TOP||mo||!document.documentElement)return;
- try{
-  mo=new MutationObserver(function(ms){
-   if(!document.getElementById(ID))return;
-   for(var i=0;i<ms.length;i++){var m=ms[i];
-    if(m.type==='childList'){for(var j=0;j<m.addedNodes.length;j++)queue(m.addedNodes[j],true);}
-    else queue(m.target,false);}
-  });
-  mo.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['style']});
- }catch(e){}
+ if(!IS_TOP||!document.documentElement)return;
+ if(!rootMo){
+  try{
+   var redetectT=0;
+   rootMo=new MutationObserver(function(){
+    if(!cfg.on||redetectT)return;
+    redetectT=setTimeout(function(){redetectT=0;if(cfg.on){detect();if(document.getElementById(ID))queue(document.documentElement,true);}},240);
+   });
+   rootMo.observe(document.documentElement,{attributes:true,attributeFilter:['class','data-theme','data-color-mode','data-bs-theme','style']});
+   if(document.body)rootMo.observe(document.body,{attributes:true,attributeFilter:['class','data-theme','style']});
+  }catch(e){}
+ }
+ if(!mo){
+  try{
+   // Subtree childList ONLY (zero attribute thrashing during scroll/hover animations on low-end phones!)
+   mo=new MutationObserver(function(ms){
+    if(!document.getElementById(ID))return;
+    for(var i=0;i<ms.length;i++){
+     var a=ms[i].addedNodes;
+     for(var j=0;a&&j<a.length;j++)queue(a[j],true);
+    }
+   });
+   mo.observe(document.documentElement,{childList:true,subtree:true});
+  }catch(e){}
+ }
 }
 document.addEventListener('load',function(e){var t=e.target;if(t&&t.tagName==='IMG'&&cfg.on&&IS_TOP&&document.getElementById(ID))markImg(t);},true);
 function clearTimers(){for(var i=0;i<timers.length;i++)clearTimeout(timers[i]);timers=[];}
-function stopDark(){clearTimers();uninstall();clearNativeHint();if(mo){try{mo.disconnect();}catch(e){}mo=null;}pend.clear();}
+function stopDark(){clearTimers();uninstall();clearWhiteBlockPatches();restorePromotedDarkCss();if(mo){try{mo.disconnect();}catch(e){}mo=null;}if(rootMo){try{rootMo.disconnect();}catch(e){}rootMo=null;}pend.clear();}
+function scheduleChecks(delays){
+ clearTimers();
+ delays.forEach(function(t){
+  timers.push(setTimeout(function(){
+   detect();
+   if(document.getElementById(ID))queue(document.documentElement,true);
+  },t));
+ });
+}
 function begin(){
  readCfg();
  notifyMqls();
@@ -391,21 +595,21 @@ function begin(){
   stopDark();
   applyLight();
   clearTimers();
-  [250,900,2200].forEach(function(t){timers.push(setTimeout(stripDarkCss,t));});
+  [200,800,2000].forEach(function(t){timers.push(setTimeout(stripDarkCss,t));});
   return;
  }
  clearLight();
+ if(!cfg.on||!IS_TOP){stopDark();return;}
+ promoteDarkCss();
+ observe();
  if(cfg.nativeDark){
-  stopDark();
-  applyNativeHint();
+  // Native-dark host: brief grace window for its real dark theme, then verify & auto-fallback if bright!
+  uninstall();
+  scheduleChecks([450,1300,2800]);
   return;
  }
- if(!cfg.on||!IS_TOP){stopDark();return;}
- applyNativeHint();
- observe();
- clearTimers();
  if(document.body){detect();queue(document.documentElement,true);}
- [180,650,1600,3200].forEach(function(t){timers.push(setTimeout(function(){detect();if(document.getElementById(ID))queue(document.documentElement,true);},t));});
+ scheduleChecks([120,480,1250,2600]);
 }
 function start(){
  readCfg();
@@ -415,9 +619,14 @@ function start(){
  }
  begin();
 }
-window.__aurexDark={refresh:function(){begin();if(cfg.on)detect();}};
-document.addEventListener('DOMContentLoaded',function(){if(cfg.light)stripDarkCss();else if(cfg.on&&IS_TOP){detect();if(document.getElementById(ID))queue(document.documentElement,true);}});
+window.__aurexDark={
+ refresh:function(){pushedCfg=null;begin();if(cfg.on&&!cfg.nativeDark)detect();},
+ apply:function(c){if(c&&typeof c==='object'){pushedCfg=c;}begin();if(cfg.on&&!cfg.nativeDark)detect();}
+};
+document.addEventListener('DOMContentLoaded',function(){if(cfg.light)stripDarkCss();else if(cfg.on&&IS_TOP&&!cfg.nativeDark){detect();if(document.getElementById(ID))queue(document.documentElement,true);}});
 window.addEventListener('load',function(){if(cfg.light)stripDarkCss();else if(cfg.on&&IS_TOP){detect();if(document.getElementById(ID))queue(document.documentElement,true);}});
+window.addEventListener('popstate',function(){if(cfg.on&&IS_TOP)scheduleChecks([250,1000]);});
+window.addEventListener('hashchange',function(){if(cfg.on&&IS_TOP)scheduleChecks([220,850]);});
 start();
 })();"""
 }

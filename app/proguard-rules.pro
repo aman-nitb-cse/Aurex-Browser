@@ -130,3 +130,21 @@
     public void i(...);
     public void w(...);
 }
+
+# Strip Compose debug inspector lambdas & verbose JDK logging from release DEX.
+-assumenosideeffects class androidx.compose.ui.platform.InspectableValueKt {
+    public static boolean isDebugInspectorInfoEnabled() return false;
+}
+-assumenosideeffects class java.util.logging.Logger {
+    public void fine(...);
+    public void finer(...);
+    public void finest(...);
+}
+
+# Additional safe DEX size trimming for v4.0.0 release.
+-assumenosideeffects class android.util.Log {
+    public static boolean isLoggable(java.lang.String, int) return false;
+}
+-assumenosideeffects class androidx.compose.runtime.snapshots.SnapshotKt {
+    public static void checkOverwritingReservedKey(...);
+}
