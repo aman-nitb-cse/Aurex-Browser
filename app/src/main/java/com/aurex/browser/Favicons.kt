@@ -44,7 +44,7 @@ object Favicons {
     private const val FAIL_TTL_MS = 120_000L
 
     private fun maxIconPx(): Int = when (PerfTier.tier) {
-        PerfTier.TIER_LOW -> 96
+        PerfTier.TIER_LOW -> 72
         PerfTier.TIER_BALANCED -> 128
         else -> 192
     }
@@ -79,7 +79,7 @@ object Favicons {
         File(cacheDirOf(ctx), "ic_${h.hashCode().toUInt().toString(16)}.png")
 
     private fun maxEntries(): Int = when (PerfTier.tier) {
-        PerfTier.TIER_LOW -> 48
+        PerfTier.TIER_LOW -> 36
         PerfTier.TIER_BALANCED -> 100
         else -> 180
     }

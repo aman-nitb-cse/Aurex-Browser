@@ -2,7 +2,6 @@ package com.aurex.browser
 
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -28,16 +27,17 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
- * State for "hold, then drag to select a range" in Downloads, History, and Tabs
- * (Vertical List, Horizontal Card Row, and 2D Grid).
+ * Unified state for "hold, then drag to select a range" across every vertical card list
+ * (Bookmarks, History, Downloads, Tabs List, Quick Tab Tray, Continue Watching, Videos, Audio, Vault),
+ * Horizontal Quick Tab Row, and 2D Tabs Grid.
  *
- *  - Hold a card/row: selects (or un-selects) it and starts range selection.
- *  - Keep finger down and drag along the layout axis: every item passed updates cleanly.
- *    Moving back toward the anchor releases the far ones again.
- *  - Edge auto-scroll arms ONLY after the user actually drags toward an edge, respects
- *    `reverseLayout`, and ramps smoothly so compact lists never jump or fast-scroll!
+ *  - Hold any card (~360ms): immediately selects (or un-selects) it with `Hx.HOLD` feedback and arms range drag.
+ *  - Keep finger down and drag up/down (or left/right): smoothly selects/unselects every card swept,
+ *    never stolen by `LazyColumn` scroll, `SwipeActionRow`, or `tapOrHold`.
+ *  - Drag near top header or bottom dock: smoothly auto-scrolls in either direction while expanding/contracting range.
  */
 @Stable
 class DragSelect {
@@ -45,7 +45,7 @@ class DragSelect {
     internal val rows = HashMap<Int, FloatArray>()
     internal var list: LayoutCoordinates? = null
 
-    /** True from the hold until the finger lifts. */
+    /** True from the hold trigger until the finger lifts. */
     var active by mutableStateOf(false)
         internal set
 
@@ -53,7 +53,15 @@ class DragSelect {
     internal var startY = 0f
     internal var pointerX = 0f
     internal var pointerY = 0f
+    internal var prevPointerX = 0f
+    internal var prevPointerY = 0f
+    internal var dragDirX = 0f
+    internal var dragDirY = 0f
     internal var dragMoved = false
+    internal var startedInLeadZone = false
+    internal var startedInTrailZone = false
+    internal var leftStartLeadZone = false
+    internal var leftStartTrailZone = false
     internal var anchor = -1
     internal var lastIndex = -1
     internal var adding = true
@@ -68,13 +76,18 @@ fun Modifier.trackRow(id: Int, ds: DragSelect): Modifier = composed {
     onGloballyPositioned { c ->
         if (c.isAttached) {
             val r = c.boundsInWindow()
-            ds.rows[id] = floatArrayOf(r.left, r.top, r.right, r.bottom)
+            val slot = ds.rows[id]
+            if (slot != null) {
+                slot[0] = r.left; slot[1] = r.top; slot[2] = r.right; slot[3] = r.bottom
+            } else {
+                ds.rows[id] = floatArrayOf(r.left, r.top, r.right, r.bottom)
+            }
         }
     }
 }
 
 /**
- * Hold + up/down drag range selection for a vertical LazyColumn (Downloads, History, Tabs List).
+ * Unified hold + up/down drag range selection for all vertical card `LazyColumn` lists.
  */
 fun Modifier.dragSelect(
     ds: DragSelect,
@@ -82,12 +95,14 @@ fun Modifier.dragSelect(
     ids: () -> List<Int>,
     selection: () -> Set<Int>,
     onSelection: (Set<Int>) -> Unit,
-    reverseLayout: Boolean = false
+    reverseLayout: Boolean = false,
+    enabled: Boolean = true
 ): Modifier = dragSelectCore(
     ds = ds,
     scrollKey = listState,
     axis = DragSelectAxis.VERTICAL,
     reverseLayout = reverseLayout,
+    enabled = enabled,
     canScrollDir = { visualSign ->
         val layoutSign = if (reverseLayout) -visualSign else visualSign
         if (layoutSign < 0) listState.canScrollBackward else listState.canScrollForward
@@ -99,7 +114,7 @@ fun Modifier.dragSelect(
 )
 
 /**
- * Hold + left/right drag range selection for a horizontal LazyRow (Quick Tab Square Cards).
+ * Hold + left/right drag range selection for a horizontal `LazyRow` (Quick Tab Square Cards).
  */
 fun Modifier.dragSelectRow(
     ds: DragSelect,
@@ -107,12 +122,14 @@ fun Modifier.dragSelectRow(
     ids: () -> List<Int>,
     selection: () -> Set<Int>,
     onSelection: (Set<Int>) -> Unit,
-    reverseLayout: Boolean = false
+    reverseLayout: Boolean = false,
+    enabled: Boolean = true
 ): Modifier = dragSelectCore(
     ds = ds,
     scrollKey = listState,
     axis = DragSelectAxis.HORIZONTAL,
     reverseLayout = reverseLayout,
+    enabled = enabled,
     canScrollDir = { visualSign ->
         val layoutSign = if (reverseLayout) -visualSign else visualSign
         if (layoutSign < 0) listState.canScrollBackward else listState.canScrollForward
@@ -124,7 +141,7 @@ fun Modifier.dragSelectRow(
 )
 
 /**
- * Hold + drag range selection for a 2D LazyVerticalGrid (Tabs Grid), with 2D hit-testing + edge auto-scroll.
+ * Hold + drag range selection for a 2D `LazyVerticalGrid` (Tabs Grid), with 2D hit-testing + edge auto-scroll.
  */
 fun Modifier.dragSelectGrid(
     ds: DragSelect,
@@ -132,12 +149,14 @@ fun Modifier.dragSelectGrid(
     ids: () -> List<Int>,
     selection: () -> Set<Int>,
     onSelection: (Set<Int>) -> Unit,
-    reverseLayout: Boolean = false
+    reverseLayout: Boolean = false,
+    enabled: Boolean = true
 ): Modifier = dragSelectCore(
     ds = ds,
     scrollKey = gridState,
     axis = DragSelectAxis.GRID_2D,
     reverseLayout = reverseLayout,
+    enabled = enabled,
     canScrollDir = { visualSign ->
         val layoutSign = if (reverseLayout) -visualSign else visualSign
         if (layoutSign < 0) gridState.canScrollBackward else gridState.canScrollForward
@@ -153,6 +172,7 @@ private fun Modifier.dragSelectCore(
     scrollKey: Any,
     axis: DragSelectAxis,
     reverseLayout: Boolean,
+    enabled: Boolean,
     canScrollDir: (Int) -> Boolean,
     scrollByPx: suspend (Float) -> Float,
     ids: () -> List<Int>,
@@ -160,6 +180,7 @@ private fun Modifier.dragSelectCore(
     onSelection: (Set<Int>) -> Unit
 ): Modifier = composed {
     val view = LocalView.current
+    val enabledNow by rememberUpdatedState(enabled)
     val idsNow by rememberUpdatedState(ids)
     val selNow by rememberUpdatedState(selection)
     val setNow by rememberUpdatedState(onSelection)
@@ -169,17 +190,33 @@ private fun Modifier.dragSelectCore(
     this
         .onGloballyPositioned { ds.list = it }
         .pointerInput(ds, scrollKey, axis, reverseLayout) {
-            val moveArmPx = 10.dp.toPx()
+            val moveArmPx = 8.dp.toPx()
+            val holdSlopPx = viewConfiguration.touchSlop * 1.15f
+            val holdTimeoutMs = viewConfiguration.longPressTimeoutMillis.coerceIn(280L, 400L)
+            val initialHitPadPx = 6.dp.toPx()
 
-            fun indexAt(order: List<Int>, x: Float, y: Float): Int {
+            /**
+             * Hit-tests the card under `(x, y)` in window coordinates.
+             *  - `strict = true` (initial hold): requires finger to actually be inside a card (with tiny 6dp forgiveness)
+             *    so holding on segmented tabs, section headers, or empty space never hijacks selection.
+             *  - `strict = false` (active drag): smoothly clamps to nearest visible card across gaps & edges.
+             */
+            fun indexAt(order: List<Int>, x: Float, y: Float, strict: Boolean): Int {
                 var nearest = -1
                 var nearestDist = Float.MAX_VALUE
                 for (i in order.indices) {
                     val r = ds.rows[order[i]] ?: continue
                     val left = r[0]; val top = r[1]; val right = r[2]; val bottom = r[3]
+                    if (right <= left || bottom <= top) continue
                     when (axis) {
                         DragSelectAxis.GRID_2D -> {
-                            if (x >= left && x < right && y >= top && y < bottom) return i
+                            if (x >= left && x <= right && y >= top && y <= bottom) return i
+                            if (strict) {
+                                if (x >= left - initialHitPadPx && x <= right + initialHitPadPx &&
+                                    y >= top - initialHitPadPx && y <= bottom + initialHitPadPx
+                                ) return i
+                                continue
+                            }
                             val dx = when {
                                 x < left -> left - x
                                 x > right -> x - right
@@ -194,12 +231,22 @@ private fun Modifier.dragSelectCore(
                             if (d2 < nearestDist) { nearestDist = d2; nearest = i }
                         }
                         DragSelectAxis.HORIZONTAL -> {
-                            if (x >= left && x < right) return i
+                            if (x >= left && x <= right && (!strict || (y >= top - initialHitPadPx && y <= bottom + initialHitPadPx))) return i
+                            if (strict) continue
                             val d = if (x < left) left - x else x - right
                             if (d < nearestDist) { nearestDist = d; nearest = i }
                         }
                         DragSelectAxis.VERTICAL -> {
-                            if (y >= top && y < bottom) return i
+                            if (y >= top && y <= bottom && (!strict || (x >= left - initialHitPadPx && x <= right + initialHitPadPx))) return i
+                            if (strict) {
+                                if (y >= top - initialHitPadPx && y <= bottom + initialHitPadPx &&
+                                    x >= left - initialHitPadPx && x <= right + initialHitPadPx
+                                ) {
+                                    val d = if (y < top) top - y else y - bottom
+                                    if (d < nearestDist) { nearestDist = d; nearest = i }
+                                }
+                                continue
+                            }
                             val d = if (y < top) top - y else y - bottom
                             if (d < nearestDist) { nearestDist = d; nearest = i }
                         }
@@ -210,17 +257,24 @@ private fun Modifier.dragSelectCore(
 
             fun updateRange() {
                 val order = idsNow()
-                val cur = indexAt(order, ds.pointerX, ds.pointerY)
+                val cur = indexAt(order, ds.pointerX, ds.pointerY, strict = false)
                 if (cur < 0 || cur == ds.lastIndex || ds.anchor !in order.indices) return
                 ds.lastIndex = cur
                 Haptics.fire(view, Hx.TICK)
-                val range = order.subList(minOf(ds.anchor, cur), maxOf(ds.anchor, cur) + 1).toSet()
-                setNow(if (ds.adding) ds.base + range else ds.base - range)
+                val lo = minOf(ds.anchor, cur)
+                val hi = maxOf(ds.anchor, cur)
+                val out = HashSet<Int>(ds.base.size + (hi - lo + 1))
+                out.addAll(ds.base)
+                if (ds.adding) {
+                    for (i in lo..hi) out.add(order[i])
+                } else {
+                    for (i in lo..hi) out.remove(order[i])
+                }
+                setNow(out)
             }
 
             /** Returns desired VISUAL scroll velocity in px/sec (negative = up/left, positive = down/right). */
             fun visualEdgeSpeed(): Float {
-                // Never auto-scroll on initial hold before the user actually drags!
                 if (!ds.dragMoved) return 0f
                 val c = ds.list ?: return 0f
                 if (!c.isAttached) return 0f
@@ -228,18 +282,24 @@ private fun Modifier.dragSelectCore(
                     val left = c.localToWindow(Offset.Zero).x
                     val right = c.localToWindow(Offset(c.size.width.toFloat(), 0f)).x
                     val span = (right - left).coerceAtLeast(1f)
-                    val zone = minOf(48.dp.toPx(), span * 0.16f)
+                    val zone = minOf(52.dp.toPx(), span * 0.18f)
                     if (zone <= 1f) return 0f
                     val maxSpeed = 480.dp.toPx()
                     val x = ds.pointerX
+                    val inLead = x < left + zone
+                    val inTrail = x > right - zone
+                    if (!inLead && ds.startedInLeadZone) ds.leftStartLeadZone = true
+                    if (!inTrail && ds.startedInTrailZone) ds.leftStartTrailZone = true
+                    val leadOk = !ds.startedInLeadZone || ds.leftStartLeadZone || (ds.pointerX < ds.startX - moveArmPx)
+                    val trailOk = !ds.startedInTrailZone || ds.leftStartTrailZone || (ds.pointerX > ds.startX + moveArmPx)
                     return when {
-                        x < left + zone && ds.pointerX < ds.startX && canScrollNow(-1) -> {
+                        inLead && leadOk && ds.dragDirX <= 0f && canScrollNow(-1) -> {
                             val t = ((left + zone - x) / zone).coerceIn(0f, 1f)
-                            -maxSpeed * (0.15f + 0.85f * t * t)
+                            -maxSpeed * (0.18f + 0.82f * t * t)
                         }
-                        x > right - zone && ds.pointerX > ds.startX && canScrollNow(+1) -> {
+                        inTrail && trailOk && ds.dragDirX >= 0f && canScrollNow(+1) -> {
                             val t = ((x - (right - zone)) / zone).coerceIn(0f, 1f)
-                            maxSpeed * (0.15f + 0.85f * t * t)
+                            maxSpeed * (0.18f + 0.82f * t * t)
                         }
                         else -> 0f
                     }
@@ -247,18 +307,26 @@ private fun Modifier.dragSelectCore(
                 val top = c.localToWindow(Offset.Zero).y
                 val bottom = c.localToWindow(Offset(0f, c.size.height.toFloat())).y
                 val span = (bottom - top).coerceAtLeast(1f)
-                val zone = minOf(44.dp.toPx(), span * 0.16f)
-                if (zone <= 1f) return 0f
-                val maxSpeed = if (span < 360.dp.toPx()) 340.dp.toPx() else 520.dp.toPx()
+                // Generous edge zones that clear floating top headers (~64-100dp) and bottom docks (~90-120dp)!
+                val topZone = minOf(124.dp.toPx(), span * 0.23f)
+                val bottomZone = minOf(132.dp.toPx(), span * 0.24f)
+                if (topZone <= 1f || bottomZone <= 1f) return 0f
+                val maxSpeed = if (span < 360.dp.toPx()) 380.dp.toPx() else 580.dp.toPx()
                 val y = ds.pointerY
+                val inTop = y < top + topZone
+                val inBottom = y > bottom - bottomZone
+                if (!inTop && ds.startedInLeadZone) ds.leftStartLeadZone = true
+                if (!inBottom && ds.startedInTrailZone) ds.leftStartTrailZone = true
+                val topOk = !ds.startedInLeadZone || ds.leftStartLeadZone || (ds.pointerY < ds.startY - moveArmPx)
+                val botOk = !ds.startedInTrailZone || ds.leftStartTrailZone || (ds.pointerY > ds.startY + moveArmPx)
                 return when {
-                    y < top + zone && ds.pointerY < ds.startY && canScrollNow(-1) -> {
-                        val t = ((top + zone - y) / zone).coerceIn(0f, 1f)
-                        -maxSpeed * (0.15f + 0.85f * t * t)
+                    inTop && topOk && ds.dragDirY <= 0f && canScrollNow(-1) -> {
+                        val t = ((top + topZone - y) / topZone).coerceIn(0f, 1f)
+                        -maxSpeed * (0.18f + 0.82f * t * t)
                     }
-                    y > bottom - zone && ds.pointerY > ds.startY && canScrollNow(+1) -> {
-                        val t = ((y - (bottom - zone)) / zone).coerceIn(0f, 1f)
-                        maxSpeed * (0.15f + 0.85f * t * t)
+                    inBottom && botOk && ds.dragDirY >= 0f && canScrollNow(+1) -> {
+                        val t = ((y - (bottom - bottomZone)) / bottomZone).coerceIn(0f, 1f)
+                        maxSpeed * (0.18f + 0.82f * t * t)
                     }
                     else -> 0f
                 }
@@ -280,7 +348,6 @@ private fun Modifier.dragSelectCore(
                                     scrolling = true
                                     Haptics.fire(view, Hx.THRESHOLD)
                                 }
-                                // Invert layout delta when reverseLayout = true so scroll ALWAYS follows finger!
                                 val layoutDelta = if (reverseLayout) -v * dt else v * dt
                                 scrollNow(layoutDelta)
                                 updateRange()
@@ -292,20 +359,68 @@ private fun Modifier.dragSelectCore(
                 }
 
                 awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val held = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                    // Observe raw down on Initial pass (never breaks when child tapOrHold consumes down in Main!)
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (!enabledNow) return@awaitEachGesture
+                    val c0 = ds.list
+                    if (c0 == null || !c0.isAttached) return@awaitEachGesture
+                    val initialOrder = idsNow()
+                    if (initialOrder.isEmpty()) return@awaitEachGesture
+                    val downWin = c0.localToWindow(down.position)
+                    if (indexAt(initialOrder, downWin.x, downWin.y, strict = true) < 0) return@awaitEachGesture
+
+                    // Wait for hold timeout while watching Initial pass; abort immediately on lift, multi-touch, or scroll/swipe slop.
+                    val startMs = down.uptimeMillis
+                    var lastLocalPos = down.position
+                    var holdFired = false
+                    while (true) {
+                        val elapsed = android.os.SystemClock.uptimeMillis() - startMs
+                        val rem = (holdTimeoutMs - elapsed).coerceAtLeast(1L)
+                        val ev = withTimeoutOrNull(rem) { awaitPointerEvent(PointerEventPass.Initial) }
+                        if (ev == null) {
+                            holdFired = true
+                            break
+                        }
+                        if (ev.changes.count { it.pressed } > 1) return@awaitEachGesture
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                        if (!ch.pressed) return@awaitEachGesture
+                        lastLocalPos = ch.position
+                        val dist = hypot(ch.position.x - down.position.x, ch.position.y - down.position.y)
+                        if (dist > holdSlopPx) return@awaitEachGesture
+                    }
+                    if (!holdFired || !enabledNow) return@awaitEachGesture
+
                     val c = ds.list
                     if (c == null || !c.isAttached) return@awaitEachGesture
                     val order = idsNow()
-                    val winPos = c.localToWindow(held.position)
+                    val winPos = c.localToWindow(lastLocalPos)
+                    val first = indexAt(order, winPos.x, winPos.y, strict = true)
+                    if (first < 0) return@awaitEachGesture
+
                     ds.startX = winPos.x
                     ds.startY = winPos.y
                     ds.pointerX = winPos.x
                     ds.pointerY = winPos.y
+                    ds.prevPointerX = winPos.x
+                    ds.prevPointerY = winPos.y
+                    ds.dragDirX = 0f
+                    ds.dragDirY = 0f
                     ds.dragMoved = false
-                    val first = indexAt(order, ds.pointerX, ds.pointerY)
-                    if (first < 0) return@awaitEachGesture
-
+                    ds.leftStartLeadZone = false
+                    ds.leftStartTrailZone = false
+                    if (axis == DragSelectAxis.HORIZONTAL) {
+                        val left = c.localToWindow(Offset.Zero).x
+                        val right = c.localToWindow(Offset(c.size.width.toFloat(), 0f)).x
+                        val zone = minOf(52.dp.toPx(), (right - left).coerceAtLeast(1f) * 0.18f)
+                        ds.startedInLeadZone = winPos.x < left + zone
+                        ds.startedInTrailZone = winPos.x > right - zone
+                    } else {
+                        val top = c.localToWindow(Offset.Zero).y
+                        val bottom = c.localToWindow(Offset(0f, c.size.height.toFloat())).y
+                        val span = (bottom - top).coerceAtLeast(1f)
+                        ds.startedInLeadZone = winPos.y < top + minOf(124.dp.toPx(), span * 0.23f)
+                        ds.startedInTrailZone = winPos.y > bottom - minOf(132.dp.toPx(), span * 0.24f)
+                    }
                     ds.anchor = first
                     ds.lastIndex = first
                     ds.base = selNow()
@@ -318,9 +433,18 @@ private fun Modifier.dragSelectCore(
                         while (true) {
                             val ev = awaitPointerEvent(PointerEventPass.Initial)
                             val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            // Consume on Initial so LazyColumn scroll, SwipeActionRow, and tapOrHold NEVER steal drag or fire onTap!
                             ch.consume()
                             if (!ch.pressed) break
-                            val p = c.localToWindow(ch.position)
+                            val curCoords = ds.list
+                            if (curCoords == null || !curCoords.isAttached) break
+                            val p = curCoords.localToWindow(ch.position)
+                            val dy = p.y - ds.prevPointerY
+                            val dx = p.x - ds.prevPointerX
+                            if (abs(dy) >= 1.5f) ds.dragDirY = dy
+                            if (abs(dx) >= 1.5f) ds.dragDirX = dx
+                            ds.prevPointerX = p.x
+                            ds.prevPointerY = p.y
                             ds.pointerX = p.x
                             ds.pointerY = p.y
                             if (!ds.dragMoved) {
@@ -337,6 +461,8 @@ private fun Modifier.dragSelectCore(
                     } finally {
                         ds.active = false
                         ds.dragMoved = false
+                        ds.dragDirX = 0f
+                        ds.dragDirY = 0f
                         ds.anchor = -1
                         ds.lastIndex = -1
                     }

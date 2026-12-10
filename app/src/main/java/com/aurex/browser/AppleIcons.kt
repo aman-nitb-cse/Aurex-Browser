@@ -1,6 +1,7 @@
 package com.aurex.browser
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -22,15 +23,20 @@ private fun rr(x: Float, y: Float, w: Float, h: Float, r: Float) =
         "h${-(w - 2 * r)} a$r,$r 0 0 1 ${-r},${-r} v${-(h - 2 * r)} a$r,$r 0 0 1 $r,${-r}z"
 
 private class IconB(val b: ImageVector.Builder) {
-    fun s(vararg d: String) = d.forEach {
+    fun s(vararg d: String, alpha: Float = 1f, width: Float = 2.05f) = d.forEach {
         b.addPath(
             PathParser().parsePathString(it).toNodes(),
-            stroke = SolidColor(Color.Black), strokeLineWidth = 2.05f,
+            stroke = SolidColor(Color.Black), strokeAlpha = alpha, strokeLineWidth = width,
             strokeLineCap = StrokeCap.Round, strokeLineJoin = StrokeJoin.Round
         )
     }
-    fun f(vararg d: String) = d.forEach {
-        b.addPath(PathParser().parsePathString(it).toNodes(), fill = SolidColor(Color.Black))
+    fun f(vararg d: String, alpha: Float = 1f, evenOdd: Boolean = false) = d.forEach {
+        b.addPath(
+            PathParser().parsePathString(it).toNodes(),
+            pathFillType = if (evenOdd) PathFillType.EvenOdd else PathFillType.NonZero,
+            fill = SolidColor(Color.Black),
+            fillAlpha = alpha
+        )
     }
 }
 
@@ -106,13 +112,23 @@ object AppleIcons {
     }
     val Language = icon("Globe") { s(circ(12f, 12f, 9f), "M3 12h18", "M12 3c3 3 3 15 0 18-3-3-3-15 0-18z") }
     val Home = icon("House") { s("M4 11l8-7 8 7", "M6 9.5V20h12V9.5", "M10 20v-5.5h4V20") }
-    /** Rotation toggle, shown while the screen is LANDSCAPE: upright phone + arrow = "tap to go portrait". */
+    /** Rotation toggle, shown while the screen is LANDSCAPE: dimmed horizontal phone -> clockwise arrow -> solid upright phone with camera dot. */
     val RotateToPortrait = icon("RotatePortrait") {
-        s(rr(8.5f, 10.5f, 7f, 11f, 2.2f), "M11.1 19.1h1.8", "M6 9A6.8 6.8 0 0 1 18.2 7", "M18.9 3.7L18.2 7l-3.3-.7")
+        // Dimmed landscape outline (lower-left, cleanly broken around the solid upright phone)
+        s("M11.0 13.5H6.3a2 2 0 0 0-2 2v2.5a2 2 0 0 0 2 2h6.7a2 2 0 0 0 2-2v-0.6", alpha = 0.50f, width = 1.9f)
+        // Crisp white clockwise curved arrow (upper-left)
+        s("M6.2 10.8A4.6 4.6 0 0 1 10.2 6.4", "M8.3 4.7L10.4 6.4L8.5 8.5", alpha = 1f, width = 1.9f)
+        // Solid white upright phone (upper-right) with circular dot cutout at top center
+        f(rr(12.8f, 4.0f, 6.9f, 11.0f, 2.1f) + " " + circ(16.25f, 6.2f, 0.95f), evenOdd = true)
     }
-    /** Rotation toggle, shown while the screen is PORTRAIT: sideways phone + arrow = "tap to go landscape". */
+    /** Rotation toggle, shown while the screen is PORTRAIT: dimmed upright phone -> clockwise arrow -> solid horizontal phone with camera dot. */
     val RotateToLandscape = icon("RotateLandscape") {
-        s(rr(6f, 12.5f, 11f, 7f, 2.2f), "M15.1 15.1v1.8", "M18 9A6.8 6.8 0 0 0 5.8 7", "M5.1 3.7L5.8 7l3.3-.7")
+        // Dimmed portrait outline (upper-left, cleanly broken around the solid horizontal phone)
+        s("M7.4 15.0H6.0a2 2 0 0 1-2-2V6.3a2 2 0 0 1 2-2h2.5a2 2 0 0 1 2 2v4.9", alpha = 0.50f, width = 1.9f)
+        // Crisp white clockwise curved arrow (upper-right)
+        s("M13.2 6.2A4.6 4.6 0 0 1 17.6 10.2", "M15.5 8.5L17.6 10.4L19.3 8.3", alpha = 1f, width = 1.9f)
+        // Solid white horizontal phone (lower-right) with circular dot cutout on left center
+        f(rr(9.0f, 12.8f, 11.0f, 6.9f, 2.1f) + " " + circ(11.2f, 16.25f, 0.95f), evenOdd = true)
     }
     val Repeat = icon("Repeat") { s("M17 3.5l3 3-3 3", "M4 11V9.5a3 3 0 0 1 3-3h13", "M7 20.5l-3-3 3-3", "M20 13v1.5a3 3 0 0 1-3 3H4") }
     val Lock = icon("Lock") { s(rr(5f, 10.5f, 14f, 10f, 2.5f), "M8 10.5V8a4 4 0 0 1 8 0v2.5") }
@@ -174,6 +190,10 @@ object AppleIcons {
     val AutoScroll = icon("AutoScroll") { s("M7 6l5 5 5-5", "M7 12.5l5 5 5-5") }
     /** Picture mode "Crop": the crop symbol. */
     val Crop = icon("Crop") { s("M6 2.5v13.5a2 2 0 0 0 2 2h13.5", "M18 21.5V8a2 2 0 0 0-2-2H2.5") }
+    /** Picture mode "Fill": screen frame with outward stretch arrows edge-to-edge. */
+    val FillScreen = icon("FillScreen") {
+        s(rr(2.5f, 5f, 19f, 14f, 3f), "M6 12h12", "M8.5 9.5L6 12l2.5 2.5", "M15.5 9.5L18 12l-2.5 2.5", width = 1.95f)
+    }
     val Android = icon("Package") { s("M12 3l8 4.5v9L12 21l-8-4.5v-9z", "M4 7.5l8 4.5 8-4.5", "M12 12v9") }
 
     // File-type glyphs (used by the iOS-style file tiles)
@@ -181,6 +201,7 @@ object AppleIcons {
     val Doc = icon("Doc") { s("M6.5 3.5h7l4.5 4.5v11a1.5 1.5 0 0 1-1.5 1.5h-10A1.5 1.5 0 0 1 5 19V5a1.5 1.5 0 0 1 1.5-1.5z", "M13.5 3.5V8H18") }
     val Sheet = icon("Sheet") { s(rr(4f, 4f, 16f, 16f, 2.5f), "M4 9.3h16M4 14.7h16M10 4v16") }
     val Slides = icon("Slides") { s(rr(3f, 4f, 18f, 12f, 2.2f), "M12 16v4M8.5 20h7", "M8 13v-2.5M12 13V8M16 13v-4") }
+    val Present = icon("Present") { s(rr(3f, 4f, 18f, 12.5f, 2.2f), "M12 16.5v3.5M8.5 20h7"); f("M10.2 7.8v4.9a.45.45 0 0 0 .68.38l4.1-2.45a.45.45 0 0 0 0-.76l-4.1-2.45a.45.45 0 0 0-.68.38z") }
     val Archive = icon("Archive") { s(rr(4f, 3.5f, 16f, 17f, 2.5f), "M12 3.5v8", "M10 6.5h4M10 9h4"); f(rr(10f, 12.5f, 4f, 4.5f, 1.2f)) }
     val Code = icon("Code") { s("M8.5 7.5L4 12l4.5 4.5", "M15.5 7.5L20 12l-4.5 4.5", "M13.2 5.5l-2.4 13") }
     val Book = icon("Book") { s("M12 6.5C10 5 7 4.5 4.5 5v13c2.5-.5 5.5 0 7.5 1.5 2-1.5 5-2 7.5-1.5V5C17 4.5 14 5 12 6.5z", "M12 6.5v13") }
@@ -208,5 +229,17 @@ object AppleIcons {
     }
     val FavoriteBorder = icon("FavoriteBorder") {
         s("M12 20.1l-1.2-1.1C5.6 14.4 2.8 11.8 2.8 8.5 2.8 5.9 4.9 3.8 7.5 3.8c1.7 0 3.3.9 4.5 2.2 1.2-1.3 2.8-2.2 4.5-2.2 2.6 0 4.7 2.1 4.7 4.7 0 3.3-2.8 5.9-8 10.5L12 20.1z")
+    }
+    /** Diagonal up-left insert arrow (↖) used on Chrome-style search suggestions. */
+    val ArrowUpLeft = icon("ArrowUpLeft") {
+        s("M17 17L7 7", "M7 15V7h8")
+    }
+    /** Self-explanatory "Open in browser" symbol: rounded window with diagonal arrow breaking out top-right. */
+    val OpenInBrowser = icon("OpenInBrowser") {
+        s(
+            "M11.5 5H6.5a2.5 2.5 0 0 0-2.5 2.5v10a2.5 2.5 0 0 0 2.5 2.5h10a2.5 2.5 0 0 0 2.5-2.5v-5",
+            "M14.5 4.5h5v5",
+            "M11.5 12.5L19.5 4.5"
+        )
     }
 }

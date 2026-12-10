@@ -1435,3 +1435,27 @@ Auto-detects dark sites and darkens light pages
 Image copied
 Could not copy image
 Embedded image
+No captions available for this video
+Couldn't load captions
+Couldn't load captions for this track
+Copied
+Left/right for tabs · Swipe up for all tabs
+Rename tab
+Duplicate tab
+Custom tab name
+Tab renamed
+Tab name reset
+Tab duplicated
+Nothing to share on Start page
+Online watch history
+Clear online watch history
+Online watch history cleared
+Online
+Play stream
+Copy video link
+Removed from Continue watching
+Cache & RAM optimized
+Show All
+Loading stream…
+Browser
+Removed from search history

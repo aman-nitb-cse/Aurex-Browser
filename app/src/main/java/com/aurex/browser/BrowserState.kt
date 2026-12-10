@@ -50,12 +50,26 @@ import kotlin.math.abs
 
 // Compiled once; building a Regex on every call is wasted work on hot paths.
 private val YT_VIDEO_ID_RE = Regex("""(?:[?&]v=|youtu\.be/|/shorts/|/live/)([A-Za-z0-9_-]{11})""")
+private val VERTICAL_FEED_URL_RE = Regex(
+    """^https?://(?:[a-z0-9-]+\.)*(?:(?:youtube(?:-nocookie)?\.com/shorts(?:/|\?|#|$))|(?:instagram\.com/(?:reels?|stories)(?:/|\?|#|$))|(?:facebook\.com/(?:reels?|stories)(?:/|\?|#|$))|(?:tiktok\.com(?:/|\?|#|$))|(?:(?:story\.)?snapchat\.com/(?:spotlight|stories|s/)))""",
+    RegexOption.IGNORE_CASE
+)
+
+private fun isVerticalSwipeFeedUrl(url: String?): Boolean =
+    !url.isNullOrBlank() && VERTICAL_FEED_URL_RE.containsMatchIn(url)
 private val IPV4_HOST_RE = Regex("""^(\d{1,3}\.){3}\d{1,3}(:\d+)?(/.*)?$""")
 
 // ── Models ───────────────────────────────────────────────────────────────────
 
 class Tab(val id: Int, val incognito: Boolean) {
     var title by mutableStateOf(if (incognito) "Private tab" else "New tab")
+    /** Optional user-defined tab label set via 3-dot -> Rename tab (blank = use live page title). */
+    var customTitle by mutableStateOf("")
+    val displayTitle: String
+        get() = customTitle.ifBlank {
+            if (isHome) (if (incognito) "Private tab" else "New tab")
+            else title.ifBlank { url }
+        }
     var url by mutableStateOf("")
     var progress by mutableFloatStateOf(1f)
     var canBack by mutableStateOf(false)
@@ -113,6 +127,18 @@ class Tab(val id: Int, val incognito: Boolean) {
     var loadedDesktop: Boolean? = null
     /** Which dark-website state this tab's current page was loaded in (null = Start Page / not yet loaded). */
     var loadedDarkWeb: Boolean? = null
+    /** Transient in-memory overrides for Private tabs only (never written to SharedPreferences). */
+    var privateDesktopOverride by mutableStateOf<Boolean?>(null)
+    var privateDarkOverride by mutableStateOf<Boolean?>(null)
+    /** Monotonically incremented on EVERY top-level navigation so stale async video snapshots can NEVER taint a new page! */
+    var navGen: Long = 0L
+    /** One-shot auto-seek + auto-play environment used when resuming a video from Continue Watching in Browser. */
+    var pendingResumeVideoMs: Long = -1L
+    var pendingResumeSpeed: Float = 1f
+    var pendingResumeFullscreen: Boolean = true
+    var pendingResumeDesktop: Boolean? = null
+    var pendingResumeGen: Long = 0L
+    var pendingResumeUntilMs: Long = 0L
     /** Confirmed HLS playlists detected via `#EXTM3U` response inspection (even when disguised without `.m3u8`). */
     val hlsUrls = mutableSetOf<String>()
     /** Confirmed multi-variant `#EXT-X-STREAM-INF` master playlists (always outrank single chunks & trailers). */
@@ -121,6 +147,15 @@ class Tab(val id: Int, val incognito: Boolean) {
     val hlsDuration = HashMap<String, Int>()
     /** Monotonic detection sequence so the latest played episode wins on SPA streaming sites. */
     val hlsOrder = HashMap<String, Int>()
+    /** Live-captured `#EXTM3U` playlist text (handles disguised extensions, one-time tokens & decrypted blob: HLS). */
+    val hlsText = LinkedHashMap<String, String>()
+    /** Incremented whenever an HLS master/media playlist or inline `#EXTM3U` arrives so InlinePlayer updates qualities immediately. */
+    var hlsCatalogVersion by mutableIntStateOf(0)
+    /** Network-sniffed subtitle / caption URLs (`.vtt`, `.srt`, `/api/timedtext`) -> referer. */
+    val subUrls = LinkedHashMap<String, String>()
+    /** Live-intercepted YouTube timedtext payloads (`baseLang|isAuto` -> raw json3/vtt/xml) with valid PO token. */
+    val ytSubPayloads = LinkedHashMap<String, String>()
+    var ytSubVersion by mutableIntStateOf(0)
     var hlsSeq: Int = 0
     /** Uptime-ms of the last real finger touch on this WebView (keeps legitimate 302/JS app launches working). */
     var lastUserTouchAt: Long = 0L
@@ -232,14 +267,14 @@ val TAB_GROUP_COLORS = listOf(
 
 val TAB_GROUP_ICONS = listOf("folder", "work", "star", "video", "code", "book", "news", "search")
 
-data class Bookmark(val url: String, val title: String, val time: Long)
+data class Bookmark(val url: String, val title: String, val time: Long, val folder: String = "")
 private val historyEntryIdSeq = java.util.concurrent.atomic.AtomicInteger(1)
 data class HistoryEntry(val url: String, val title: String, val time: Long) {
     val id: Int = historyEntryIdSeq.getAndIncrement()
 }
 data class ScreenshotData(val bitmap: Bitmap, val fullPage: Boolean, val title: String, val screens: Float = 1f)
 data class HomeShortcutPrompt(val url: String, val defaultLabel: String, val favicon: Bitmap?)
-data class Snack(val id: Long, val text: String)
+data class Snack(val id: Long, val text: String, val actionLabel: String? = null, val onAction: (() -> Unit)? = null)
 data class JsDialogState(
     val title: String,
     val message: String,
@@ -446,18 +481,37 @@ return !!(v.muted||v.volume<0.01||(isFinite(ad)&&ad>0&&ad<3.5));
 }
 if(v.tagName!=='VIDEO')return true;
 var mp=document.getElementById('movie_player')||document.getElementById('shorts-player');
-if(mp&&mp.contains&&mp.contains(v))return false;
-if((v.videoWidth>0&&v.videoWidth<140)||(v.videoHeight>0&&v.videoHeight<140))return true;
+if(mp&&mp.contains&&mp.contains(v)){
+if(mp.classList&&(mp.classList.contains('ad-showing')||mp.classList.contains('ad-interrupting')))return true;
+return false;
+}
+if(v.closest&&v.closest('ytm-video-preview-renderer,ytd-video-preview,#inline-preview-player,.ytm-inline-preview-player,.vjs-ad-playing,.jw-flag-ads,.ima-ad-container,[class*="ad-container" i],[class*="ad-slot" i]'))return true;
+if((v.videoWidth>0&&v.videoWidth<200)||(v.videoHeight>0&&v.videoHeight<140))return true;
 var dur=v.duration;
-if(isFinite(dur)&&dur>0&&dur<3.0)return true;
-if(v.getAttribute('aria-hidden')==='true'||v.getAttribute('role')==='presentation')return true;
+if(isFinite(dur)&&dur>0&&dur<5.0)return true;
+var rl=(v.getAttribute('role')||'').toLowerCase();
+if(v.getAttribute('aria-hidden')==='true'||rl==='presentation'||rl==='img')return true;
 var src=(v.currentSrc||v.getAttribute('src')||'').toLowerCase();
-if(src&&(src.indexOf('tenor.com')>=0||src.indexOf('giphy.com')>=0||src.indexOf('twimg.com/tweet_video')>=0||src.indexOf('.gif')>=0))return true;
+if(src&&/(tenor\.com|giphy\.com|twimg\.com\/tweet_video|lottiefiles\.com|lordicon\.com|doubleclick\.net|googlesyndication\.com|imasdk\.googleapis\.com|\.(?:gif|gifv|apng)(?:[?#]|$))/.test(src))return true;
+var inRealP=!!(v.controls||(v.closest&&v.closest('.html5-video-player,.jwplayer,.video-js,.plyr,.artplayer-app,.dplayer,.xgplayer,.shaka-video-container,.clappr-player,[data-plyr],.vjs-tech')));
 var silent=!!(v.muted||v.volume<0.01);
-var noAudio=(typeof v.webkitAudioDecodedByteCount==='number'&&v.currentTime>1.0&&v.webkitAudioDecodedByteCount===0);
-if(v.loop&&!v.controls&&(silent||noAudio)&&(isFinite(dur)&&dur>0&&dur<=15))return true;
-if(v.autoplay&&silent&&!v.controls&&(v.loop||(isFinite(dur)&&dur>0&&dur<=12)))return true;
-if(!(window.__lqPipOn&&v.hasAttribute&&v.hasAttribute('data-lq-pip'))&&(silent||noAudio)){
+var noAudio=(typeof v.webkitAudioDecodedByteCount==='number'&&v.currentTime>1.2&&v.webkitAudioDecodedByteCount===0);
+var cid='';
+try{var pe=v.parentElement,gp=pe&&pe.parentElement;cid=((typeof v.className==='string'?v.className:'')+' '+(v.id||'')+' '+(pe&&typeof pe.className==='string'?pe.className:'')+' '+(gp&&typeof gp.className==='string'?gp.className:'')).toLowerCase();}catch(ec){}
+if(/(?:^|[\s_-])(ad-video|preroll|midroll|sponsor-video)(?:$|[\s_-])/.test(cid))return true;
+if(!inRealP&&(silent||noAudio)){
+var isBgCover=false;
+try{var cs=getComputedStyle(v);isBgCover=(cs.objectFit==='cover'&&(cs.position==='fixed'||cs.position==='absolute'||parseInt(cs.zIndex,10)<0||cs.pointerEvents==='none'));}catch(ecs){}
+if(v.loop&&isBgCover)return true;
+if(v.loop&&(!isFinite(dur)||dur<=60))return true;
+if(isBgCover&&(!isFinite(dur)||dur<=45))return true;
+if(/(?:^|[\s_-])(hero|banner|background|bg-?vid|ambient|decorative|showcase|promo|feature-vid|gif|sticker|emoji|avatar|hover|preview|thumb|thumbnail|teaser|spinner|loader)(?:$|[\s_-])/.test(cid)&&(!isFinite(dur)||dur<=60))return true;
+if(v.closest&&v.closest('a[href],button,header,nav')&&(!isFinite(dur)||dur<=45))return true;
+}
+if(isFinite(dur)&&dur>=30&&(!v.videoWidth||(v.videoWidth>=200&&v.videoHeight>=140)))return false;
+if(src&&/(?:\/|[-_])(?:bg-?vid|ambient|decorative|spinner|loader|sticker|emoji|hover-?preview)(?:\/|[-_.]|$)/.test(src))return true;
+if(v.autoplay&&(silent||noAudio)&&!inRealP&&(v.loop||(isFinite(dur)&&dur>0&&dur<=20)))return true;
+if(!(window.__lqPipOn&&v.hasAttribute&&v.hasAttribute('data-lq-pip'))&&(silent||noAudio)&&(!isFinite(dur)||dur<20)&&v.videoWidth<360){
 try{if(getComputedStyle(v).pointerEvents==='none')return true;}catch(e){}
 }
 return false;
@@ -674,7 +728,9 @@ try{
     var b=window.AurexMedia;
     if(!b||!b.ptrGuard)return;
     var blk=false;
-    if(ev.touches&&ev.touches.length>1){blk=true;}
+    var locP=(location.pathname||'').toLowerCase(),locH=(location.hostname||'').toLowerCase();
+    if(locP.indexOf('/shorts')===0||locP.indexOf('/reel')===0||locP.indexOf('/stories')===0||locH.indexOf('tiktok.com')>=0){blk=true;}
+    if(!blk&&ev.touches&&ev.touches.length>1){blk=true;}
     if(!blk&&window.visualViewport&&window.visualViewport.scale>1.04){blk=true;}
     if(!blk){
      var se=document.scrollingElement||document.documentElement;
@@ -688,10 +744,11 @@ try{
      var el=ev.target;
      if(el&&el.nodeType===3)el=el.parentElement;
      var steps=0;
-     while(el&&el.nodeType===1&&steps<8){
+     while(el&&el.nodeType===1&&steps<18){
       steps++;
       var tn=el.tagName;
-      if(tn==='CANVAS'||tn==='TEXTAREA'||el.isContentEditable){blk=true;break;}
+      if(tn==='CANVAS'||tn==='TEXTAREA'||el.isContentEditable||tn==='YTM-REEL-VIDEO-RENDERER'||tn==='YTD-REEL-VIDEO-RENDERER'||tn==='YTM-SHORTS-PAGE'||tn==='REEL-VIDEO-IN-SEQUENCE'||tn==='REEL-VIDEO-IN-SEQUENCE-NEW'){blk=true;break;}
+      if(el.id==='shorts-container'||el.id==='shorts-player'){blk=true;break;}
       if(tn==='INPUT'&&el.type==='range'){blk=true;break;}
       var role=el.getAttribute&&el.getAttribute('role');
       if(role==='slider'||role==='dialog'||(el.getAttribute&&el.getAttribute('aria-modal')==='true')){blk=true;break;}
@@ -704,6 +761,8 @@ try{
         if(ob==='none'||ob==='contain'){blk=true;break;}
         var ta=cs.touchAction||'';
         if(ta==='none'||ta==='pan-x'||ta==='pinch-zoom'){blk=true;break;}
+        var sst=cs.scrollSnapType||'';
+        if(sst&&(sst.indexOf('y')>=0||sst.indexOf('both')>=0||sst.indexOf('block')>=0)){blk=true;break;}
        }
       }else{
        var cs2=getComputedStyle(el);
@@ -716,6 +775,15 @@ try{
      }
     }
     b.ptrGuard(!!blk);
+    // Speculative link-tap DNS prewarm (~80-150ms BEFORE click navigates -> hides DNS lookup inside finger tap!)
+    if(b.prewarmHost){
+     var aEl=ev.target;
+     if(aEl&&aEl.nodeType===3)aEl=aEl.parentElement;
+     var lnk=aEl&&aEl.closest?aEl.closest('a[href]'):null;
+     if(lnk&&lnk.hostname&&lnk.hostname!==location.hostname&&(lnk.protocol==='https:'||lnk.protocol==='http:')){
+      b.prewarmHost(lnk.hostname);
+     }
+    }
    }catch(e){}
   },{capture:true,passive:true});
  }
@@ -777,11 +845,59 @@ private const val HANDS_OFF_FRAME_JS = """(function(){
 private const val SRC_JS = """(function(){
 if(window.__aurexSrc)return;window.__aurexSrc=1;
 var seen={},hlsSeen={};
+var FONT_SKIP_RE=/\.(?:woff2?|ttf|otf|eot|wasm)(?:[?#]|${'$'})/i;
 function abs(u){try{return new URL(u,document.baseURI).href;}catch(e){return String(u);}}
 function frameUrl(){var h=location.href||'';return h.indexOf('http')===0?h:(document.referrer||'');}
+var MANIFEST_HINT_RE=/(?:m3u8|mpd|playlist|master|manifest|chunklist|index\.(?:txt|m3u|php|json))/i;
 function isSeg(u){
  var p=String(u||'').toLowerCase().split('#')[0].split('?')[0];
- return /\.(ts|m4s|cmfv|cmfa)${'$'}/.test(p);
+ return /\.(ts|m4s|cmfv|cmfa|mp4|m4v|webm|mkv|aac|mp3|ogg|bin|key|webp|avif|gif|ico|svg)${'$'}/.test(p);
+}
+function isRangeReq(inp,init){
+ try{
+  var h=(init&&init.headers)||(inp&&typeof inp==='object'&&inp.headers);
+  if(!h)return false;
+  if(typeof h.get==='function')return !!h.get('range');
+  for(var k in h){if(String(k).toLowerCase()==='range')return true;}
+ }catch(e){}
+ return false;
+}
+function peekManifest(resp,fu){
+ try{
+  var body=resp&&resp.body;
+  if(!body||typeof body.getReader!=='function')return;
+  var rd=body.getReader();
+  var chunks=[],total=0,checked=false;
+  function pump(){
+   rd.read().then(function(st){
+    try{
+     if(!st||st.done){
+      if(checked&&total>=7){
+       var merged=new Uint8Array(total),off=0;
+       for(var i=0;i<chunks.length;i++){merged.set(chunks[i],off);off+=chunks[i].length;}
+       var txt=decodeBuf(merged.buffer);
+       if(txt)inspectText(fu,txt);
+      }
+      return;
+     }
+     var v=st.value;
+     if(!v||!v.byteLength){pump();return;}
+     if(!checked){
+      checked=true;
+      if(!looksLikeTextManifestBuf(v.buffer.slice(v.byteOffset,v.byteOffset+Math.min(v.byteLength,96)))){
+       try{rd.cancel();}catch(ec){}
+       return;
+      }
+     }
+     total+=v.byteLength;
+     if(total>393216){try{rd.cancel();}catch(ec2){}return;}
+     chunks.push(v);
+     pump();
+    }catch(e){try{rd.cancel();}catch(ec3){}}
+   }).catch(function(){});
+  }
+  pump();
+ }catch(e){}
 }
 function send(u){
  try{
@@ -792,17 +908,36 @@ function send(u){
   if(M&&M.src)M.src(u,frameUrl());
  }catch(e){}
 }
-function sendHls(u,master,dur){
+function sendHls(u,master,dur,rawText){
  try{
-  if(!u)return;u=abs(u);
-  if(u.indexOf('http')!==0)return;
+  if(!u)return;
+  var isBlob=String(u).indexOf('blob:')===0;
+  if(!isBlob)u=abs(u);
+  if(!isBlob&&u.indexOf('http')!==0)return;
   var d=Math.max(0,Math.round(dur||0));
-  var k=u+'|'+(master?'1':'0')+'|'+(d>0?1:0);
+  var k=u+'|'+(master?'1':'0')+'|'+(d>0?1:0)+'|'+(rawText?1:0);
   if(hlsSeen[k])return;
   hlsSeen[k]=1;
   var M=window.AurexMedia;
-  if(M&&M.hls)M.hls(u,frameUrl(),!!master,d);
-  else if(M&&M.src)M.src(u,frameUrl());
+  if(rawText&&rawText.length<=450000&&M&&M.hlsText)M.hlsText(u,frameUrl(),!!master,d,rawText);
+  else if(!isBlob&&M&&M.hls)M.hls(u,frameUrl(),!!master,d);
+  else if(!isBlob&&M&&M.src)M.src(u,frameUrl());
+ }catch(e){}
+}
+function captureYtSub(u,txt){
+ try{
+  if(!u||u.indexOf('/api/timedtext')<0)return;
+  var pm=u.match(/[?&]pot=([^&]+)/);
+  if(pm&&pm[1])window.__axYtPot=pm[1];
+  if(!txt||txt.length<20)return;
+  var lm=u.match(/[?&]tlang=([^&]+)/)||u.match(/[?&]lang=([^&]+)/);
+  var lang=lm?decodeURIComponent(lm[1]).toLowerCase():'';
+  var isA=/[?&]kind=asr\b/i.test(u)?1:0;
+  var k=(lang.replace('_','-').split('-')[0]||'und')+'|'+isA;
+  window.__axYtSubCache=window.__axYtSubCache||{};
+  window.__axYtSubCache[k]=txt;
+  var M=window.AurexMedia;
+  if(M&&M.ytSub)M.ytSub(u,txt);
  }catch(e){}
 }
 function hlsDur(txt){
@@ -810,20 +945,53 @@ function hlsDur(txt){
  while((m=re.exec(txt))!==null){var v=parseFloat(m[1]);if(isFinite(v)&&v>0)sum+=v;}
  return Math.round(sum);
 }
+function extractJsonStreams(txt){
+ try{
+  if(!txt||txt.length<16||txt.length>200000)return;
+  var c0=txt.charAt(0);
+  if(c0!=='{'&&c0!=='[')return;
+  var clean=txt.replace(/\\\//g,'/');
+  var re=/https?:\/\/[^\s"'<>\\]+\.(?:m3u8|mpd|mp4|m4v|webm)(?:[^\s"'<>\\]*)?/gi;
+  var m,found=0;
+  while((m=re.exec(clean))!==null&&found<4){
+   var hit=m[0];
+   if(!hit||isSeg(hit))continue;
+   if(/\.m3u8(?:[?#]|${'$'})/i.test(hit))sendHls(hit,false,0,'');
+   else send(hit);
+   found++;
+  }
+ }catch(e){}
+}
 function inspectText(u,txt){
  if(!txt||txt.length<7)return;
  var head=txt.slice(0,512).replace(/^[\uFEFF\s]+/,'');
  if(head.indexOf('#EXTM3U')===0){
   var master=txt.indexOf('#EXT-X-STREAM-INF')>=0;
   var dur=master?0:hlsDur(txt);
-  sendHls(u,master,dur);
- }else if(head.indexOf('<MPD')>=0&&txt.indexOf('</MPD>')>=0){
+  if(master||txt.indexOf('#EXTINF:')>=0||txt.indexOf('#EXT-X-TARGETDURATION')>=0){
+   sendHls(u,master,dur,txt);
+  }
+ }else if(head.indexOf('<MPD')===0&&txt.indexOf('</MPD>')>=0){
   send(u);
+ }else if(head.charAt(0)==='{'||head.charAt(0)==='['){
+  extractJsonStreams(head.length===txt.length?head:txt);
  }
+}
+function looksLikeTextManifestBuf(ab){
+ try{
+  if(!ab||ab.byteLength<7||ab.byteLength>384000)return false;
+  var u8=new Uint8Array(ab),i=0,lim=Math.min(u8.length,64);
+  if(u8.length>=3&&u8[0]===239&&u8[1]===187&&u8[2]===191)i=3;
+  while(i<lim&&(u8[i]===32||u8[i]===9||u8[i]===10||u8[i]===13))i++;
+  if(i+6>=u8.length)return false;
+  if(u8[i]===35&&u8[i+1]===69&&u8[i+2]===88&&u8[i+3]===84&&u8[i+4]===77&&u8[i+5]===51&&u8[i+6]===85)return true;
+  if(u8[i]===60&&u8[i+1]===77&&u8[i+2]===80&&u8[i+3]===68)return true;
+ }catch(e){}
+ return false;
 }
 function decodeBuf(ab){
  try{
-  if(!ab||!ab.byteLength||ab.byteLength>800000)return '';
+  if(!ab||!ab.byteLength||ab.byteLength>650000)return '';
   var u8=new Uint8Array(ab);
   if(u8.length<7)return '';
   if(typeof TextDecoder!=='undefined')return new TextDecoder('utf-8').decode(u8);
@@ -832,7 +1000,29 @@ function decodeBuf(ab){
   return s;
  }catch(e){return '';}
 }
+function isSkippableCt(ct){
+ if(!ct)return false;
+ return ct.indexOf('font/')>=0||ct.indexOf('image/svg')>=0||ct.indexOf('application/wasm')>=0;
+}
+function hookHlsProto(){
+ try{
+  var H=window.Hls;
+  if(H&&H.prototype&&typeof H.prototype.loadSource==='function'&&!H.prototype.loadSource.__axHook){
+   var oLs=H.prototype.loadSource;
+   var wLs=function(src){
+    try{
+     window.__axHlsInst=this;
+     if(typeof src==='string'&&src.indexOf('http')===0)sendHls(src,false,0,'');
+    }catch(e){}
+    return oLs.apply(this,arguments);
+   };
+   wLs.__axHook=1;
+   H.prototype.loadSource=wLs;
+  }
+ }catch(e){}
+}
 try{
+ hookHlsProto();
  if(window.fetch&&!window.fetch.__axHls){
   var oF=window.fetch;
   var wF=function(inp,init){
@@ -847,13 +1037,34 @@ try{
        if(!fu||fu.indexOf('http')!==0)return;
        var ct=String((r.headers&&r.headers.get&&r.headers.get('content-type'))||'').toLowerCase();
        var cl=parseInt((r.headers&&r.headers.get&&r.headers.get('content-length'))||'0',10)||0;
+       if(ct.indexOf('video/')===0||(ct.indexOf('audio/')===0&&cl>200000)){
+        send(fu);return;
+       }
        if(ct.indexOf('mpegurl')>=0||ct.indexOf('dash+xml')>=0){
-        r.clone().text().then(function(t){inspectText(fu,t);}).catch(function(){if(ct.indexOf('mpegurl')>=0)sendHls(fu,false,0);else send(fu);});
+        r.clone().text().then(function(t){inspectText(fu,t);}).catch(function(){if(ct.indexOf('mpegurl')>=0)sendHls(fu,false,0,'');else send(fu);});
         return;
        }
-       if(cl>600000)return;
-       if(!/(?:\.(?:m3u8|mpd)(?:[?#]|$)|mpegurl|chunklist|playlist|manifest|master\.m3u)/i.test(fu))return;
-       r.clone().text().then(function(t){inspectText(fu,t);}).catch(function(){});
+       if(fu.indexOf('/api/timedtext')>=0){
+        r.clone().text().then(function(t){captureYtSub(fu,t);}).catch(function(){});
+        return;
+       }
+       if(cl>262144||isRangeReq(inp,init)||isSeg(fu)||FONT_SKIP_RE.test(fu)||isSkippableCt(ct))return;
+       if(ct.indexOf('application/octet-stream')===0&&!MANIFEST_HINT_RE.test(fu))return;
+       if(ct.indexOf('image/')===0&&(cl>98304||(cl===0&&!MANIFEST_HINT_RE.test(fu))))return;
+       if(ct.indexOf('application/json')>=0){
+        if(cl>0&&cl<=262144)r.clone().text().then(function(tj){extractJsonStreams(tj);}).catch(function(){});
+        return;
+       }
+       if(r.body&&typeof r.body.getReader==='function'){
+        peekManifest(r.clone(),fu);
+       }else if(cl>0&&cl<=262144){
+        r.clone().arrayBuffer().then(function(ab){
+         if(looksLikeTextManifestBuf(ab)){
+          var t=decodeBuf(ab);
+          if(t)inspectText(fu,t);
+         }
+        }).catch(function(){});
+       }
       }catch(e){}
      }).catch(function(){});
     }
@@ -877,22 +1088,221 @@ try{
      try{
       if(x.status<200||x.status>=300)return;
       var u=x.responseURL||x.__axU||'';
-      if(!u)return;
+      if(!u||u.indexOf('http')!==0)return;
       var xct=String((x.getResponseHeader&&x.getResponseHeader('content-type'))||'').toLowerCase();
-      var maybeManifest=xct.indexOf('mpegurl')>=0||xct.indexOf('dash+xml')>=0||/(?:\.(?:m3u8|mpd)(?:[?#]|$)|mpegurl|chunklist|playlist|manifest|master\.m3u)/i.test(u);
-      if(!maybeManifest)return;
+      var isYtTt=u.indexOf('/api/timedtext')>=0;
+      if(xct.indexOf('video/')===0){send(u);return;}
+      if(!isYtTt&&(isSeg(u)||FONT_SKIP_RE.test(u)||isSkippableCt(xct)))return;
       if(!x.responseType||x.responseType==='text'){
        var t=x.responseText;
-       if(t&&t.length<=800000)inspectText(u,t);
-      }else if(x.responseType==='arraybuffer'&&x.response&&x.response.byteLength<=800000){
-       var t2=decodeBuf(x.response);
-       if(t2)inspectText(u,t2);
+       if(t&&t.length>=7&&t.length<=650000){
+        if(isYtTt)captureYtSub(u,t);
+        else inspectText(u,t);
+       }
+      }else if(x.responseType==='json'&&x.response){
+       try{
+        var tj=JSON.stringify(x.response);
+        if(tj&&tj.length<=1200000){
+         if(isYtTt)captureYtSub(u,tj);
+         else extractJsonStreams(tj);
+        }
+       }catch(e2){}
+      }else if(x.responseType==='arraybuffer'&&x.response){
+       if(isYtTt&&x.response.byteLength<=1200000){
+        var t2=decodeBuf(x.response);if(t2)captureYtSub(u,t2);
+       }else if(looksLikeTextManifestBuf(x.response)){
+        var t3=decodeBuf(x.response);if(t3)inspectText(u,t3);
+       }
+      }else if(x.responseType==='blob'&&x.response&&x.response.size>=7&&x.response.size<=650000&&typeof x.response.arrayBuffer==='function'){
+       x.response.arrayBuffer().then(function(ab){
+        if(looksLikeTextManifestBuf(ab)){var tb=decodeBuf(ab);if(tb)inspectText(u,tb);}
+       }).catch(function(){});
       }
      }catch(e){}
     });
    }catch(e){}
    return oSend.apply(this,arguments);
   };
+ }
+ var axBlobMap=window.__axBlobMap=window.__axBlobMap||{};
+ var axBlobOrder=window.__axBlobOrder=window.__axBlobOrder||[];
+ var axDlNames=window.__axDlNames=window.__axDlNames||{};
+ var axLastDl={name:'',at:0};
+ function rememberDlName(href,dn){
+  try{
+   var n=String(dn||'').trim();
+   if(!n)return;
+   if(href&&(href.indexOf('blob:')===0||href.indexOf('data:')===0)){
+    axDlNames[href.slice(0,256)]=n;
+   }
+   axLastDl.name=n;axLastDl.at=Date.now();
+  }catch(e){}
+ }
+ function trackAnchorDl(a){
+  try{
+   if(!a||a.tagName!=='A')return;
+   var href=a.getAttribute('href')||a.href||'';
+   if(href.indexOf('blob:')!==0&&href.indexOf('data:')!==0)return;
+   var dn=a.getAttribute('download')||a.download||'';
+   if(dn)rememberDlName(href,dn);
+  }catch(e){}
+ }
+ try{
+  if(window.HTMLAnchorElement&&HTMLAnchorElement.prototype&&!HTMLAnchorElement.prototype.click.__axDl){
+   var oAClick=HTMLAnchorElement.prototype.click;
+   var wAClick=function(){trackAnchorDl(this);return oAClick.apply(this,arguments);};
+   wAClick.__axDl=1;
+   HTMLAnchorElement.prototype.click=wAClick;
+  }
+  document.addEventListener('click',function(e){
+   try{
+    var el=e&&e.target;
+    while(el&&el.tagName!=='A'&&el!==document)el=el.parentElement;
+    if(el&&el.tagName==='A')trackAnchorDl(el);
+   }catch(x){}
+  },true);
+ }catch(e){}
+ window.__axTakeDlName=function(urlPrefix){
+  try{
+   var k=String(urlPrefix||'').slice(0,256);
+   if(k&&axDlNames[k])return axDlNames[k];
+   if(axLastDl.name&&(Date.now()-axLastDl.at)<6000)return axLastDl.name;
+  }catch(e){}
+  return '';
+ };
+ function streamBlobToNative(blob,url,suggestedName,fallbackMime,pageUrl){
+  var B=window.AurexMedia;
+  if(!B||typeof B.blobBegin!=='function'||!blob)return false;
+  var bMime=String(blob.type||fallbackMime||'').trim();
+  var size=Number(blob.size)||0;
+  var dlId=B.blobBegin(String(url||''),String(suggestedName||''),bMime,size,String(pageUrl||location.href||''));
+  if(!(dlId>0))return true;
+  var CHUNK=524288,off=0;
+  function cleanup(){try{delete axBlobMap[url];}catch(e){}}
+  function nextChunk(){
+   try{
+    if(off>=size){
+     B.blobDone(dlId);
+     cleanup();
+     return;
+    }
+    var slice=blob.slice(off,Math.min(off+CHUNK,size));
+    var fr=new FileReader();
+    fr.onload=function(){
+     try{
+      var res=String(fr.result||'');
+      var ci=res.indexOf(',');
+      var b64=ci>=0?res.slice(ci+1):res;
+      var ok=B.blobChunk(dlId,b64);
+      if(!ok){cleanup();return;}
+      off+=CHUNK;
+      setTimeout(nextChunk,0);
+     }catch(ex){
+      try{B.blobFail(dlId,String(ex));}catch(e2){}
+      cleanup();
+     }
+    };
+    fr.onerror=function(){
+     try{B.blobFail(dlId,'Read failed');}catch(e2){}
+     cleanup();
+    };
+    fr.readAsDataURL(slice);
+   }catch(ex2){
+    try{B.blobFail(dlId,String(ex2));}catch(e3){}
+    cleanup();
+   }
+  }
+  nextChunk();
+  return true;
+ }
+ window.__axExportBlob=function(url,cdName,mime,pageUrl){
+  try{
+   var u=String(url||'');
+   var ent=axBlobMap[u];
+   var fname=String(cdName||'').trim()||axDlNames[u]||(ent&&ent.name)||((Date.now()-axLastDl.at)<6000?axLastDl.name:'')||'';
+   if(ent&&ent.b){
+    streamBlobToNative(ent.b,u,fname,mime,pageUrl);
+    return;
+   }
+   fetch(u).then(function(r){
+    if(!r||!r.ok)throw new Error('HTTP '+(r?r.status:0));
+    return r.blob();
+   }).then(function(b){
+    streamBlobToNative(b,u,fname,mime,pageUrl);
+   }).catch(function(err){
+    if(window===window.top){
+     var ifs=document.getElementsByTagName('iframe');
+     var forwarded=false;
+     for(var i=0;i<ifs.length;i++){
+      try{ifs[i].contentWindow.postMessage({__axBlobDl:1,url:u,cdName:fname,mime:mime||'',pageUrl:pageUrl||location.href||''},'*');forwarded=true;}catch(ef){}
+     }
+     if(!forwarded&&window.AurexMedia&&typeof window.AurexMedia.blobError==='function'){
+      window.AurexMedia.blobError(String(err||'Blob expired'));
+     }
+    }
+   });
+  }catch(e){
+   try{if(window===window.top&&window.AurexMedia&&typeof window.AurexMedia.blobError==='function')window.AurexMedia.blobError(String(e));}catch(e2){}
+  }
+ };
+ window.addEventListener('message',function(ev){
+  try{
+   var d=ev&&ev.data;
+   if(d&&d.__axBlobDl===1&&d.url){
+    if(axBlobMap[d.url]&&axBlobMap[d.url].b){
+     window.__axExportBlob(d.url,d.cdName,d.mime,d.pageUrl);
+    }else if(String(d.url).indexOf(location.origin)===5){
+     window.__axExportBlob(d.url,d.cdName,d.mime,d.pageUrl);
+    }else{
+     var ifs=document.getElementsByTagName('iframe');
+     for(var i=0;i<ifs.length;i++){try{ifs[i].contentWindow.postMessage(d,'*');}catch(ef){}}
+    }
+   }
+  }catch(e){}
+ },false);
+ if(window.URL&&typeof URL.createObjectURL==='function'&&!URL.createObjectURL.__axBlob){
+  var oBlobUrl=URL.createObjectURL;
+  var wBlobUrl=function(obj){
+   var res=oBlobUrl.apply(this,arguments);
+   try{
+    if(res&&typeof res==='string'&&res.indexOf('blob:')===0&&obj&&typeof Blob!=='undefined'&&(obj instanceof Blob)){
+     axBlobMap[res]={b:obj,name:(typeof obj.name==='string'?obj.name:''),at:Date.now()};
+     axBlobOrder.push(res);
+     while(axBlobOrder.length>12){
+      var oldU=axBlobOrder.shift();
+      if(oldU&&oldU!==res)delete axBlobMap[oldU];
+     }
+     var bt=String(obj.type||'').toLowerCase();
+     if(obj.size>=16&&obj.size<=650000&&!/^(?:video|audio|image|font)\//.test(bt)){
+      if(typeof obj.arrayBuffer==='function'){
+       obj.arrayBuffer().then(function(ab){
+        if(looksLikeTextManifestBuf(ab)){
+         var txt=decodeBuf(ab);
+         if(txt)inspectText(res,txt);
+        }
+       }).catch(function(){});
+      }
+     }
+    }
+   }catch(e){}
+   return res;
+  };
+  wBlobUrl.__axBlob=1;
+  URL.createObjectURL=wBlobUrl;
+ }
+ if(window.URL&&typeof URL.revokeObjectURL==='function'&&!URL.revokeObjectURL.__axRevoke){
+  var oRevoke=URL.revokeObjectURL;
+  var wRevoke=function(u){
+   try{
+    if(typeof u==='string'&&axBlobMap[u]){
+     setTimeout(function(){try{delete axBlobMap[u];}catch(e){}try{oRevoke.call(URL,u);}catch(e2){}},15000);
+     return;
+    }
+   }catch(e){}
+   return oRevoke.apply(this,arguments);
+  };
+  wRevoke.__axRevoke=1;
+  URL.revokeObjectURL=wRevoke;
  }
 }catch(e){}
 function scan(v){
@@ -902,11 +1312,51 @@ function scan(v){
   for(var i=0;i<s.length;i++)send(s[i].src||s[i].getAttribute('src'));
  }catch(e){}
 }
+function scanPlayers(){
+ try{
+  hookHlsProto();
+  var hlsList=[window.__axHlsInst,window.hls,window.hlsPlayer,window.HlsPlayer,window.player&&window.player.hls,window.art&&window.art.hls,window.dp&&window.dp.hls];
+  for(var hi=0;hi<hlsList.length;hi++){
+   var h=hlsList[hi];
+   if(h&&typeof h.url==='string'&&h.url.indexOf('http')===0)sendHls(h.url,true,0,'');
+  }
+  if(typeof window.jwplayer==='function'){
+   var jw=window.jwplayer();
+   var item=jw&&typeof jw.getPlaylistItem==='function'?jw.getPlaylistItem():null;
+   if(item){
+    if(typeof item.file==='string')send(item.file);
+    if(Array.isArray(item.sources)){for(var ji=0;ji<item.sources.length;ji++){if(item.sources[ji]&&item.sources[ji].file)send(item.sources[ji].file);}}
+   }
+  }
+  if(window.videojs&&typeof window.videojs.getAllPlayers==='function'){
+   var vps=window.videojs.getAllPlayers()||[];
+   for(var vi=0;vi<vps.length;vi++){
+    var vu=vps[vi]&&typeof vps[vi].currentSrc==='function'?vps[vi].currentSrc():'';
+    if(vu)send(vu);
+   }
+  }
+  if(window.art&&typeof window.art.url==='string')send(window.art.url);
+  if(window.player&&typeof window.player.src==='string')send(window.player.src);
+  if(window.performance&&performance.getEntriesByType){
+   var ents=performance.getEntriesByType('resource')||[];
+   for(var ri=ents.length-1;ri>=0&&ri>=ents.length-80;ri--){
+    var rn=ents[ri]&&ents[ri].name;
+    if(!rn||rn.indexOf('http')!==0||isSeg(rn))continue;
+    if(/\.(?:m3u8|mpd|mp4|m4v|webm)(?:[?#]|${'$'})/i.test(rn)){
+     if(/\.m3u8(?:[?#]|${'$'})/i.test(rn))sendHls(rn,false,0,'');
+     else send(rn);
+    }
+   }
+  }
+ }catch(e){}
+}
 ['loadedmetadata','loadeddata','playing'].forEach(function(t){
- document.addEventListener(t,function(e){var v=e.target;if(v&&v.tagName==='VIDEO')scan(v);},true);
+ document.addEventListener(t,function(e){var v=e.target;if(v&&v.tagName==='VIDEO'){scan(v);scanPlayers();}},true);
 });
-function scanAll(){try{var vs=document.getElementsByTagName('video');for(var i=0;i<vs.length;i++)scan(vs[i]);}catch(e){}}
-setTimeout(scanAll,1500);setTimeout(scanAll,5000);
+function scanAll(){try{var vs=document.getElementsByTagName('video');for(var i=0;i<vs.length;i++)scan(vs[i]);scanPlayers();}catch(e){}}
+window.__aurexScanMedia=scanAll;
+window.addEventListener('message',function(e){try{if(e.data&&e.data.ax==='scanMedia'){scanAll();var ifs=document.getElementsByTagName('iframe');for(var k=0;k<ifs.length;k++){try{ifs[k].contentWindow.postMessage({ax:'scanMedia'},'*');}catch(ex){}}}}catch(ex){}});
+setTimeout(hookHlsProto,500);setTimeout(scanAll,1500);setTimeout(scanAll,4500);
 })();"""
 
 /**
@@ -1059,12 +1509,18 @@ function slim(root){
   for(var j=0;j<frs.length&&j<24;j++){
    try{
     var fr=frs[j],rf=fr.getBoundingClientRect();
-    if(rf.top>vh*1.05)fr.setAttribute('loading','lazy');
+    var fsrc=String(fr.getAttribute('src')||'').toLowerCase();
+    var isVidFrame=fr.hasAttribute('allowfullscreen')||/(?:embed|player|video|stream|watch|play|hls|vid)/.test(fsrc);
+    if(!isVidFrame&&rf.top>vh*1.05)fr.setAttribute('loading','lazy');
    }catch(e){}
   }
   var meds=root.querySelectorAll('video:not([autoplay]),audio:not([autoplay])');
   for(var k=0;k<meds.length&&k<24;k++){
-   try{if(meds[k].paused&&meds[k].getAttribute('preload')!=='none')meds[k].setAttribute('preload','none');}catch(e){}
+   try{
+    var me=meds[k],mr=me.getBoundingClientRect();
+    var isMainPlayer=me.tagName==='VIDEO'&&(mr.width>=200||mr.height>=120||me.hasAttribute('controls'));
+    if(!isMainPlayer&&me.paused&&me.getAttribute('preload')!=='none')me.setAttribute('preload','none');
+   }catch(e){}
   }
   var pfs=root.querySelectorAll('link[rel="prefetch"],link[rel="prerender"]');
   for(var m=0;m<pfs.length;m++){try{pfs[m].remove();}catch(e){}}
@@ -1089,13 +1545,184 @@ if(document.readyState==='loading'){
 }else{startSlim();}
 }catch(e){}})();"""
 
+
+/**
+ * YouTube UX Enhancer (document-start on YouTube / Mobile YouTube / Embeds):
+ *  1. Video previews OFF: blocks inline muted feed preview players on Home & Search (keeps thumbnails crisp & clickable).
+ *  2. Watch / Shorts / Live / Embed initially UNMUTED: automatically unmutes videos on load/play/navigation
+ *     while respecting ads (`ad-showing`) and explicit user mute taps for the current video.
+ */
+private const val YT_UX_JS = """(function(){
+try{
+ var h=(location.hostname||'').toLowerCase();
+ if(!/(^|\.)youtube(-nocookie)?\.com${'$'}/.test(h)&&h!=='youtu.be')return;
+ if(window.__axYtUx)return;window.__axYtUx=1;
+ var isYtMusic=h==='music.youtube.com';
+ function navKey(){return (location.pathname||'')+(location.search||'');}
+ function isWatchUrl(){
+  if(isYtMusic)return true;
+  var p=(location.pathname||'').toLowerCase();
+  return p.indexOf('/watch')===0||p.indexOf('/shorts')===0||p.indexOf('/live')===0||p.indexOf('/embed')===0;
+ }
+ function isPreviewEl(v){
+  try{
+   if(!v||isYtMusic)return false;
+   if(v.closest&&v.closest('ytm-video-preview-renderer,ytd-video-preview,#inline-preview-player,.ytm-inline-preview-player,ytm-media-item-thumbnail-overlay-inline-preview'))return true;
+   if(!isWatchUrl()){
+    var mp=document.getElementById('movie_player')||document.getElementById('shorts-player');
+    if(!mp||!mp.contains||!mp.contains(v))return true;
+    if(mp.closest&&mp.closest('ytm-video-preview-renderer,ytd-video-preview,#inline-preview-player'))return true;
+   }
+  }catch(e){}
+  return false;
+ }
+ function injectPreviewOffCss(){
+  try{
+   if(isYtMusic||document.getElementById('__axYtNoPrev'))return;
+   var st=document.createElement('style');
+   st.id='__axYtNoPrev';
+   st.textContent='ytm-video-preview-renderer,ytd-video-preview,#inline-preview-player,.ytm-inline-preview-player,ytm-media-item-thumbnail-overlay-inline-preview,ytd-moving-thumbnail-renderer{display:none!important;visibility:hidden!important;pointer-events:none!important;opacity:0!important}';
+   (document.head||document.documentElement).appendChild(st);
+  }catch(e){}
+ }
+ injectPreviewOffCss();
+ document.addEventListener('DOMContentLoaded',injectPreviewOffCss,{once:true});
+ // Strip inlinePlaybackEndpoint from ytInitialData even when AdBlock is disabled
+ if(!isYtMusic&&!window.__lqYtPrune){
+  function stripPrev(o,d){
+   if(!o||typeof o!=='object'||d>14)return;
+   if(Array.isArray(o)){for(var i=0;i<o.length;i++)stripPrev(o[i],d+1);return;}
+   if('inlinePlaybackEndpoint' in o){try{delete o.inlinePlaybackEndpoint;}catch(e){}}
+   if('movingThumbnailDetails' in o){try{delete o.movingThumbnailDetails;}catch(e){}}
+   for(var k in o){if(Object.prototype.hasOwnProperty.call(o,k)){var v=o[k];if(v&&typeof v==='object')stripPrev(v,d+1);}}
+  }
+  try{
+   var ytd=window.ytInitialData;
+   if(ytd&&typeof ytd==='object')stripPrev(ytd,0);
+   var _vd=ytd;
+   Object.defineProperty(window,'ytInitialData',{get:function(){return _vd;},set:function(x){try{stripPrev(x,0);}catch(e){}_vd=x;},configurable:true});
+  }catch(e){}
+ }
+ // Block preview <video>.play() on Home/Search feeds
+ try{
+  var oPlay=HTMLMediaElement.prototype.play;
+  if(typeof oPlay==='function'&&!oPlay.__axYtPrev){
+   var wPlay=function(){
+    if(this&&this.tagName==='VIDEO'&&isPreviewEl(this)){
+     try{this.pause();this.muted=true;this.removeAttribute('src');}catch(e){}
+     return Promise.resolve();
+    }
+    return oPlay.apply(this,arguments);
+   };
+   wPlay.__axYtPrev=1;
+   HTMLMediaElement.prototype.play=wPlay;
+  }
+ }catch(e){}
+ // Unmute management for real Watch / Shorts / Live / Embed videos
+ var lastKey=navKey(),navAt=Date.now(),userMutedKey='';
+ function syncNav(){
+  var k=navKey();
+  if(k!==lastKey){
+   lastKey=k;navAt=Date.now();userMutedKey='';
+   window.__axYtUserMutedKey='';
+  }
+ }
+ function isAdNow(){
+  try{
+   var mp=document.getElementById('movie_player')||document.querySelector('.html5-video-player');
+   return !!(mp&&mp.classList&&(mp.classList.contains('ad-showing')||mp.classList.contains('ad-interrupting')));
+  }catch(e){return false;}
+ }
+ function userMuted(){
+  syncNav();
+  var k=lastKey;
+  return (userMutedKey&&userMutedKey===k)||(window.__axYtUserMutedKey&&window.__axYtUserMutedKey===k);
+ }
+ // Respect explicit user clicks on YouTube's mute/unmute controls
+ document.addEventListener('click',function(e){
+  try{
+   if(!e||!e.isTrusted)return;
+   var el=e.target&&e.target.closest?e.target.closest('button,[role="button"]'):null;
+   if(!el)return;
+   var al=String(el.getAttribute('aria-label')||el.getAttribute('title')||'').toLowerCase();
+   var cls=String(el.className||'').toLowerCase();
+   if(al.indexOf('unmute')>=0||cls.indexOf('unmute')>=0){
+    userMutedKey='';window.__axYtUserMutedKey='';
+   }else if(al.indexOf('mute')>=0||cls.indexOf('mute-button')>=0){
+    var v=document.querySelector('#movie_player video,video.html5-main-video,video');
+    var willMute=v?!v.muted:true;
+    var k=navKey();
+    userMutedKey=willMute?k:'';
+    window.__axYtUserMutedKey=userMutedKey;
+   }
+  }catch(ex){}
+ },true);
+ function clickUnmuteOverlay(){
+  try{
+   var sels=['.ytp-unmute','.ytm-unmute-button','.ytp-autonav-unmute','button[aria-label*="Tap to unmute" i]','button[aria-label*="Unmute" i]'];
+   for(var i=0;i<sels.length;i++){
+    var b=document.querySelector(sels[i]);
+    if(b&&b.offsetWidth>0&&b.offsetHeight>0){
+     try{b.click();}catch(e){}
+     return;
+    }
+   }
+  }catch(e){}
+ }
+ function ensureUnmuted(v){
+  try{
+   syncNav();
+   if(!isWatchUrl()||isAdNow()||userMuted())return;
+   if(v&&isPreviewEl(v)){try{v.pause();}catch(ep){}return;}
+   var mp=document.getElementById('movie_player')||document.getElementById('shorts-player')||document.querySelector('.html5-video-player');
+   var target=v||(mp&&mp.querySelector&&mp.querySelector('video'))||document.querySelector('video.html5-main-video,video');
+   if(!target||isPreviewEl(target))return;
+   if(target.dataset&&target.dataset.lqmuted==='1')return;
+   if(target.muted||target.volume<0.05){
+    try{target.muted=false;}catch(e1){}
+    try{if(target.volume<0.05)target.volume=1;}catch(e2){}
+    try{if(mp&&typeof mp.unMute==='function')mp.unMute();}catch(e3){}
+    try{if(mp&&typeof mp.getVolume==='function'&&mp.getVolume()<5&&typeof mp.setVolume==='function')mp.setVolume(100);}catch(e4){}
+    clickUnmuteOverlay();
+   }
+  }catch(e){}
+ }
+ ['loadedmetadata','canplay','play','playing'].forEach(function(ev){
+  document.addEventListener(ev,function(e){
+   var t=e&&e.target;
+   if(!t||t.tagName!=='VIDEO')return;
+   if(isPreviewEl(t)){try{t.pause();t.muted=true;}catch(ep){}return;}
+   ensureUnmuted(t);
+   setTimeout(function(){ensureUnmuted(t);},80);
+   setTimeout(function(){ensureUnmuted(t);},320);
+  },true);
+ });
+ document.addEventListener('volumechange',function(e){
+  var t=e&&e.target;
+  if(!t||t.tagName!=='VIDEO'||isPreviewEl(t))return;
+  if((t.muted||t.volume<0.05)&&(Date.now()-navAt)<5000&&!userMuted()&&!isAdNow()){
+   ensureUnmuted(t);
+  }
+ },true);
+ ['yt-navigate-finish','yt-page-data-updated','popstate'].forEach(function(ev){
+  document.addEventListener(ev,function(){
+   syncNav();
+   if(isWatchUrl()){
+    setTimeout(function(){ensureUnmuted(null);},120);
+    setTimeout(function(){ensureUnmuted(null);},520);
+   }
+  },{passive:true});
+ });
+}catch(e){}
+})();"""
+
 private fun earlyScript(h264: Boolean, desktopMode: Boolean, floatingBottom: Boolean, slowNet: Boolean, adScripts: String): String {
+    // PasswordVault.PASSWORD_JS is deferred to post-paint onPageFinished so it never slows First Paint or sub-iframes!
     val body = EARLY_CHROME_COMPAT_JS + "\n;" + DarkEngine.JS + "\n;" + EARLY_TOUCH_JS +
-        "\n;" + PasswordVault.PASSWORD_JS +
         (if (slowNet) "\n;" + SLOW_NET_JS else "") +
         (if (floatingBottom) "\n;" + FLOATING_BAR_INSET_JS else "") +
         (if (desktopMode) "\n;" + DESKTOP_VIEWPORT_JS else "") +
-        (if (h264) EARLY_H264_JS else "") + "\n;" + PIP_JS +
+        (if (h264) EARLY_H264_JS else "") + "\n;" + YT_UX_JS + "\n;" + PIP_JS +
         "\n;" + SRC_JS +
         (if (adScripts.isEmpty()) "" else "\n;" + adScripts)
     // Installed for every origin, but nothing of it may run on Instagram (nor in a frame Instagram created).
@@ -1116,7 +1743,8 @@ var kidAst=null,kidAstAt=0;
 var retUntil=0,retStart=0,retVid=null,retPlay=false,lastPlayAt=0,pipTransUntil=0,skipLoadUntil=0,skipAt=0,skipSawLoad=false,skipBefore=null,lastCreatedMeta=null,lastCreatedMetaAt=0,spMsT='',spMsAt=0,spRawMsT='',spRawMsAt=0,spDomT='',spDomAt=0,spDocT='',spDocAt=0,spDomArt='',spDomArtAt=0,spMsArt='',spMsArtAt=0,spNetT='',spNetAr='',spNetArt='',spNetAt=0;
 var hold=false,holdVid=null,syncVid=null,syncIv=0;
 var isTop=(window===window.top);
-var kids=[],kidRoute=null,frameMode=false,kidInfo='',kidInfoAt=0,kidQ='',kidQAt=0;
+if(!isTop&&(innerWidth<160||innerHeight<90))return;
+var kids=[],kidRoute=null,frameMode=false,kidInfo='',kidInfoAt=0,kidQ='',kidQAt=0,kidCaps='',kidCapsAt=0;
 function frameElOf(win){
 try{
 var fs=document.getElementsByTagName('iframe');
@@ -1153,7 +1781,7 @@ return true;
 }
 function emit(s,w,h,a,d){
 if(isTop){window.AurexMedia.vstate(s,w,h,!!a,d||0);}
-else{try{window.parent.postMessage({lq:1,t:'st',s:s,w:w,h:h,a:!!a,d:d||0},'*');}catch(e){}}
+else{try{window.parent.postMessage({lq:1,t:'st',s:s,w:w,h:h,a:!!a,d:d||0,pip:pipOn?1:0},'*');}catch(e){}}
 }
 window.addEventListener('message',function(e){
 var d=e.data;if(!d||d.lq!==1)return;
@@ -1162,7 +1790,8 @@ if(d.t==='st'){
 var k=null;
 for(var i=0;i<kids.length;i++){if(kids[i].win===e.source){k=kids[i];break;}}
 if(!k){k={win:e.source};kids.push(k);}
-k.s=d.s;k.w=d.w;k.h=d.h;k.a=!!d.a;k.d=d.d||0;k.t=Date.now();
+k.s=d.s;k.w=d.w;k.h=d.h;k.a=!!d.a;k.d=d.d||0;k.pip=d.pip?1:0;k.t=Date.now();
+if(pipOn&&frameMode&&e.source===kidRoute&&!k.pip){try{kidRoute.postMessage({lq:1,t:'enter',a:!userPaused},'*');}catch(xe){}}
 report();
 }else if(d.t==='info'){
 kidInfo=d.v;kidInfoAt=Date.now();
@@ -1170,16 +1799,117 @@ if(!isTop)window.parent.postMessage(d,'*');
 }else if(d.t==='quals'){
 kidQ=d.v;kidQAt=Date.now();
 if(!isTop)window.parent.postMessage(d,'*');
+}else if(d.t==='caps'){
+kidCaps=d.v;kidCapsAt=Date.now();
+if(!isTop)window.parent.postMessage(d,'*');
+}else if(d.t==='subdata'){
+if(isTop){try{window.AurexMedia&&window.AurexMedia.subData&&window.AurexMedia.subData(String(d.id||''),String(d.v||''));}catch(x2){}}
+else window.parent.postMessage(d,'*');
 }else if(d.t==='ast'){
 kidAst=d;kidAstAt=Date.now();
 if(isTop)reportAudio();else window.parent.postMessage(d,'*');
+}else if(d.t==='resumed'){
+if(isTop){
+ try{
+  if(window.__axResumeGen===d.gen&&!window.__axResumeEntered){
+   window.__axResumeEntered=true;
+   var okR=enter(true);
+   var doneR=function(){try{if(window.AurexMedia&&window.AurexMedia.resumeReady)window.AurexMedia.resumeReady(!!okR,d.gen);}catch(x5){}};
+   try{requestAnimationFrame(function(){requestAnimationFrame(doneR);});}catch(x6){setTimeout(doneR,40);}
+  }
+ }catch(x3){}
+}else{try{window.parent.postMessage(d,'*');}catch(x4){}}
 }else if(!isTop&&e.source===window.parent){
-if(d.t==='enter')enter();
+if(d.t==='enter')enter(!!d.a);
 else if(d.t==='exit')exit();
-else if(d.t==='cmd'&&typeof d.f==='string'&&/^(enter|exit|toggle|pause|resume|seek|seekAbs|rate|mute|fit|setPlay|setQuality|setSource|revive|nextTrack|prevTrack|armTransition)$/.test(d.f)&&window.__lqPip&&typeof window.__lqPip[d.f]==='function')window.__lqPip[d.f].apply(null,Array.isArray(d.a)?d.a:[]);
+else if(d.t==='resume'){autoResumeFrame(Number(d.sec)||0,Number(d.spd)||1,d.gen||0);}
+else if(d.t==='cmd'&&typeof d.f==='string'&&/^(enter|exit|toggle|pause|resume|seek|seekAbs|rate|mute|fit|setPlay|setQuality|setCaption|syncYtCaption|fetchCaption|setSource|revive|nextTrack|prevTrack|armTransition)$/.test(d.f)&&window.__lqPip&&typeof window.__lqPip[d.f]==='function')window.__lqPip[d.f].apply(null,Array.isArray(d.a)?d.a:[]);
 }
 }catch(x){}
 },false);
+function autoResumeFrame(targetSec,spd,gen){
+try{
+ function fwdKids(){
+  var fs=document.getElementsByTagName('iframe');
+  for(var fi=0;fi<fs.length;fi++){
+   try{
+    var fr=fs[fi];
+    if(!fr.__axResLoadHook){
+     fr.__axResLoadHook=gen;
+     fr.addEventListener('load',function(){try{this.contentWindow.postMessage({lq:1,t:'resume',sec:targetSec,spd:spd,gen:gen},'*');}catch(el){}},{passive:true});
+    }
+    fr.contentWindow.postMessage({lq:1,t:'resume',sec:targetSec,spd:spd,gen:gen},'*');
+   }catch(e){}
+  }
+ }
+ fwdKids();
+ if(window.__axKidResGen===gen)return;
+ window.__axKidResGen=gen;
+ var tries=0,seeked=false,notified=false,mo=null;
+ function stopMo(){if(mo){try{mo.disconnect();}catch(e){}mo=null;}}
+ function notifyUp(){
+  if(notified)return;
+  notified=true;stopMo();
+  try{report();pushKidInfo();}catch(e){}
+  try{if(!isTop)window.parent.postMessage({lq:1,t:'resumed',gen:gen},'*');}catch(e){}
+ }
+ function clickPlayBtn(){
+  try{if(typeof window.jwplayer==='function'){var j=window.jwplayer();if(j&&j.play){j.play(true);return;}}}catch(e){}
+  try{if(window.videojs&&window.videojs.getAllPlayers){var vp=window.videojs.getAllPlayers();if(vp&&vp[0]&&vp[0].play){vp[0].play();return;}}}catch(e){}
+  var sels=['.vjs-big-play-button','.vjs-poster','.jw-icon-display','.jw-display-icon-container','.jw-preview','.plyr__control--overlaid','[data-plyr="play"]','.plyr__poster','.art-state','.dplayer-play-icon','.fp-play','.player-poster','.play-overlay','.play_btn','[class*="play-btn" i]','[class*="playBtn" i]','[class*="play-button" i]','button[aria-label*="Play" i]','[role="button"][aria-label*="Play" i]'];
+  for(var i=0;i<sels.length;i++){
+   var el=document.querySelector(sels[i]);
+   if(el){var r=el.getBoundingClientRect();if(r.width>=18&&r.height>=18){try{el.click();}catch(e){}return;}}
+  }
+ }
+ function applyOnVideo(v){
+  if(!v)return false;
+  try{if(v.preload==='none'||v.preload==='metadata')v.preload='auto';}catch(e){}
+  try{if(v.muted&&v.volume>0)v.muted=false;}catch(e){}
+  if(targetSec>1.5&&!seeked&&v.readyState>=1){
+   seeked=true;
+   if(Math.abs((v.currentTime||0)-targetSec)>=4.0){try{v.currentTime=targetSec;}catch(e){}}
+  }
+  if(spd&&spd!==1){try{v.playbackRate=spd;}catch(e){}}
+  if(v.paused&&!v.ended){doPlay(v);}
+  var activeNow=(!v.paused&&!v.ended&&v.readyState>=2)||(!v.paused&&!v.ended&&v.readyState>=1&&tries>=5);
+  if(activeNow&&(targetSec<=1.5||seeked||tries>=4)){notifyUp();return true;}
+  return false;
+ }
+ function step(){
+  if(window.__axKidResGen!==gen||notified){stopMo();return;}
+  tries++;
+  var v=cur()||document.querySelector('video');
+  if(v){
+   if(!v.__axResHook){
+    v.__axResHook=gen;
+    var onEv=function(){if(window.__axKidResGen===gen&&!notified)applyOnVideo(v);};
+    v.addEventListener('loadedmetadata',onEv,{passive:true});
+    v.addEventListener('canplay',onEv,{passive:true});
+    v.addEventListener('playing',onEv,{passive:true});
+   }
+   if(applyOnVideo(v))return;
+  }
+  if(tries===1||tries%4===0){
+   clickPlayBtn();
+   fwdKids();
+  }
+  if(tries<95)setTimeout(step,tries<12?100:240);else stopMo();
+ }
+ try{
+  if(document.documentElement){
+   mo=new MutationObserver(function(){
+    if(window.__axKidResGen!==gen||notified){stopMo();return;}
+    var vm=cur()||document.querySelector('video');
+    if(vm)applyOnVideo(vm);
+    fwdKids();
+   });
+   mo.observe(document.documentElement,{childList:true,subtree:true});
+  }
+ }catch(em){}
+ step();
+}catch(e){}
+}
 function area(v){
 var r=v.getBoundingClientRect();
 var w=Math.max(0,Math.min(r.right,innerWidth)-Math.max(r.left,0));
@@ -1191,18 +1921,37 @@ try{
 if(!v||v.tagName!=='VIDEO')return true;
 if(pipOn&&v===vid)return false;
 var mp=document.getElementById('movie_player')||document.getElementById('shorts-player');
-if(mp&&mp.contains&&mp.contains(v))return false;
-if((v.videoWidth>0&&v.videoWidth<140)||(v.videoHeight>0&&v.videoHeight<140))return true;
+if(mp&&mp.contains&&mp.contains(v)){
+if(mp.classList&&(mp.classList.contains('ad-showing')||mp.classList.contains('ad-interrupting')))return true;
+return false;
+}
+if(v.closest&&v.closest('ytm-video-preview-renderer,ytd-video-preview,#inline-preview-player,.ytm-inline-preview-player,.vjs-ad-playing,.jw-flag-ads,.ima-ad-container,[class*="ad-container" i],[class*="ad-slot" i]'))return true;
+if((v.videoWidth>0&&v.videoWidth<200)||(v.videoHeight>0&&v.videoHeight<140))return true;
 var dur=v.duration;
-if(isFinite(dur)&&dur>0&&dur<3.0)return true;
-if(v.getAttribute('aria-hidden')==='true'||v.getAttribute('role')==='presentation')return true;
+if(isFinite(dur)&&dur>0&&dur<5.0)return true;
+var rl=(v.getAttribute('role')||'').toLowerCase();
+if(v.getAttribute('aria-hidden')==='true'||rl==='presentation'||rl==='img')return true;
 var src=(v.currentSrc||v.getAttribute('src')||'').toLowerCase();
-if(src&&(src.indexOf('tenor.com')>=0||src.indexOf('giphy.com')>=0||src.indexOf('twimg.com/tweet_video')>=0||src.indexOf('.gif')>=0))return true;
+if(src&&/(tenor\.com|giphy\.com|twimg\.com\/tweet_video|lottiefiles\.com|lordicon\.com|doubleclick\.net|googlesyndication\.com|imasdk\.googleapis\.com|\.(?:gif|gifv|apng)(?:[?#]|$))/.test(src))return true;
+var inRealP=!!(v.controls||(v.closest&&v.closest('.html5-video-player,.jwplayer,.video-js,.plyr,.artplayer-app,.dplayer,.xgplayer,.shaka-video-container,.clappr-player,[data-plyr],.vjs-tech')));
 var silent=!!(v.muted||v.volume<0.01);
-var noAudio=(typeof v.webkitAudioDecodedByteCount==='number'&&v.currentTime>1.0&&v.webkitAudioDecodedByteCount===0);
-if(v.loop&&!v.controls&&(silent||noAudio)&&(isFinite(dur)&&dur>0&&dur<=15))return true;
-if(v.autoplay&&silent&&!v.controls&&(v.loop||(isFinite(dur)&&dur>0&&dur<=12)))return true;
-if(silent||noAudio){
+var noAudio=(typeof v.webkitAudioDecodedByteCount==='number'&&v.currentTime>1.2&&v.webkitAudioDecodedByteCount===0);
+var cid='';
+try{var pe=v.parentElement,gp=pe&&pe.parentElement;cid=((typeof v.className==='string'?v.className:'')+' '+(v.id||'')+' '+(pe&&typeof pe.className==='string'?pe.className:'')+' '+(gp&&typeof gp.className==='string'?gp.className:'')).toLowerCase();}catch(ec){}
+if(/(?:^|[\s_-])(ad-video|preroll|midroll|sponsor-video)(?:$|[\s_-])/.test(cid))return true;
+if(!inRealP&&(silent||noAudio)){
+var isBgCover=false;
+try{var cs=getComputedStyle(v);isBgCover=(cs.objectFit==='cover'&&(cs.position==='fixed'||cs.position==='absolute'||parseInt(cs.zIndex,10)<0||cs.pointerEvents==='none'));}catch(ecs){}
+if(v.loop&&isBgCover)return true;
+if(v.loop&&(!isFinite(dur)||dur<=60))return true;
+if(isBgCover&&(!isFinite(dur)||dur<=45))return true;
+if(/(?:^|[\s_-])(hero|banner|background|bg-?vid|ambient|decorative|showcase|promo|feature-vid|gif|sticker|emoji|avatar|hover|preview|thumb|thumbnail|teaser|spinner|loader)(?:$|[\s_-])/.test(cid)&&(!isFinite(dur)||dur<=60))return true;
+if(v.closest&&v.closest('a[href],button,header,nav')&&(!isFinite(dur)||dur<=45))return true;
+}
+if(isFinite(dur)&&dur>=30&&(!v.videoWidth||(v.videoWidth>=200&&v.videoHeight>=140)))return false;
+if(src&&/(?:\/|[-_])(?:bg-?vid|ambient|decorative|spinner|loader|sticker|emoji|hover-?preview)(?:\/|[-_.]|$)/.test(src))return true;
+if(v.autoplay&&(silent||noAudio)&&!inRealP&&(v.loop||(isFinite(dur)&&dur>0&&dur<=20)))return true;
+if((silent||noAudio)&&(!isFinite(dur)||dur<20)&&v.videoWidth<360){
 try{if(getComputedStyle(v).pointerEvents==='none')return true;}catch(e){}
 }
 return false;
@@ -1273,7 +2022,7 @@ if(isDecorativeVid(v))return false;
 if((location.hostname||'').toLowerCase()==='music.youtube.com')return isYtMusicVideoMode(v);
 if(pipOn&&v===vid)return true;
 if(!isElemVisible(v))return false;
-return area(v)>=9600;
+return area(v)>=12000;
 }catch(e){return false;}
 }
 function playingVideo(){
@@ -1652,9 +2401,15 @@ XMLHttpRequest.prototype.__lqSp=true;
 try{
 var MP=HTMLMediaElement.prototype,oPause=MP.pause,oPlay=MP.play;
 MP.pause=function(){
+var userTapNow=(Date.now()-(window.__aurexLastTapAt||0))<1500;
+if(!userTapNow){
 if(pipOn&&this===vid&&!allow)return;
 if(audioPipOn&&(this===lastAudio||this.tagName==='AUDIO')&&!allow&&!audioUserPaused)return;
 if(retUntil&&this===retVid&&Date.now()<retUntil&&!allow)return;
+}else{
+retUntil=0;retPlay=false;pipTransUntil=0;window.__aurexBgTransitionUntil=0;
+if(syncIv){clearInterval(syncIv);syncIv=0;}
+}
 return oPause.apply(this,arguments);
 };
 MP.play=function(){
@@ -1688,10 +2443,9 @@ blockFs(Element.prototype,['requestFullscreen','webkitRequestFullscreen','webkit
 blockFs(HTMLVideoElement.prototype,['webkitEnterFullscreen','webkitEnterFullScreen']);
 }catch(e){}
 document.addEventListener('timeupdate',function(e){var t=e.target;if(t&&t.tagName==='VIDEO'&&!t.paused)lastPlayAt=Date.now();},true);
-function endRetGuard(){if(Date.now()-retStart>450){retUntil=0;retPlay=false;}}
-document.addEventListener('touchstart',endRetGuard,true);
+function endRetGuard(){window.__aurexLastTapAt=Date.now();retUntil=0;retPlay=false;pipTransUntil=0;window.__aurexBgTransitionUntil=0;if(syncIv){clearInterval(syncIv);syncIv=0;}}
+['pointerdown','touchstart','click','keydown'].forEach(function(ev){document.addEventListener(ev,endRetGuard,true);});
 document.addEventListener('touchstart',function(){hold=false;holdVid=null;},true);
-document.addEventListener('keydown',endRetGuard,true);
 function doPlay(v){allow=true;try{var p=oPlayCall(v);if(p&&p.catch)p.catch(function(){});}catch(e){}allow=false;}
 function oPlayCall(v){return HTMLMediaElement.prototype.play.call(v);}
 function doPause(v){allow=true;try{v.pause();}catch(e){}allow=false;}
@@ -1757,7 +2511,26 @@ var i,j;
 for(i=0;i<vs.length;i++)imp(v,vs[i][0],vs[i][1]);
 """
 private val PIP_JS_P2 = """for(i=0;i<marked.length;i++)for(j=0;j<ANC_STY.length;j++)imp(marked[i],ANC_STY[j][0],ANC_STY[j][1]);
+hideSiblings();
 compensate();
+}
+function hideSiblings(){
+try{
+var c=vid;
+while(c&&c.parentNode&&c!==document.body&&c!==document.documentElement){
+var p=c.parentNode;
+if(p.children){
+for(var si=0;si<p.children.length;si++){
+var ch=p.children[si];
+if(ch===c||ch.nodeType!==1)continue;
+var tn=ch.tagName;
+if(tn==='STYLE'||tn==='SCRIPT'||tn==='LINK')continue;
+imp(ch,'display','none');imp(ch,'visibility','hidden');imp(ch,'opacity','0');imp(ch,'pointer-events','none');
+}
+}
+c=p.host||p;
+}
+}catch(e){}
 }
 var offX=0,offY=0;
 function compensate(){
@@ -1818,28 +2591,77 @@ function schedEnforce(){
 if(wdRaf||!pipOn)return;
 try{wdRaf=requestAnimationFrame(function(){wdRaf=0;enforce();});}catch(e){wdRaf=0;enforce();}
 }
-function onLayoutEvent(){schedEnforce();setTimeout(schedEnforce,120);setTimeout(schedEnforce,450);}
+var vfLastAt=0,vfLastT=-1,vfLastF=-1,vfRevAt=0,vfCbId=0,vfVid=null;
+function hookVfc(v){
+try{
+if(!v||frameMode||typeof v.requestVideoFrameCallback!=='function')return;
+if(vfVid===v&&vfCbId)return;
+vfVid=v;vfLastAt=Date.now();
+var onF=function(){
+vfCbId=0;
+if(!pipOn||vid!==v)return;
+vfLastAt=Date.now();
+try{vfCbId=v.requestVideoFrameCallback(onF);}catch(e){}
+};
+vfCbId=v.requestVideoFrameCallback(onF);
+}catch(e){}
+}
+function checkFrozenFrame(){
+try{
+if(!pipOn||frameMode)return;
+var v=cur();
+if(!v||v.paused||v.ended||v.readyState<3||isAd(ytp())){vfLastT=-1;vfLastF=-1;return;}
+hookVfc(v);
+var now=Date.now(),ct=v.currentTime||0,fc=frames(v);
+if(vfLastT<0){vfLastT=ct;vfLastF=fc;if(!vfLastAt)vfLastAt=now;return;}
+var dt=ct-vfLastT;
+if(dt>=0.75){
+var hasVfc=typeof v.requestVideoFrameCallback==='function';
+var stalled=hasVfc?(now-vfLastAt>=1150):(fc>=0&&fc===vfLastF);
+vfLastT=ct;vfLastF=fc;
+if(stalled&&(now-vfRevAt>2400)){
+vfRevAt=now;
+revive(true);
+}
+}else if(dt<-0.2){vfLastT=ct;vfLastF=fc;}
+}catch(e){}
+}
+function onLayoutEvent(){
+offX=0;offY=0;
+schedEnforce();
+setTimeout(function(){if(pipOn){offX=0;offY=0;applyLayout();}},120);
+setTimeout(function(){if(pipOn){offX=0;offY=0;applyLayout();}},420);
+}
 function startWatchdog(){
 stopWatchdog();
+vfLastAt=Date.now();vfLastT=-1;vfLastF=-1;
 try{
-wdObs=new MutationObserver(enforce);
+wdObs=new MutationObserver(function(ms){
+var hasChild=false;
+for(var mi=0;mi<ms.length;mi++){if(ms[mi].type==='childList'){hasChild=true;break;}}
+if(hasChild)hideSiblings();
+enforce();
+});
 var cfg={attributes:true,attributeFilter:['style','class','hidden','width','height']};
+var ancCfg={attributes:true,attributeFilter:['style','class','hidden','width','height'],childList:true};
 wdObs.observe(vid,cfg);
-for(var i=0;i<marked.length;i++)wdObs.observe(marked[i],cfg);
+for(var i=0;i<marked.length;i++)wdObs.observe(marked[i],ancCfg);
 }catch(e){wdObs=null;}
+if(vid&&!frameMode)hookVfc(vid);
 window.addEventListener('resize',onLayoutEvent,true);
 window.addEventListener('orientationchange',onLayoutEvent,true);
-wdIv=setInterval(schedEnforce,400);
+wdIv=setInterval(function(){schedEnforce();checkFrozenFrame();},400);
 }
 function stopWatchdog(){
 try{if(wdObs)wdObs.disconnect();}catch(e){}
 wdObs=null;
+try{if(vfVid&&vfCbId&&vfVid.cancelVideoFrameCallback)vfVid.cancelVideoFrameCallback(vfCbId);}catch(e){}
+vfCbId=0;vfVid=null;vfLastT=-1;vfLastF=-1;
 window.removeEventListener('resize',onLayoutEvent,true);
 window.removeEventListener('orientationchange',onLayoutEvent,true);
 if(wdIv){clearInterval(wdIv);wdIv=0;}
 if(wdRaf){try{cancelAnimationFrame(wdRaf);}catch(e){}wdRaf=0;}
 }
-var BLK_POSTER='data:image/gif;base64,R0lGODlhAQABAIAAAAUEBAAAACwAAAAAAQABAAACAkQBADs=';
 function enter(autoPlay){
 if(pipOn&&vid&&vid.isConnected){if(autoPlay&&!frameMode){userPaused=false;if(vid.paused&&!vid.ended)doPlay(vid);}return true;}
 var pv=playingVideo(),kf=pickKid(pv,false);
@@ -1860,7 +2682,7 @@ if(!v)return false;
 frameMode=!!kf;kidRoute=kf?kf.k.win:null;
 var loading=!frameMode&&v.readyState<3&&!v.ended;
 var hiccup=!frameMode&&v.paused&&!v.ended&&(autoPlay||loading||(lastPlayAt>0&&Date.now()-lastPlayAt<1500));
-vid=v;pipOn=true;window.__lqPipOn=true;userPaused=(frameMode||hiccup||autoPlay)?false:(v.paused&&!v.ended);offX=0;offY=0;
+vid=v;pipOn=true;window.__lqPipOn=true;try{if(window.__aurexDark&&window.__aurexDark.syncPip)window.__aurexDark.syncPip(true);}catch(ed){}userPaused=(frameMode||hiccup||autoPlay)?false:(v.paused&&!v.ended);offX=0;offY=0;
 try{
 Object.defineProperty(document,'hidden',{configurable:true,get:function(){return false;}});
 Object.defineProperty(document,'visibilityState',{configurable:true,get:function(){return 'visible';}});
@@ -1869,13 +2691,13 @@ if(!frameMode){
 vid.addEventListener('pause',onNativePause);vid.addEventListener('play',onNativePlay);
 try{
 if(!('__lqOldPoster' in vid))vid.__lqOldPoster=vid.hasAttribute('poster')?vid.getAttribute('poster'):null;
-vid.setAttribute('poster',BLK_POSTER);
+vid.removeAttribute('poster');
 }catch(e){}
 }
 st=document.createElement('style');st.id='__lqPipStyle';
 st.textContent='html,body{overflow:hidden!important;background:#000!important;filter:none!important;-webkit-filter:none!important;backdrop-filter:none!important}'
 +'html>*:not(body):not(head){display:none!important}'
-+'body *,body *::before,body *::after{visibility:hidden!important}'
++'body *:not(['+ATTR+']):not(['+ANC+']){visibility:hidden!important;opacity:0!important;pointer-events:none!important}body *::before,body *::after{visibility:hidden!important}'
 +'['+ANC+']{transform:none!important;filter:none!important;perspective:none!important;contain:none!important;content-visibility:visible!important;clip-path:none!important;backdrop-filter:none!important;will-change:auto!important;overflow:visible!important;opacity:1!important;background:none!important;border:0!important;box-shadow:none!important}'
 +'html body video['+ATTR+'],html body iframe['+ATTR+']{visibility:visible!important;display:block!important;position:fixed!important;left:0!important;top:0!important;right:0!important;bottom:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;transform:none!important;object-fit:contain!important;background:#000!important;z-index:2147483647!important;opacity:1!important;pointer-events:none!important;filter:none!important;-webkit-filter:none!important;will-change:auto!important}'
 +'html,body{overscroll-behavior:none!important;touch-action:none!important;scroll-behavior:auto!important}'
@@ -1889,8 +2711,9 @@ if(el.nodeType===1){if(el===document.documentElement)break;el.setAttribute(ANC,'
 applyLayout();
 startWatchdog();
 try{window.dispatchEvent(new Event('resize'));}catch(e){}
-if(frameMode&&kidRoute){try{kidRoute.postMessage({lq:1,t:'enter'},'*');}catch(e){}}
+if(frameMode&&kidRoute){try{kidRoute.postMessage({lq:1,t:'enter',a:!!autoPlay},'*');if(fitMode!=='contain'||zoomV!==1)kidRoute.postMessage({lq:1,t:'cmd',f:'fit',a:[fitMode,zoomV]},'*');}catch(e){}}
 if(hiccup||autoPlay){allowUntil=Date.now()+2500;if(!frameMode&&v.paused&&!v.ended)doPlay(v);setTimeout(function(){if(pipOn&&vid===v&&v.paused&&!v.ended&&!userPaused)doPlay(v);},280);setTimeout(function(){if(pipOn&&vid===v&&v.paused&&!v.ended&&!userPaused)doPlay(v);},750);}
+if(!isTop)setTimeout(pushKidInfo,30);
 return true;
 }
 function exit(){
@@ -1909,7 +2732,7 @@ window.__aurexExplicitUserPause=false;
 window.__aurexBgTransitionStart=now;
 window.__aurexBgTransitionUntil=Math.max(window.__aurexBgTransitionUntil||0,now+4200);
 }
-pipOn=false;window.__lqPipOn=false;offX=0;offY=0;
+pipOn=false;window.__lqPipOn=false;try{if(window.__aurexDark&&window.__aurexDark.syncPip)window.__aurexDark.syncPip(false);}catch(ed){}offX=0;offY=0;
 try{if(vid){vid.removeEventListener('pause',onNativePause);vid.removeEventListener('play',onNativePlay);}}catch(e){}
 stopWatchdog();
 try{
@@ -1920,7 +2743,7 @@ marked=[];
 try{if(vid){vid.removeAttribute(ATTR);if('__lqOldPoster' in vid){if(vid.__lqOldPoster!==null)vid.setAttribute('poster',vid.__lqOldPoster);else vid.removeAttribute('poster');delete vid.__lqOldPoster;}}}catch(e){}
 restoreImp();
 fitMode='contain';zoomV=1;
-if(st&&st.parentNode)st.parentNode.removeChild(st);
+if(st&&st.parentNode)st.parentNode.removeChild(st);try{ensureCueHideStyle(false);}catch(e){}
 delete document.hidden;delete document.visibilityState;
 }catch(e){}
 st=null;vid=null;
@@ -2002,30 +2825,53 @@ sync_();
 setTimeout(sync_,1200);
 }
 function pause(){if(fwd('pause'))return;swEnd(false);pipTransUntil=0;skipLoadUntil=0;userPaused=true;var v=cur();if(v)doPause(v);setTimeout(report,120);}
-function resume(){if(fwd('resume'))return;var v=cur();if(v&&v.paused&&!v.ended&&!userPaused&&!window.__aurexExplicitUserPause){var mp=ytp();allow=true;try{if(mp&&mp.playVideo)mp.playVideo();}catch(e){}allow=false;doPlay(v);}setTimeout(report,120);}
+function resume(){if(fwd('resume'))return;var v=cur();if(pipTransUntil&&Date.now()<pipTransUntil&&!window.__aurexExplicitUserPause)userPaused=false;if(v&&v.paused&&!v.ended&&!userPaused&&!window.__aurexExplicitUserPause){var mp=ytp();allow=true;try{if(mp&&mp.playVideo)mp.playVideo();}catch(e){}allow=false;doPlay(v);}setTimeout(report,120);}
 function frames(v){try{var q=v.getVideoPlaybackQuality&&v.getVideoPlaybackQuality();return q?q.totalVideoFrames:-1;}catch(e){return -1;}}
-function revive(){
+var reviveBusy=0;
+function revive(force){
 if(!pipOn)return;
-if(fwd('revive'))return;
-var v=cur();if(!v||v.paused||v.ended)return;
-var f0=frames(v),t0=v.currentTime;if(f0<0)return;
+if(fwd('revive',[!!force]))return;
+offX=0;offY=0;applyLayout();
+var v=cur();if(!v||v.ended)return;
+if(v.paused&&!userPaused&&!window.__aurexExplicitUserPause)doPlay(v);
+try{
+var baseT=zoomV===1?'translateZ(0.01px)':'scale('+zoomV+') translateZ(0.01px)';
+imp(v,'transform',baseT);
+void v.offsetHeight;
+requestAnimationFrame(function(){if(pipOn&&vid===v){offX=0;offY=0;applyLayout();}});
+}catch(e){}
+if(v.paused||isAd(ytp()))return;
+var now=Date.now();
+if(now<reviveBusy)return;
+reviveBusy=now+1100;
+var f0=frames(v),t0=v.currentTime;
+if(f0<0)return;
 setTimeout(function(){
 if(!pipOn)return;
 var v2=cur();if(!v2||v2.paused||v2.ended)return;
 if(frames(v2)>f0)return;
 if(v2.readyState<3||v2.currentTime-t0<0.25)return;
 var f1=frames(v2),t1=v2.currentTime;
-try{window.dispatchEvent(new Event('resize'));}catch(e){}
-try{if(st&&st.parentNode){var par=st.parentNode;par.removeChild(st);par.appendChild(st);}}catch(e){}
+try{
+allow=true;
+var ct=v2.currentTime;
+if(isFinite(ct)&&ct>0.1)v2.currentTime=ct;
+allow=false;
+}catch(e){allow=false;}
 setTimeout(function(){
 if(!pipOn)return;
 var v3=cur();if(!v3||v3.paused||v3.ended)return;
 if(frames(v3)>f1)return;
 if(v3.readyState<3||v3.currentTime-t1<0.25)return;
-try{var t=v3.currentTime;allow=true;v3.currentTime=t;}catch(e){}
-allow=false;
-},700);
-},500);
+try{
+allow=true;v3.pause();
+setTimeout(function(){
+if(!pipOn||vid!==v3||userPaused||window.__aurexExplicitUserPause){allow=false;return;}
+doPlay(v3);
+},40);
+}catch(e2){allow=false;}
+},600);
+},450);
 }
 function seek(d){
 if(fwd('seek',[d]))return;
@@ -2042,8 +2888,9 @@ if(ev==='pause'||ev==='ended'||ev==='emptied')setTimeout(report,160);else report
 },true);
 });
 setInterval(function(){if(!pipOn&&!document.hidden&&(last||document.getElementsByTagName('video').length>0))report();},4000);
-setInterval(function(){if(!isTop&&pipOn&&!frameMode){try{window.parent.postMessage({lq:1,t:'info',v:info()},'*');}catch(e){}
-try{var qv=qualities();if(qv)window.parent.postMessage({lq:1,t:'quals',v:qv},'*');}catch(e){}}},500);
+function pushKidInfo(allowNonPip){if(!isTop&&!frameMode&&(pipOn||allowNonPip)){try{var iv=info();if(iv)window.parent.postMessage({lq:1,t:'info',v:iv},'*');}catch(e){}}}
+var kidTick=0;
+setInterval(function(){if(!isTop&&!frameMode){if(pipOn){pushKidInfo(false);if((++kidTick%3)===0){try{var qv=qualities();if(qv)window.parent.postMessage({lq:1,t:'quals',v:qv},'*');}catch(e){}try{var cv=captions();if(cv)window.parent.postMessage({lq:1,t:'caps',v:cv},'*');}catch(e){}}}else if((++kidTick%8)===0&&!document.hidden){var kv=cur();if(kv&&kv.videoWidth>0&&(!kv.paused||kv.currentTime>1.5))pushKidInfo(true);}}},220);
 function ytp(){return document.getElementById('movie_player')||document.getElementById('shorts-player')||document.querySelector('.html5-video-player');}
 function isAd(p){try{return !!(p&&p.classList&&(p.classList.contains('ad-showing')||p.classList.contains('ad-interrupting')));}catch(e){return false;}}
 function pickSync(){
@@ -2128,23 +2975,33 @@ setTimeout(sync_,150);setTimeout(sync_,900);
 return true;
 }catch(e){return false;}
 }
+function stampTopUrl(raw){
+if(!raw||!isTop)return raw;
+try{var o=JSON.parse(raw);o.u=location.href||'';return JSON.stringify(o);}catch(e){return raw;}
+}
 function info(){
 try{
-if(frameMode&&pipOn)return (Date.now()-kidInfoAt<3000)?kidInfo:'';
-var v=cur();if(!v)return '';
+if(frameMode&&pipOn)return (Date.now()-kidInfoAt<6000)?stampTopUrl(kidInfo):'';
+var v=cur();
+if(!v)return (isTop&&kidInfo&&(Date.now()-kidInfoAt<8000))?stampTopUrl(kidInfo):'';
 var d=v.duration;if(!isFinite(d)||d<=0)d=0;
 var swing=(swHold||window.__lqSrc==='pending')?1:0;
 var pl=swHold?(swHold.was?1:0):(window.__lqSrc==='pending'?(userPaused?0:1):((v.paused&&!v.ended)?0:1));
 var bf=swHold?(swHold.was?1:0):(window.__lqSrc==='pending'?1:((!v.paused&&v.readyState<3)?1:0));
+var ccL=readLiveCaptions(v);
 return JSON.stringify({t:v.currentTime,d:d,p:pl,e:v.ended?1:0,r:v.playbackRate||1,
-b:bf,s:swing,ad:isAd(ytp())?1:0});
+b:bf,s:swing,ad:isAd(ytp())?1:0,dec:isDecorativeVid(v)?1:0,aud:isAudibleVid(v)?1:0,
+rs:v.readyState|0,vf:frames(v),
+w:v.videoWidth|0,h:v.videoHeight|0,u:isTop?(location.href||''):'',cc:ccL});
 }catch(e){return '';}
 }
 function seekAbs(t){
 if(fwd('seekAbs',[t]))return;
 var v=cur();if(!v)return;var p=ytp();
+try{if(v.preload==='none')v.preload='auto';}catch(e){}
 try{if(p&&p.seekTo&&!isAd(p))p.seekTo(t,true);else v.currentTime=t;}catch(e){try{v.currentTime=t;}catch(e2){}}
-setTimeout(report,200);
+if(!userPaused&&v.paused&&!v.ended)doPlay(v);
+pushKidInfo();setTimeout(function(){report();pushKidInfo();},60);
 }
 function rate(r){
 if(fwd('rate',[r]))return;
@@ -2152,12 +3009,12 @@ var v=cur();if(!v)return;var p=ytp();
 try{if(r<=2&&p&&p.setPlaybackRate&&!isAd(p))p.setPlaybackRate(r);}catch(e){}
 try{v.playbackRate=Math.min(Math.max(r,0.25),16);}catch(e){}
 }
-function setPlay(b){if(fwd('setPlay',[b]))return;var v=cur();if(!v)return;swEnd(false);if(!b){pipTransUntil=0;skipLoadUntil=0;}userPaused=!b;if(b)doPlay(v);else doPause(v);setTimeout(report,120);}
-function mute(m){if(fwd('mute',[m]))return;var v=cur();if(v)try{v.muted=!!m;}catch(e){}}
+function setPlay(b){if(fwd('setPlay',[b]))return;var v=cur();if(!v)return;swEnd(false);var p=ytp();var jw=null;try{if(typeof window.jwplayer==='function'){var j0=window.jwplayer();if(j0&&j0.play&&j0.pause)jw=j0;}}catch(ej){}if(!b){pipTransUntil=0;skipLoadUntil=0;retUntil=0;retPlay=false;window.__aurexBgTransitionUntil=0;window.__aurexExplicitUserPause=true;if(syncIv){clearInterval(syncIv);syncIv=0;}userPaused=true;allow=true;try{if(p&&p.pauseVideo&&!isAd(p))p.pauseVideo();}catch(e1){}try{if(jw)jw.pause(true);}catch(e2){}allow=false;doPause(v);}else{window.__aurexExplicitUserPause=false;userPaused=false;try{if(v.muted&&v.volume>0)v.muted=false;}catch(e0){}allow=true;try{if(p&&p.playVideo&&!isAd(p))p.playVideo();}catch(e3){}try{if(jw)jw.play(true);}catch(e4){}allow=false;doPlay(v);}pushKidInfo();setTimeout(function(){report();pushKidInfo();},100);}
+function mute(m){if(fwd('mute',[m]))return;try{window.__axYtUserMutedKey=m?((location.pathname||'')+(location.search||'')):'';}catch(em){}var v=cur();if(v)try{v.muted=!!m;}catch(e){}}
 var fitMode='contain',zoomV=1;
 function fit(m,z){
-if(fwd('fit',[m,z]))return;
 fitMode=m||'contain';zoomV=z||1;
+if(fwd('fit',[fitMode,zoomV]))return;
 var v=cur();if(!v)return;
 try{imp(v,'object-fit',fitMode);imp(v,'transform',zoomV===1?'none':'scale('+zoomV+')');}catch(e){}
 }
@@ -2172,14 +3029,25 @@ if(!(j&&j.getQualityLevels&&j.setCurrentQuality&&j.getQualityLevels().length>1))
 return(j&&j.getQualityLevels&&j.setCurrentQuality&&j.getQualityLevels().length>1)?j:null;
 }catch(e){return null;}
 }
+function isHlsObj(h){
+return !!(h&&typeof h==='object'&&Array.isArray(h.levels)&&h.levels.length>1&&('currentLevel' in h));
+}
 function hlsQ(){
 try{
 var v=cur();
-var cands=[window.hls,window.hlsPlayer,window.HlsPlayer,window.xplayer&&window.xplayer.hls,window.xplayer&&window.xplayer._hls,window.player&&window.player.hls,v&&v.hls,v&&v._hls];
+var cands=[window.__axHlsInst,window.hls,window.hlsPlayer,window.HlsPlayer,window.art&&window.art.hls,window.dp&&window.dp.hls,window.plyr&&window.plyr.hls,window.xplayer&&window.xplayer.hls,window.xplayer&&window.xplayer._hls,window.player&&window.player.hls,window.player&&window.player._hls,v&&v.hls,v&&v._hls];
 for(var i=0;i<cands.length;i++){
-var h=cands[i];
-if(h&&h.levels&&h.levels.length>1&&('currentLevel' in h))return h;
+if(isHlsObj(cands[i]))return cands[i];
 }
+try{
+var keys=Object.keys(window);
+for(var ki=0;ki<keys.length&&ki<120;ki++){
+var kv=window[keys[ki]];
+if(!kv||typeof kv!=='object')continue;
+if(isHlsObj(kv))return kv;
+if(kv.hls&&isHlsObj(kv.hls))return kv.hls;
+}
+}catch(e1){}
 try{
 if(window.videojs&&window.videojs.getAllPlayers){
 var ps=window.videojs.getAllPlayers()||[];
@@ -2466,11 +3334,41 @@ hl.currentLevel=(id==='auto')?-1:(isFinite(n)?n:-1);
 }catch(e){}
 }
 var srcTok=0;
-function setSource(url){
+function setSource(url,targetH){
 try{
-if(fwd('setSource',[url])){window.__lqSrc='ok';return 'start';}
+var th=parseInt(targetH,10)||0;
+if(fwd('setSource',[url,th])){window.__lqSrc='ok';return 'start';}
 var v=cur();if(!v||!url)return 'nov';
 url=String(url);
+var hl=hlsQ();
+if(hl&&!hl.__vhs){
+ var lvs=hl.levels||[];
+ for(var li=0;li<lvs.length;li++){
+  var lv=lvs[li],lu=(lv&&(lv.url&&(Array.isArray(lv.url)?lv.url[0]:lv.url)))||'';
+  if(lu&&lu===url){hl.currentLevel=li;window.__lqSrc='ok';return 'start';}
+ }
+ var wh=th;
+ if(!(wh>0)){
+  var hm=url.match(/(?:^|[^0-9])(2160|1440|1080|720|540|480|360|240)p?(?:[^0-9]|$)/i);
+  if(hm)wh=parseInt(hm[1],10);
+ }
+ if(wh>0){
+  for(var lj=0;lj<lvs.length;lj++){
+   var lh=lvs[lj]&&lvs[lj].height|0;
+   if(lh>0&&Math.abs(lh-wh)<=24){hl.currentLevel=lj;window.__lqSrc='ok';return 'start';}
+  }
+ }
+ if(typeof hl.loadSource==='function'){
+  var curT=v.currentTime||0,wasP=(!v.paused&&!v.ended)||!userPaused;
+  try{
+   hl.loadSource(url);
+   if(curT>0.5)setTimeout(function(){try{v.currentTime=curT;}catch(e){}},350);
+   if(wasP)setTimeout(function(){if(v.paused&&!v.ended&&!userPaused)doPlay(v);},450);
+   window.__lqSrc='ok';
+   return 'start';
+  }catch(e){}
+ }
+}
 if(url.indexOf('.m3u8')>=0){
 var ct='';
 try{ct=v.canPlayType('application/vnd.apple.mpegurl')||v.canPlayType('application/x-mpegURL')||'';}catch(e){}
@@ -3405,7 +4303,452 @@ function setAudioTrack(idx){
   },90);
  }catch(e){}
 }
-window.__lqPip={armTransition:armTransition,qualities:qualities,setQuality:setQuality,audioTracks:audioTracks,setAudioTrack:setAudioTrack,setSource:setSource,setPlay:setPlay,mute:mute,fit:fit,info:info,seekAbs:seekAbs,rate:rate,syncOut:syncOut,syncIn:syncIn,enter:enter,exit:exit,toggle:toggle,pause:pause,resume:resume,seek:seek,report:report,revive:revive,enterAudio:enterAudio,exitAudio:exitAudio,setAudioPlay:setAudioPlay,toggleAudio:toggleAudio,nextTrack:nextTrack,prevTrack:prevTrack,hasNextTrack:hasNextTrack,hasAudio:hasAudio,reportAudio:reportAudio};
+var activeCapId='',capTrackRefs={},capMetaMap={},ytSyncOn=false,ytSyncLang='',ytSyncAuto=0;
+function absCapUrl(u){
+ try{
+  var s=String(u||'').trim();
+  if(!s||/^javascript:/i.test(s)||/^data:/i.test(s))return '';
+  return new URL(s,location.href).href;
+ }catch(e){return '';}
+}
+function jwAny(){
+ try{
+  if(!window.jwplayer)return null;
+  var j=window.jwplayer();
+  if(j&&typeof j.getCaptionsList==='function')return j;
+  j=window.jwplayer(0);
+  if(j&&typeof j.getCaptionsList==='function')return j;
+ }catch(e){}
+ return null;
+}
+function hlsAny(){
+ try{
+  var v=cur();
+  var cands=[window.hls,window.hlsPlayer,window.HlsPlayer,window.xplayer&&window.xplayer.hls,window.xplayer&&window.xplayer._hls,window.player&&window.player.hls,v&&v.hls,v&&v._hls];
+  for(var i=0;i<cands.length;i++){
+   var h=cands[i];
+   if(h&&Array.isArray(h.subtitleTracks)&&h.subtitleTracks.length>0)return h;
+  }
+ }catch(e){}
+ return null;
+}
+function vjsPlayers(){
+ try{
+  if(window.videojs&&typeof window.videojs.getAllPlayers==='function')return window.videojs.getAllPlayers()||[];
+ }catch(e){}
+ return [];
+}
+function ytCurVidId(){
+ try{
+  var m=location.href.match(/(?:[?&]v=|\/shorts\/|\/live\/|\/embed\/)([A-Za-z0-9_-]{11})/);
+  return m?m[1]:'';
+ }catch(e){return '';}
+}
+function ytCcBtn(){
+ try{
+  return document.querySelector('button.ytp-subtitles-button,button.ytm-closed-captioning-button,.ytmClosedCaptioningButtonButton,button[aria-label*="Subtitles" i],button[aria-label*="Captions" i]');
+ }catch(e){return null;}
+}
+function ytActiveState(){
+ try{
+  var y=ytp();
+  if(!y)return {on:0,l:'',a:0};
+  var tr=(typeof y.getOption==='function')?(y.getOption('captions','track')||y.getOption('cc','track')):null;
+  var lang=(tr&&typeof tr==='object'&&tr.languageCode)?String(tr.languageCode):'';
+  var vss=(tr&&typeof tr==='object'&&tr.vssId)?String(tr.vssId):'';
+  var isA=(tr&&tr.kind==='asr')||vss.indexOf('a.')===0?1:0;
+  var btn=ytCcBtn();
+  var pressed=btn?btn.getAttribute('aria-pressed'):null;
+  var hasDomCue=!!document.querySelector('.caption-visual-line,.ytp-caption-segment');
+  var on=0;
+  if(lang){
+   on=(pressed==='false'&&!hasDomCue)?0:1;
+  }else if(pressed==='true'||hasDomCue){
+   on=1;
+  }
+  if(on&&!lang){
+   var tl=(typeof y.getOption==='function'&&y.getOption('captions','tracklist'))||[];
+   if(tl&&tl.length){
+    lang=String(tl[0].languageCode||'');
+    isA=(tl[0].kind==='asr'||String(tl[0].vssId||'').indexOf('a.')===0)?1:0;
+   }
+  }
+  return {on:on,l:lang,a:isA};
+ }catch(e){return {on:0,l:'',a:0};}
+}
+function cleanCueTxt(s){
+ try{return String(s||'').replace(/<[^>]+>/g,'').replace(/\{\\[^}]+\}/g,'').replace(/\s+/g,' ').trim();}catch(e){return '';}
+}
+function readLiveCaptions(v){
+ try{
+  var out=[],seen={};
+  function pushLines(raw){
+   var ls=String(raw||'').split('\n');
+   for(var k=0;k<ls.length;k++){
+    var c=cleanCueTxt(ls[k]);
+    if(c&&!seen[c]){seen[c]=1;out.push(c);}
+   }
+  }
+  var y=ytp();
+  if(y&&(ytSyncOn||activeCapId.indexOf('yt:')===0||ytActiveState().on===1)){
+   var lines=document.querySelectorAll('.caption-visual-line');
+   if(lines&&lines.length){
+    for(var li=0;li<lines.length;li++){
+     var ltx=lines[li]&&lines[li].textContent;
+     if(ltx)pushLines(ltx);
+    }
+   }else{
+    var segs=document.querySelectorAll('.ytp-caption-segment,.captions-text span');
+    for(var yi=0;yi<segs.length;yi++){
+     var tx=segs[yi]&&segs[yi].textContent;
+     if(tx)pushLines(tx);
+    }
+   }
+   if(out.length)return out.slice(-2);
+  }
+  if(!activeCapId||!v)return [];
+  var tr=capTrackRefs[activeCapId];
+  if(tr&&tr.activeCues&&tr.activeCues.length){
+   for(var i=0;i<tr.activeCues.length;i++){
+    var ac=tr.activeCues[i];
+    if(ac&&ac.text)pushLines(ac.text);
+   }
+  }
+  if(!out.length&&v.textTracks){
+   for(var j=0;j<v.textTracks.length;j++){
+    var tt=v.textTracks[j];
+    if(!tt||tt.mode==='disabled')continue;
+    if(tt.kind==='metadata'||tt.kind==='chapters'||tt.kind==='descriptions')continue;
+    if(tt.activeCues&&tt.activeCues.length){
+     for(var m=0;m<tt.activeCues.length;m++){
+      var c2=tt.activeCues[m];
+      if(c2&&c2.text)pushLines(c2.text);
+     }
+    }
+   }
+  }
+  return out.slice(-2);
+ }catch(e){return [];}
+}
+function captions(){
+ try{
+  if(frameMode&&pipOn)return (Date.now()-kidCapsAt<6000)?kidCaps:'';
+  var v=cur(),list=[],seen={},refs={},meta={},hasYtTracks=false;
+  var JUNK=/(thumb|thumbs|sprite|sprites|storyboard|storyboards|preview|previews|bif|mosaic|trickplay|scrub|seek_preview|hover|chapters)/i;
+  function addCap(id,lbl,lang,url,isAuto,src,refObj,vssId){
+   var u=absCapUrl(url);
+   if(u&&JUNK.test(u))return;
+   var lb=String(lbl||'').trim()||String(lang||'').trim()||'Captions';
+   if(JUNK.test(lb))return;
+   var baseL=String(lang||'').replace('_','-').split('-')[0].toLowerCase();
+   var key=baseL?(baseL+'|'+(isAuto?1:0)):(u||(lb.toLowerCase()+'|'+(isAuto?1:0)));
+   if(seen[key])return;
+   seen[key]=1;
+   if(refObj)refs[id]=refObj;
+   meta[id]={l:String(lang||''),a:isAuto?1:0,u:u,v:String(vssId||'')};
+   list.push({i:id,n:lb,l:String(lang||''),u:u,a:isAuto?1:0,s:src});
+  }
+  /* 1. YouTube SPA-safe captionTracks (live getPlayerResponse + captions tracklist module) */
+  try{
+   var y=ytp();
+   var curVid=ytCurVidId();
+   var pr=(y&&y.getPlayerResponse&&y.getPlayerResponse())||null;
+   if((!pr||!pr.captions)&&window.ytInitialPlayerResponse){
+    var initId=window.ytInitialPlayerResponse.videoDetails&&window.ytInitialPlayerResponse.videoDetails.videoId;
+    if(!curVid||!initId||initId===curVid)pr=window.ytInitialPlayerResponse;
+   }
+   var ct=pr&&pr.captions&&pr.captions.playerCaptionsTracklistRenderer&&pr.captions.playerCaptionsTracklistRenderer.captionTracks;
+   if(ct&&ct.length){
+    for(var i=0;i<ct.length;i++){
+     var t=ct[i];if(!t||!t.baseUrl)continue;
+     var isA=(t.kind==='asr')||(String(t.vssId||'').indexOf('a.')===0);
+     var nm=(t.name&&(t.name.simpleText||(t.name.runs&&t.name.runs[0]&&t.name.runs[0].text)))||t.languageCode||'Captions';
+     if(isA&&!/auto/i.test(nm))nm=nm+' (Auto)';
+     var bu=String(t.baseUrl);
+     if(bu.indexOf('fmt=')<0)bu+=(bu.indexOf('?')>=0?'&':'?')+'fmt=json3';
+     hasYtTracks=true;
+     addCap('yt:'+i,nm,t.languageCode||'',bu,isA,'yt',null,t.vssId||'');
+    }
+   }else if(y&&typeof y.getOption==='function'){
+    try{if(typeof y.loadModule==='function')y.loadModule('captions');}catch(e2){}
+    var tl=y.getOption('captions','tracklist')||[];
+    for(var ti0=0;ti0<tl.length;ti0++){
+     var tr0=tl[ti0];if(!tr0)continue;
+     var isA0=(tr0.kind==='asr')||(String(tr0.vssId||'').indexOf('a.')===0);
+     var nm0=tr0.displayName||tr0.languageName||tr0.languageCode||'Captions';
+     if(isA0&&!/auto/i.test(nm0))nm0=nm0+' (Auto)';
+     hasYtTracks=true;
+     addCap('yt:'+ti0,nm0,tr0.languageCode||'','',isA0,'yt',null,tr0.vssId||'');
+    }
+   }
+  }catch(e){}
+  /* 2. HTML5 <video> <track> elements & textTracks (all generic, adult, anime, embed sites) */
+  if(v&&!hasYtTracks){
+   try{
+    var trEls=v.querySelectorAll('track');
+    for(var ti=0;ti<trEls.length;ti++){
+     var te=trEls[ti];
+     var kd=(te.kind||'subtitles').toLowerCase();
+     if(kd!=='subtitles'&&kd!=='captions'&&kd!=='')continue;
+     var tu=te.getAttribute('src')||te.src||'';
+     addCap('tr:'+ti,te.label||te.srclang||('Captions '+(ti+1)),te.srclang||'',tu,false,'dom',te.track||null,'');
+    }
+   }catch(e){}
+   try{
+    var tts=v.textTracks;
+    for(var dj=0;tts&&dj<tts.length;dj++){
+     var dt=tts[dj];if(!dt)continue;
+     var dk=(dt.kind||'').toLowerCase();
+     if(dk!=='subtitles'&&dk!=='captions')continue;
+     var dl=dt.label||dt.language||('Captions '+(dj+1));
+     addCap('dom:'+dj,dl,dt.language||'','',false,'dom',dt,'');
+    }
+   }catch(e){}
+  }
+  /* 3. Video.js remoteTextTracks & textTracks */
+  if(!hasYtTracks){
+   try{
+    var vps=vjsPlayers();
+    for(var vi=0;vi<vps.length;vi++){
+     var vp=vps[vi];if(!vp)continue;
+     var rts=(vp.remoteTextTracks&&vp.remoteTextTracks())||(vp.textTracks&&vp.textTracks());
+     if(!rts)continue;
+     for(var vj=0;vj<rts.length;vj++){
+      var vt=rts[vj];if(!vt)continue;
+      var vk=(vt.kind||'subtitles').toLowerCase();
+      if(vk!=='subtitles'&&vk!=='captions'&&vk!=='')continue;
+      addCap('vjs:'+vi+'_'+vj,vt.label||vt.language||('Captions '+(vj+1)),vt.language||'',vt.src||'',false,'dom',vt,'');
+     }
+    }
+   }catch(e){}
+  }
+  /* 4. JW Player captions */
+  try{
+   var jw=jwAny();
+   if(jw){
+    var jcl=jw.getCaptionsList()||[];
+    for(var ji=0;ji<jcl.length;ji++){
+     var jc=jcl[ji];if(!jc)continue;
+     var jn=String(jc.label||jc.id||'');
+     if(!jn||/^off$/i.test(jn))continue;
+     addCap('jw:'+ji,jn,jc.language||'',jc.file||'',false,'jw',null,'');
+    }
+   }
+  }catch(e){}
+  /* 5. hls.js subtitleTracks */
+  try{
+   var hl=hlsAny();
+   if(hl){
+    for(var hi=0;hi<hl.subtitleTracks.length;hi++){
+     var ht=hl.subtitleTracks[hi];if(!ht)continue;
+     addCap('hls:'+hi,ht.name||ht.lang||('Subtitles '+(hi+1)),ht.lang||'',ht.url||'',false,'hls',null,'');
+    }
+   }
+  }catch(e){}
+  /* 6. Adult & streaming player configs (Pornhub, xHamster, XVideos) */
+  try{
+   for(var gk in window){
+    if(gk.indexOf('flashvars_')===0){
+     var fv=window[gk];
+     var cc=fv&&(fv.closedCaptionsFile||fv.subtitles||fv.captions);
+     if(typeof cc==='string')addCap('ph:0','English','en',cc,false,'site',null,'');
+     else if(Array.isArray(cc)){
+      for(var pi=0;pi<cc.length;pi++){
+       var p0=cc[pi];
+       if(p0&&(p0.url||p0.file||p0.src))addCap('ph:'+pi,p0.label||p0.lang||'Captions',p0.lang||'',p0.url||p0.file||p0.src,false,'site',null,'');
+      }
+     }
+    }
+   }
+  }catch(e){}
+  try{
+   var xh=(window.initials&&window.initials.xplayerSettings&&window.initials.xplayerSettings.subtitles)
+    ||(window.initials&&window.initials.videoModel&&window.initials.videoModel.subtitles)
+    ||(window.xplayer&&window.xplayer.subtitles);
+   if(xh&&typeof xh==='object'){
+    if(Array.isArray(xh)){
+     for(var xai=0;xai<xh.length;xai++){
+      var xa=xh[xai];
+      if(xa&&(xa.url||xa.src||xa.file))addCap('xh:'+xai,xa.label||xa.lang||'Captions',xa.lang||'',xa.url||xa.src||xa.file,false,'site',null,'');
+     }
+    }else{
+     var xk=Object.keys(xh);
+     for(var xi=0;xi<xk.length;xi++){
+      var xv=xh[xk[xi]];
+      var xu=(typeof xv==='string')?xv:(xv&&(xv.url||xv.src||xv.file));
+      if(xu)addCap('xh:'+xi,(xv&&xv.label)||xk[xi],xk[xi],xu,false,'site',null,'');
+     }
+    }
+   }
+  }catch(e){}
+  try{
+   var xp=window.html5player;
+   if(xp&&xp.subtitles&&Array.isArray(xp.subtitles)){
+    for(var xvi=0;xvi<xp.subtitles.length;xvi++){
+     var xvs=xp.subtitles[xvi];
+     if(xvs&&(xvs.url||xvs.src))addCap('xv:'+xvi,xvs.label||xvs.lang||'Captions',xvs.lang||'',xvs.url||xvs.src,false,'site',null,'');
+    }
+   }
+  }catch(e){}
+  /* 7. Performance Resource Timing sweep (skip raw YouTube timedtext when YouTube tracks exist!) */
+  if(!hasYtTracks){
+   try{
+    if(window.performance&&performance.getEntriesByType){
+     var ents=performance.getEntriesByType('resource')||[];
+     var rIdx=0;
+     for(var ri=ents.length-1;ri>=0&&rIdx<8;ri--){
+      var rn=ents[ri]&&ents[ri].name;
+      if(!rn||rn.length>1500||JUNK.test(rn)||rn.indexOf('/api/timedtext')>=0)continue;
+      if(/\.(vtt|webvtt|srt|ttml|ass)(\?|#|$)/i.test(rn)){
+       addCap('perf:'+(rIdx++),'','',rn,false,'perf',null,'');
+      }
+     }
+    }
+   }catch(e){}
+  }
+  capTrackRefs=refs;
+  capMetaMap=meta;
+  var ys=ytActiveState();
+  return JSON.stringify({l:list,c:activeCapId,ytOn:ys.on,ytLang:ys.l,ytAuto:ys.a});
+ }catch(e){return '';}
+}
+function ensureCueHideStyle(hide){
+ try{
+  var hid='__aurexCueHide';
+  var el=document.getElementById(hid);
+  if(hide&&!el){
+   el=document.createElement('style');el.id=hid;
+   el.textContent='video::cue{opacity:0!important;color:transparent!important;background:transparent!important;}.ytp-caption-window-container,.caption-window{opacity:0!important;pointer-events:none!important;}';
+   (document.head||document.documentElement).appendChild(el);
+  }else if(!hide&&el){
+   el.remove();
+  }
+ }catch(e){}
+}
+function applyYtTrackNow(y,lang,isAuto){
+ try{
+  if(!y||typeof y.setOption!=='function')return;
+  var base=String(lang||'').replace('_','-').split('-')[0].toLowerCase();
+  var wantAuto=!!isAuto;
+  var tl=(typeof y.getOption==='function'&&y.getOption('captions','tracklist'))||[];
+  var pick=null;
+  for(var i=0;i<tl.length;i++){
+   var t=tl[i];if(!t)continue;
+   var tb=String(t.languageCode||'').replace('_','-').split('-')[0].toLowerCase();
+   var ta=(t.kind==='asr')||(String(t.vssId||'').indexOf('a.')===0);
+   if(tb===base&&ta===wantAuto){pick=t;break;}
+  }
+  if(!pick){
+   for(var j=0;j<tl.length;j++){
+    var t2=tl[j];if(!t2)continue;
+    var tb2=String(t2.languageCode||'').replace('_','-').split('-')[0].toLowerCase();
+    if(tb2===base){pick=t2;break;}
+   }
+  }
+  if(!pick){
+   pick={languageCode:lang,vssId:(wantAuto?'a.':'')+lang};
+   if(wantAuto)pick.kind='asr';
+  }
+  y.setOption('captions','track',pick);
+ }catch(e){}
+}
+function syncYtCaption(lang,isAuto){
+ try{
+  if(fwd('syncYtCaption',[lang,isAuto]))return;
+  var l=String(lang||'').trim();
+  var a=!!isAuto;
+  var y=ytp();
+  if(!l){
+   ytSyncOn=false;ytSyncLang='';ytSyncAuto=0;
+   activeCapId='';
+   ensureCueHideStyle(false);
+   if(y){
+    try{if(typeof y.setOption==='function')y.setOption('captions','track',{});}catch(e){}
+   }
+   var bOff=ytCcBtn();
+   if(bOff&&bOff.getAttribute('aria-pressed')==='true'){try{bOff.click();}catch(e){}}
+   return;
+  }
+  var curSt=ytActiveState();
+  var curBase=String(curSt.l||'').replace('_','-').split('-')[0].toLowerCase();
+  var wantBase=l.replace('_','-').split('-')[0].toLowerCase();
+  var alreadySame=(curSt.on===1&&curBase===wantBase&&(!!curSt.a)===a);
+  ytSyncOn=true;ytSyncLang=l;ytSyncAuto=a?1:0;
+  activeCapId='yt:'+l+':'+(a?1:0);
+  ensureCueHideStyle(true);
+  if(alreadySame||!y)return;
+  try{if(typeof y.loadModule==='function')y.loadModule('captions');}catch(e){}
+  try{if(typeof y.toggleSubtitlesOn==='function')y.toggleSubtitlesOn();}catch(e){}
+  var bOn=ytCcBtn();
+  if(bOn&&bOn.getAttribute('aria-pressed')==='false'){try{bOn.click();}catch(e){}}
+  applyYtTrackNow(y,l,a);
+  setTimeout(function(){if(ytSyncOn&&ytSyncLang===l)applyYtTrackNow(ytp(),l,a);},300);
+ }catch(e){}
+}
+function setCaption(id){
+ try{
+  if(fwd('setCaption',[id]))return;
+  activeCapId=String(id||'');
+  var v=cur();
+  if(v&&v.textTracks){
+   for(var i=0;i<v.textTracks.length;i++){
+    try{v.textTracks[i].mode='disabled';}catch(e){}
+   }
+  }
+  try{var jw=jwAny();if(jw&&jw.setCurrentCaptions)jw.setCurrentCaptions(0);}catch(e){}
+  try{var hl=hlsAny();if(hl&&typeof hl.subtitleTrack==='number')hl.subtitleTrack=-1;}catch(e){}
+  if(!activeCapId){
+   syncYtCaption('',false);
+   return;
+  }
+  ensureCueHideStyle(true);
+  if(activeCapId.indexOf('yt:')===0){
+   var ym=capMetaMap[activeCapId];
+   if(ym&&ym.l)syncYtCaption(ym.l,!!ym.a);
+  }else if(activeCapId.indexOf('dom:')===0||activeCapId.indexOf('tr:')===0||activeCapId.indexOf('vjs:')===0){
+   var tr=capTrackRefs[activeCapId];
+   if(!tr&&v&&v.textTracks&&activeCapId.indexOf('dom:')===0){
+    tr=v.textTracks[parseInt(activeCapId.slice(4),10)];
+   }
+   if(tr){tr.mode='hidden';capTrackRefs[activeCapId]=tr;}
+  }else if(activeCapId.indexOf('jw:')===0){
+   var ji=parseInt(activeCapId.slice(3),10);
+   var jw2=jwAny();if(jw2&&jw2.setCurrentCaptions)jw2.setCurrentCaptions(ji);
+  }else if(activeCapId.indexOf('hls:')===0){
+   var hi=parseInt(activeCapId.slice(4),10);
+   var hl2=hlsAny();if(hl2&&typeof hl2.subtitleTrack==='number')hl2.subtitleTrack=hi;
+   if(v&&v.textTracks){
+    for(var k=0;k<v.textTracks.length;k++){
+     var tk2=v.textTracks[k];
+     if(tk2&&(tk2.kind==='subtitles'||tk2.kind==='captions'))tk2.mode='hidden';
+    }
+   }
+  }
+ }catch(e){}
+}
+function fetchCaption(reqId,url){
+ try{
+  if(fwd('fetchCaption',[reqId,url]))return;
+  var id=String(reqId||''),u=String(url||'');
+  function reply(txt){
+   if(isTop){try{window.AurexMedia&&window.AurexMedia.subData&&window.AurexMedia.subData(id,String(txt||''));}catch(e){}}
+   else{try{window.parent.postMessage({lq:1,t:'subdata',id:id,v:String(txt||'')},'*');}catch(e){}}
+  }
+  if(!u){reply('');return;}
+  if(u.indexOf('/api/timedtext')>=0){
+   var lm=u.match(/[?&]tlang=([^&]+)/)||u.match(/[?&]lang=([^&]+)/);
+   var lang=lm?decodeURIComponent(lm[1]).toLowerCase():'';
+   var isA=/[?&]kind=asr\b/i.test(u)?1:0;
+   var ck=(lang.replace('_','-').split('-')[0]||'und')+'|'+isA;
+   if(window.__axYtSubCache&&window.__axYtSubCache[ck]){reply(window.__axYtSubCache[ck]);return;}
+   if(window.__axYtPot&&u.indexOf('pot=')<0){u+=(u.indexOf('?')>=0?'&':'?')+'pot='+window.__axYtPot;}
+  }
+  fetch(u,{credentials:'include'}).then(function(r){return r.ok?r.text():'';}).then(function(t){reply(t||'');}).catch(function(){
+   fetch(u,{credentials:'omit'}).then(function(r2){return r2.ok?r2.text():'';}).then(function(t2){reply(t2||'');}).catch(function(){reply('');});
+  });
+ }catch(e){}
+}
+window.__lqPip={armTransition:armTransition,qualities:qualities,setQuality:setQuality,audioTracks:audioTracks,setAudioTrack:setAudioTrack,captions:captions,setCaption:setCaption,syncYtCaption:syncYtCaption,fetchCaption:fetchCaption,setSource:setSource,setPlay:setPlay,mute:mute,fit:fit,info:info,seekAbs:seekAbs,rate:rate,syncOut:syncOut,syncIn:syncIn,enter:enter,exit:exit,toggle:toggle,pause:pause,resume:resume,seek:seek,report:report,revive:revive,enterAudio:enterAudio,exitAudio:exitAudio,setAudioPlay:setAudioPlay,toggleAudio:toggleAudio,nextTrack:nextTrack,prevTrack:prevTrack,hasNextTrack:hasNextTrack,hasAudio:hasAudio,reportAudio:reportAudio};
 report();
 reportAudio();
 })()"""
@@ -3629,7 +4972,11 @@ class BrowserState(private val act: Activity) {
     var qualityPrompt by mutableStateOf<QualityPrompt?>(null)
     private var lastPrefetch = ""
     private val cacheFallbackTried = HashMap<Int, String>()
-    val blocker = AdBlocker(act)
+    private val lastProtectedUrl = HashMap<Int, String>()
+    private var spareWebView: AurexWebView? = null
+    private var webEngineWarmed = false
+    private val sessionSaveRun = Runnable { saveSessionNow() }
+    val blocker = AdBlocker.shared(act)
 
     /** Smart popup / redirect guard (PopupGuard.kt). Declared before the first tab is created. */
     val guard = PopupGuard()
@@ -3668,6 +5015,9 @@ class BrowserState(private val act: Activity) {
 
     /** Called when the activity goes away, so a later one is not talked to through this (dead) state. */
     fun release() {
+        if (OnlineVideoPip.ownerState === this) {
+            OnlineVideoPip.close(pauseVideo = true, dismissCard = false)
+        }
         privacyStats.persist()
         if (act.isFinishing) clearDataOnExitIfEnabled()
         AppLang.clearWebListener(webLangHook)
@@ -3684,6 +5034,11 @@ class BrowserState(private val act: Activity) {
         quickVaultTabId = null
         securityWarning = null
         sitePermissionPrompt = null
+        act.window?.decorView?.removeCallbacks(sessionSaveRun)
+        saveSessionNow()
+        spareWebView?.let { sw -> runCatching { sw.destroy() } }
+        spareWebView = null
+        lastProtectedUrl.clear()
         earlyHandles.values.forEach { runCatching { it.remove() } }
         earlyHandles.clear()
         earlyScriptSigs.clear()
@@ -3724,6 +5079,7 @@ class BrowserState(private val act: Activity) {
     var incognitoLock by mutableStateOf(prefs.getBoolean("incognitoLock", false))
     /** True after the phone lock was passed for this private visit; cleared once the person is back on normal tabs. */
     var privateUnlocked by mutableStateOf(false)
+    var wallpaperEditorOpen by mutableStateOf(false)
     private var privateAuthBusy = false
     /** Sites the person allowed after the filter blocked them by mistake (never sites on the adult list). */
     val adultAllowed = mutableStateListOf<String>().apply { addAll(prefs.getStringSet("adultAllowed", emptySet()).orEmpty()) }
@@ -3797,6 +5153,8 @@ class BrowserState(private val act: Activity) {
     /** Increments whenever per-website video resolution preferences change. */
     var siteQualityVersion by mutableIntStateOf(0)
     var mediaFab by mutableStateOf(prefs.getBoolean("mediaFab", true))
+    /** Saves non-private online streamed videos to Aurex Player Continue Watching for 7 days. */
+    var saveOnlineVideoHistory by mutableStateOf(MediaHubStore.saveOnlineVideoHistoryEnabled(act))
     /** Master switch of the video downloader. Off = engine not loaded, no video scanning, no download buttons. */
     var videoDownload by mutableStateOf(prefs.getBoolean("videoDl", true))
         private set
@@ -3816,10 +5174,21 @@ class BrowserState(private val act: Activity) {
     var playerHandoffBlackout by mutableStateOf(false)
     /** In-app player mode: the page's own video is full-window with native controls on top (see InlinePlayer.kt). */
     var inlinePlayer by mutableStateOf(false)
+    /** True once the page video is mounted & visible inside InlinePlayer (false briefly while a closed Continue Watching tab loads). */
+    var inlineVideoReady by mutableStateOf(true)
+    var inlinePipExpandSettling by mutableStateOf(false)
+    /** True when InlinePlayer was launched from Aurex Player Continue Watching -> Back/X returns straight to Aurex Player! */
+    var inlineReturnToHub by mutableStateOf(false)
+    /** Tab ID the user was viewing in Aurex Browser before Aurex Player or System PiP borrowed the foreground tab. */
+    var browserReturnTabId: Int = -1
+    /** True when an Internal Mini-PiP tab was promoted to `current` solely to host Android System PiP. */
+    var promotedFromMiniPip: Boolean = false
     /** Opened from the page's fullscreen button on a landscape video: rotate to landscape once. */
     var inlineWantLandscape = false
+    var inlineWantPortrait = false
     /** Live SponsorBlock skip event routed to InlinePlayer HUD toast & Undo pill. */
     var inlineSkipEvent by mutableStateOf<InlineSkipEvent?>(null)
+    private var resumeWatchGen: Long = 0L
     /** Browser chrome (bars, FAB) is hidden in the PiP window and in the in-app player. */
     val bare: Boolean get() = pipMode || inlinePlayer
 
@@ -3827,6 +5196,551 @@ class BrowserState(private val act: Activity) {
      * "Open in player": the SAME <video> the page is playing becomes the player (no second decoder, no reload,
      * no resolve, no buffer: nothing can pause). Falls back to the separate engine only when the page has no video.
      */
+    /**
+     * Opens [videoPageUrl] in a normal tab (reusing an existing tab if already open) and automatically seeks + plays
+     * the page's `<video>` right at [startMs] so Continue Watching NEVER hits a dead end even on Cloudflare/embed sites!
+     */
+    /**
+     * Replays [videoPageUrl] inside its exact real WebView browser environment (cookies, site player,
+     * Desktop/Mobile UA, YouTube PO token, HLS.js / cross-origin iframe embed player, speed, saved timestamp)
+     * with ZERO blocking splash screen:
+     *  - Already open in a tab -> 0ms reuse, instant seek + play + silky spring morph into InlinePlayer!
+     *  - Closed tab -> loads live at maximum speed (DNS pre-warm + cached assets + `preload=auto`) and morphs
+     *    seamlessly into InlinePlayer the exact millisecond the video frame starts playing (top frame or iframe)!
+     */
+    fun openAndResumeVideoInBrowser(
+        videoPageUrl: String,
+        startMs: Long,
+        desktopMode: Boolean? = null,
+        playbackRate: Float = 1f,
+        autoFullscreen: Boolean = true,
+        returnToHub: Boolean = false,
+        preferLandscape: Boolean? = null
+    ) {
+        openPanelRequest = null
+        closePanelsTick++
+        val gen = ++resumeWatchGen
+        val expiresAt = android.os.SystemClock.uptimeMillis() + 30_000L
+        val targetNorm = videoPageUrl.substringBefore('#').trimEnd('/')
+        val targetYtId = YtThumb.idOf(videoPageUrl)
+        val prevBrowserTab = tabs.getOrNull(current)
+        if (returnToHub) {
+            // Preserve the user's real Aurex Browser tab so tapping Aurex Browser later restores it with Internal Mini-PiP!
+            if (prevBrowserTab != null && !(inlinePlayer && inlineReturnToHub) && !promotedFromMiniPip) {
+                browserReturnTabId = prevBrowserTab.id
+            } else if (browserReturnTabId < 0 && prevBrowserTab != null) {
+                browserReturnTabId = prevBrowserTab.id
+            }
+            promotedFromMiniPip = false
+        } else {
+            browserReturnTabId = -1
+            promotedFromMiniPip = false
+        }
+        // Fast YouTube timestamp pre-seek: appending `&t=<sec>s` on cold loads makes YouTube stream
+        // directly from the saved second on chunk 0 instead of buffering 0:00 and re-buffering a seek!
+        val coldLoadUrl = if (targetYtId != null && startMs >= 2_000L) {
+            runCatching {
+                val u = android.net.Uri.parse(videoPageUrl)
+                val b = u.buildUpon().clearQuery()
+                for (q in u.queryParameterNames) {
+                    if (!q.equals("t", ignoreCase = true) && !q.equals("start", ignoreCase = true)) {
+                        u.getQueryParameters(q).forEach { v -> b.appendQueryParameter(q, v) }
+                    }
+                }
+                b.appendQueryParameter("t", "${startMs / 1000L}s")
+                b.build().toString()
+            }.getOrDefault(videoPageUrl)
+        } else videoPageUrl
+
+        val existing = tabs.firstOrNull { t ->
+            !t.incognito && (
+                t.url.substringBefore('#').trimEnd('/') == targetNorm ||
+                    (targetYtId != null && YtThumb.idOf(t.url) == targetYtId)
+                )
+        }
+        val liveWebUrl = existing?.web?.let { w -> runCatching { w.url }.getOrNull() }.orEmpty()
+        val existingLive = existing != null &&
+            existing.web != null &&
+            existing.pendingUrl == null &&
+            existing.error == null &&
+            sameVideoOrPage(liveWebUrl, videoPageUrl)
+        // Arm the dark player veil BEFORE switching tabs so selectTab() NEVER calls __lqPip.exit()
+        // and MainScreen NEVER renders a single frame of Browser chrome/webpage!
+        if (autoFullscreen) {
+            val knownW = if (existingLive) existing.videoWidth else 0
+            val knownH = if (existingLive) existing.videoHeight else 0
+            inlineWantLandscape = when {
+                knownW > 0 && knownH > 0 -> autoLandscape && knownW >= knownH
+                preferLandscape != null -> autoLandscape && preferLandscape
+                else -> false
+            }
+            inlineWantPortrait = when {
+                knownW > 0 && knownH > 0 -> knownH > knownW
+                preferLandscape == false -> true
+                else -> false
+            }
+            inlineReturnToHub = returnToHub
+            inlineVideoReady = false
+            inlinePlayer = true
+        } else if (inlinePlayer) {
+            exitInlinePlayer(allowReturnToHub = false)
+        }
+
+        val targetTab = if (existing != null) {
+            if (prevBrowserTab != null && prevBrowserTab.id != existing.id) {
+                if (prevBrowserTab.hasVideo && !prevBrowserTab.incognito) snapshotInlineBrowserWatch(prevBrowserTab)
+                pauseTabMedia(prevBrowserTab)
+            }
+            selectTab(existing)
+            if (!existingLive) {
+                existing.pendingResumeDesktop = desktopMode
+                existing.pendingResumeVideoMs = startMs.coerceAtLeast(0L)
+                existing.pendingResumeSpeed = playbackRate.coerceIn(0.5f, 3.0f)
+                existing.pendingResumeFullscreen = autoFullscreen
+                existing.pendingResumeGen = gen
+                existing.pendingResumeUntilMs = expiresAt
+                load(existing, coldLoadUrl)
+            }
+            existing
+        } else {
+            val onlyHome = !returnToHub && tabs.size == 1 && tabs[0].isHome && !tabs[0].incognito
+            if (onlyHome) {
+                tabs[0].pendingResumeDesktop = desktopMode
+                tabs[0].pendingResumeVideoMs = startMs.coerceAtLeast(0L)
+                tabs[0].pendingResumeSpeed = playbackRate.coerceIn(0.5f, 3.0f)
+                tabs[0].pendingResumeFullscreen = autoFullscreen
+                tabs[0].pendingResumeGen = gen
+                tabs[0].pendingResumeUntilMs = expiresAt
+                load(tabs[0], coldLoadUrl)
+                tabs[0]
+            } else {
+                val nt = newTab("", incognito = false, defer = false, select = true)
+                nt.pendingResumeDesktop = desktopMode
+                nt.pendingResumeVideoMs = startMs.coerceAtLeast(0L)
+                nt.pendingResumeSpeed = playbackRate.coerceIn(0.5f, 3.0f)
+                nt.pendingResumeFullscreen = autoFullscreen
+                nt.pendingResumeGen = gen
+                nt.pendingResumeUntilMs = expiresAt
+                load(nt, coldLoadUrl)
+                nt
+            }
+        }
+
+        targetTab.pendingResumeVideoMs = startMs.coerceAtLeast(0L)
+        targetTab.pendingResumeSpeed = playbackRate.coerceIn(0.5f, 3.0f)
+        targetTab.pendingResumeFullscreen = autoFullscreen
+        targetTab.pendingResumeGen = gen
+        targetTab.pendingResumeUntilMs = expiresAt
+        claimMediaFocus(targetTab)
+        allowMediaResume()
+
+        val w = wakeWeb(targetTab)
+        runCatching {
+            w.settings.mediaPlaybackRequiresUserGesture = false
+            (w as? AurexWebView)?.armBackgroundTransition(4_500L, forcePlaying = true)
+            w.onResume()
+            w.resumeTimers()
+        }
+
+        if (autoFullscreen) {
+            if (existingLive) {
+                runCatching {
+                    w.evaluateJavascript(
+                        "(function(){try{var p=window.__lqPip;var ok=!!(p&&p.enter&&p.enter(true));if(ok&&p.revive)p.revive(false);return ok;}catch(e){return false;}})()"
+                    ) { res ->
+                        if (res == "true" && targetTab.pendingResumeGen == gen) {
+                            val revealDelay = if (pipMode || pipEntering) 160L else 0L
+                            act.window.decorView.postDelayed({
+                                if (targetTab.pendingResumeGen == gen && inlinePlayer) {
+                                    inlineVideoReady = true
+                                    (w as? AurexWebView)?.reattachVideoSurface(forceVisibilityBounce = true)
+                                }
+                            }, revealDelay)
+                        }
+                    }
+                }
+                act.window.decorView.postDelayed({
+                    if (targetTab.pendingResumeGen == gen && !inlineVideoReady && (targetTab.videoPlaying || targetTab.videoPaused)) {
+                        inlineVideoReady = true
+                    }
+                }, 1_400L)
+            } else {
+                // NEVER dump the user into the browser on slow loads: keep trying to isolate & play inside InlinePlayer.
+                // (Only genuine Cloudflare/CAPTCHA challenges trigger `resumeChallenge` to open the page, and the player
+                // loading screen offers a manual "Open website" button after 10s if a site requires a custom server click.)
+                act.window.decorView.postDelayed({
+                    if (targetTab.pendingResumeGen == gen && !inlineVideoReady && inlinePlayer) {
+                        if (targetTab.videoPlaying || targetTab.videoPaused || targetTab.videoActive) {
+                            runCatching {
+                                w.evaluateJavascript(
+                                    "(function(){try{var p=window.__lqPip;return !!(p&&p.enter&&p.enter(true));}catch(e){return false;}})()"
+                                ) { r ->
+                                    if (r == "true" && targetTab.pendingResumeGen == gen) inlineVideoReady = true
+                                }
+                            }
+                        } else if (targetTab.pendingResumeVideoMs >= 0L) {
+                            injectPendingResumeVideo(targetTab)
+                        }
+                    }
+                }, 4_500L)
+            }
+        } else {
+            inlineReturnToHub = false
+        }
+
+        if (existingLive) {
+            injectPendingResumeVideo(targetTab)
+        }
+    }
+
+    private fun injectPendingResumeVideo(tab: Tab) {
+        val ms = tab.pendingResumeVideoMs
+        if (ms < 0L) return
+        val upNow = android.os.SystemClock.uptimeMillis()
+        if (tab.pendingResumeUntilMs > 0L && upNow > tab.pendingResumeUntilMs) {
+            tab.pendingResumeVideoMs = -1L
+            return
+        }
+        val w = tab.web ?: return
+        val wantFull = tab.pendingResumeFullscreen
+        val spd = tab.pendingResumeSpeed.coerceIn(0.5f, 3.0f)
+        val gen = tab.pendingResumeGen
+        runCatching { w.settings.mediaPlaybackRequiresUserGesture = false }
+        val secStr = String.format(Locale.US, "%.2f", ms / 1000.0)
+        val spdStr = String.format(Locale.US, "%.2f", spd)
+        val js = """(function(){
+            try{
+                if(window.__axResumeGen===$gen)return;
+                window.__axResumeGen=$gen;
+                window.__axResumeEntered=false;
+                var target=$secStr,spd=$spdStr,wantFull=${if (wantFull) "true" else "false"};
+                var tries=0,seeked=false,seekTries=0,isolated=false,challengeSent=false,mo=null;
+                function isYtAdNow(){
+                    try{
+                        var mp=document.getElementById('movie_player')||document.getElementById('shorts-player')||document.querySelector('.html5-video-player');
+                        if(!mp)return false;
+                        if(mp.classList&&(mp.classList.contains('ad-showing')||mp.classList.contains('ad-interrupting')))return true;
+                        if(mp.querySelector&&mp.querySelector('.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.ytp-ad-preview-container'))return true;
+                    }catch(e){}
+                    return false;
+                }
+                function frameCountOf(v){
+                    try{var q=v&&v.getVideoPlaybackQuality&&v.getVideoPlaybackQuality();return q?(q.totalVideoFrames|0):-1;}catch(e){return -1;}
+                }
+                function stopMo(){if(mo){try{mo.disconnect();}catch(e){}mo=null;}}
+                function hasHumanChallenge(){
+                    try{
+                        if(document.querySelector('#challenge-running,#cf-challenge-running,.cf-browser-verification,iframe[src*="challenges.cloudflare.com"],iframe[src*="hcaptcha.com/captcha"],iframe[src*="google.com/recaptcha"]')){
+                            var hasVid=!!document.querySelector('video');
+                            if(!hasVid)return true;
+                        }
+                    }catch(e){}
+                    return false;
+                }
+                function broadcastIframes(){
+                    var ifs=document.getElementsByTagName('iframe');
+                    for(var k=0;k<ifs.length;k++){
+                        try{
+                            var fr=ifs[k];
+                            if(!fr.__axTopIfHook){
+                                fr.__axTopIfHook=$gen;
+                                fr.addEventListener('load',function(){
+                                    try{this.contentWindow.postMessage({lq:1,t:'resume',sec:target,spd:spd,gen:$gen},'*');}catch(el){}
+                                },{passive:true});
+                            }
+                            fr.contentWindow.postMessage({lq:1,t:'resume',sec:target,spd:spd,gen:$gen},'*');
+                        }catch(e){}
+                    }
+                }
+                function clickLazyPlay(){
+                    try{if(typeof window.jwplayer==='function'){var j=window.jwplayer();if(j&&j.play){j.play(true);return;}}}catch(e){}
+                    try{if(window.videojs&&window.videojs.getAllPlayers){var vp=window.videojs.getAllPlayers();if(vp&&vp[0]&&vp[0].play){vp[0].play();return;}}}catch(e){}
+                    var sels=[
+                        '.vjs-big-play-button','.vjs-poster','.jw-icon-display','.jw-display-icon-container','.jw-preview',
+                        '.plyr__control--overlaid','[data-plyr="play"]','.plyr__poster','.art-state','.dplayer-play-icon','.fp-play','.player-poster',
+                        'button.ytp-large-play-button','.ytm-play-button','.player-controls-middle-core-buttons button','.play-overlay','.play_btn',
+                        '[class*="play-btn" i]','[class*="playBtn" i]','[class*="play-button" i]',
+                        'button[aria-label*="Play" i]','[role="button"][aria-label*="Play" i]'
+                    ];
+                    for(var i=0;i<sels.length;i++){
+                        var el=document.querySelector(sels[i]);
+                        if(el){
+                            var r=el.getBoundingClientRect();
+                            if(r.width>=18&&r.height>=18&&r.top>=-20&&r.bottom<=window.innerHeight+40){
+                                try{el.click();}catch(e){}
+                                return;
+                            }
+                        }
+                    }
+                }
+                function tryUnmute(v){
+                    try{if(v&&v.muted){v.muted=false;if(v.volume===0)v.volume=1;}}catch(e){}
+                    try{
+                        var ub=document.querySelector('.ytp-unmute,.ytm-unmute-button,button[aria-label*="Unmute" i]');
+                        if(ub&&ub.offsetWidth>0)ub.click();
+                    }catch(e){}
+                }
+                function finishEnter(){
+                    if(window.__axResumeEntered)return;
+                    window.__axResumeEntered=true;
+                    stopMo();
+                    if(wantFull){
+                        var p=window.__lqPip;
+                        var ok=false;
+                        try{if(p&&p.enter)ok=!!p.enter(true);}catch(e){}
+                        var notifyReady=function(){
+                            try{if(window.AurexMedia&&window.AurexMedia.resumeReady)window.AurexMedia.resumeReady(ok,$gen);}catch(e){}
+                        };
+                        try{requestAnimationFrame(function(){requestAnimationFrame(notifyReady);});}catch(e){setTimeout(notifyReady,32);}
+                    }
+                }
+                function pickTopVideo(){
+                    var mp=document.getElementById('movie_player');
+                    if(mp&&mp.querySelector){var mv=mp.querySelector('video');if(mv)return mv;}
+                    var v=document.querySelector('video.html5-main-video,video[src],video source');
+                    if(v&&v.tagName==='SOURCE')v=v.parentElement;
+                    if(v&&v.tagName==='VIDEO')return v;
+                    var vs=document.getElementsByTagName('video');
+                    var best=null,bestA=-1;
+                    for(var i=0;i<vs.length;i++){
+                        var c=vs[i],r=c.getBoundingClientRect(),a=r.width*r.height+(c.currentSrc||c.src?50000:0);
+                        if(a>bestA){bestA=a;best=c;}
+                    }
+                    return best;
+                }
+                function driveVideo(v){
+                    if(!v)return false;
+                    try{if(v.preload==='none'||v.preload==='metadata')v.preload='auto';}catch(e){}
+                    if(v.readyState<1&&!(v.currentSrc||v.src))return false;
+                    var p=window.__lqPip;
+                    if(isYtAdNow()){
+                        try{if(window.__lqYtAd&&window.__lqYtAd.cheap)window.__lqYtAd.cheap();}catch(ea){}
+                        return false;
+                    }
+                    tryUnmute(v);
+                    if(v.readyState>=1&&v.videoWidth>0&&!seeked&&target>1.5){
+                        var ct=v.currentTime||0;
+                        if(Math.abs(ct-target)<6.0){
+                            seeked=true;
+                        }else if(seekTries<8){
+                            seekTries++;
+                            try{if(p&&p.seekAbs)p.seekAbs(target);else v.currentTime=target;}catch(e){}
+                        }else{
+                            seeked=true;
+                        }
+                    }
+                    if(spd!==1){
+                        try{if(p&&p.rate)p.rate(spd);else v.playbackRate=spd;}catch(e){}
+                    }
+                    try{if(p&&p.setPlay)p.setPlay(true);else if(v.paused){var pr=v.play();if(pr&&pr.catch)pr.catch(function(){});}}catch(e){}
+                    if(wantFull&&!isolated&&p&&p.enter&&v.readyState>=1&&v.videoWidth>0){
+                        try{if(p.enter(true))isolated=true;}catch(e){}
+                    }
+                    var hasDims=v.videoWidth>0&&v.videoHeight>0;
+                    var fc=frameCountOf(v);
+                    var hasFrame=hasDims&&(fc>0||v.readyState>=3);
+                    var playingNow=!v.paused&&!v.ended&&v.readyState>=2&&hasFrame;
+                    var nearTarget=(target<=2.0)||(Math.abs((v.currentTime||0)-target)<10.0)||tries>=30;
+                    if(playingNow&&nearTarget){
+                        finishEnter();
+                        return true;
+                    }
+                    return false;
+                }
+                function run(){
+                    if(window.__axResumeGen!==$gen||window.__axResumeEntered){stopMo();return;}
+                    tries++;
+                    if(tries>=5&&!challengeSent&&hasHumanChallenge()){
+                        challengeSent=true;stopMo();
+                        try{if(window.AurexMedia&&window.AurexMedia.resumeChallenge)window.AurexMedia.resumeChallenge($gen);}catch(ec){}
+                        return;
+                    }
+                    var p=window.__lqPip;
+                    var mp=document.getElementById('movie_player');
+                    var v=pickTopVideo();
+                    if(isYtAdNow()){
+                        try{if(window.__lqYtAd&&window.__lqYtAd.cheap)window.__lqYtAd.cheap();}catch(ea){}
+                        if(tries<150)setTimeout(run,90);else stopMo();
+                        return;
+                    }
+                    if(mp&&typeof mp.playVideo==='function'){
+                        try{if(typeof mp.unMute==='function')mp.unMute();}catch(e){}
+                        if(!seeked&&target>1.5&&v&&v.readyState>=1&&v.videoWidth>0&&typeof mp.seekTo==='function'){
+                            var curMpT=0;try{curMpT=(mp.getCurrentTime&&mp.getCurrentTime())||(v&&v.currentTime)||0;}catch(e){}
+                            if(Math.abs(curMpT-target)<6.0){
+                                seeked=true;
+                            }else if(seekTries<8){
+                                seekTries++;
+                                try{mp.seekTo(target,true);}catch(e){}
+                            }else{
+                                seeked=true;
+                            }
+                        }
+                        if(spd!==1&&typeof mp.setPlaybackRate==='function'){
+                            try{mp.setPlaybackRate(spd);}catch(e){}
+                        }
+                        try{mp.playVideo();}catch(e){}
+                    }
+                    if(v){
+                        if(!v.__axTopResHook){
+                            v.__axTopResHook=$gen;
+                            var onEv=function(){if(window.__axResumeGen===$gen&&!window.__axResumeEntered)driveVideo(v);};
+                            v.addEventListener('loadedmetadata',onEv,{passive:true});
+                            v.addEventListener('canplay',onEv,{passive:true});
+                            v.addEventListener('playing',onEv,{passive:true});
+                        }
+                        if(driveVideo(v))return;
+                    }
+                    if(tries===1||tries%4===0){
+                        broadcastIframes();
+                    }
+                    if(tries===2||tries%5===0){
+                        clickLazyPlay();
+                    }
+                    if(p&&p.info){
+                        try{
+                            var rawI=p.info();
+                            if(rawI){
+                                var info=JSON.parse(rawI);
+                                if(info&&info.ad!==1&&info.w>0&&info.h>0&&(info.vf>0||info.rs>=3)&&(info.p===1||(info.d>0&&info.t>0))){
+                                    var nearI=(target<=2.0)||(Math.abs((info.t||0)-target)<10.0)||tries>=30;
+                                    if(!seeked&&target>1.5&&!nearI&&seekTries<8&&p.seekAbs){seekTries++;p.seekAbs(target);}
+                                    if(spd!==1&&p.rate)p.rate(spd);
+                                    if(p.setPlay)p.setPlay(true);
+                                    if(info.p===1&&nearI){finishEnter();return;}
+                                }
+                            }
+                        }catch(e){}
+                    }
+                    if(tries<130)setTimeout(run,tries<14?65:165);else stopMo();
+                }
+                try{
+                    if(document.documentElement){
+                        mo=new MutationObserver(function(){
+                            if(window.__axResumeGen!==$gen||window.__axResumeEntered){stopMo();return;}
+                            var vm=pickTopVideo();
+                            if(vm)driveVideo(vm);
+                            broadcastIframes();
+                        });
+                        mo.observe(document.documentElement,{childList:true,subtree:true});
+                    }
+                }catch(em){}
+                run();
+            }catch(e){}
+        })()""".trimIndent()
+        runCatching { w.evaluateJavascript(js, null) }
+    }
+
+    /**
+     * Unified Online Watch History saver (normal tabs only):
+     * Simple rule — if the player detected a real video on [tab], save it reliably!
+     * Uses exact JS playback time/duration when available, and falls back to the tab's detected metadata
+     * for cross-origin iframe players where `__lqPip.info()` is unavailable.
+     */
+    /** Clears transient video/media state immediately before starting a new top-level navigation in [tab]. */
+    private fun resetTabMediaForNavigation(tab: Tab) {
+        tab.navGen++
+        tab.videoActive = false
+        tab.videoPlaying = false
+        tab.videoPaused = false
+        tab.videoAudible = false
+        tab.videoDurationSec = 0
+        tab.videoWidth = 0
+        tab.videoHeight = 0
+        tab.videoPlayingStableSince = 0L
+        tab.videoStoppedAt = 0L
+        tab.audioPlaying = false
+        tab.audioPaused = false
+        tab.audioDurationSec = 0
+        tab.audioPlayingStableSince = 0L
+        tab.audioStoppedAt = 0L
+        tab.activeMedia = null
+        (tab.web as? AurexWebView)?.resetMediaState()
+    }
+
+    fun snapshotInlineBrowserWatch(tab: Tab?, fromPlayerOpen: Boolean = false) {
+        if (tab == null || tab.incognito || !saveOnlineVideoHistory) return
+        if (!fromPlayerOpen && !tab.hasVideo) return
+        val w = tab.web ?: return
+        val snapGen = tab.navGen
+        val curUrl = tab.url
+        val snapTitle = tab.title
+        // Never snapshot mid-navigation while tab.url has already switched away from WebView's live document!
+        val liveWebUrl = runCatching { w.url }.getOrNull().orEmpty()
+        if (!liveWebUrl.startsWith("http://", true) && !liveWebUrl.startsWith("https://", true)) return
+        if (!sameVideoOrPage(liveWebUrl, curUrl) && !hostOf(liveWebUrl).equals(hostOf(curUrl), ignoreCase = true)) return
+        if (!MediaHubStore.isAllowedVideoPage(curUrl, null, snapTitle)) return
+        if (!MediaHubStore.isAllowedVideoPage(liveWebUrl, null, snapTitle)) return
+        val bestStream = tab.hlsMasterUrls.lastOrNull() ?: playableMedia(tab)
+        val streamRef = bestStream?.let { tab.mediaRef[it] } ?: curUrl
+        val isHls = bestStream != null && (bestStream in tab.hlsUrls || bestStream in tab.hlsMasterUrls || mediaKind(bestStream) == "HLS")
+        val appCtx = act.applicationContext
+
+        fun commitHistory(effectivePage: String, posMs: Long, durMs: Long, vw: Int, vh: Int, rate: Float) {
+            if (tab.incognito || tab.navGen != snapGen) return
+            VideoPage.resolve(tab) { resolvedUrl, resolvedTitle ->
+                if (tab.incognito || tab.navGen != snapGen) return@resolve
+                val nowLiveW = runCatching { w.url }.getOrNull().orEmpty()
+                if (nowLiveW.isNotEmpty() && !sameVideoOrPage(nowLiveW, curUrl) && !hostOf(nowLiveW).equals(hostOf(curUrl), ignoreCase = true)) return@resolve
+                if (tab.url != curUrl && !sameVideoOrPage(tab.url, curUrl) && !hostOf(tab.url).equals(hostOf(curUrl), ignoreCase = true)) return@resolve
+                val u = resolvedUrl.ifBlank { effectivePage }
+                if (!sameVideoOrPage(u, effectivePage) && !hostOf(u).equals(hostOf(effectivePage), ignoreCase = true) && !YtDlpEngine.isYoutubeUrl(u)) return@resolve
+                val finalTitle = resolvedTitle.ifBlank { snapTitle }
+                if (!MediaHubStore.isAllowedVideoPage(u, bestStream, finalTitle)) return@resolve
+                MediaHubStore.recordOnlineWatch(
+                    ctx = appCtx,
+                    pageUrl = u,
+                    streamUrl = bestStream,
+                    title = finalTitle,
+                    positionMs = posMs,
+                    durationMs = durMs,
+                    referer = streamRef,
+                    isPrivate = tab.incognito,
+                    isHls = isHls,
+                    desktopMode = tab.loadedDesktop ?: desktopOnFor(u, tab),
+                    playbackRate = rate.coerceIn(0.5f, 3.0f),
+                    videoWidth = vw,
+                    videoHeight = vh,
+                    trustedByPlayer = true
+                )
+            }
+        }
+
+        runCatching {
+            w.evaluateJavascript("(function(){try{return window.__lqPip?window.__lqPip.info():'';}catch(e){return '';}})()") { raw ->
+                if (tab.navGen != snapGen) return@evaluateJavascript
+                val nowLiveW = runCatching { w.url }.getOrNull().orEmpty()
+                if (nowLiveW.isNotEmpty() && !sameVideoOrPage(nowLiveW, curUrl) && !hostOf(nowLiveW).equals(hostOf(curUrl), ignoreCase = true)) return@evaluateJavascript
+                val txt = runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull().orEmpty()
+                val o = runCatching { JSONObject(txt) }.getOrNull()
+                if (o == null) {
+                    // Cross-origin iframe fallback ONLY when tab is still on the exact same page with verified video dims!
+                    if (fromPlayerOpen || (tab.videoPlaying && tab.videoWidth >= 200 && tab.videoHeight >= 140)) {
+                        val fbDur = (tab.videoDurationSec.coerceAtLeast(0) * 1000L)
+                        commitHistory(curUrl, 0L, fbDur, tab.videoWidth, tab.videoHeight, 1f)
+                    }
+                    return@evaluateJavascript
+                }
+                if (o.optInt("ad", 0) == 1) return@evaluateJavascript
+                val infoUrl = o.optString("u").trim()
+                // Strict top-frame URL verification: info() ALWAYS stamps location.href -> zero cross-page contamination!
+                if (infoUrl.isEmpty()) return@evaluateJavascript
+                val sameHostOrPage = sameVideoOrPage(infoUrl, curUrl) ||
+                    hostOf(infoUrl).equals(hostOf(curUrl), ignoreCase = true)
+                if (!sameHostOrPage) return@evaluateJavascript
+                val vw = o.optInt("w", 0).takeIf { it > 0 } ?: tab.videoWidth
+                val vh = o.optInt("h", 0).takeIf { it > 0 } ?: tab.videoHeight
+                val posMs = (o.optDouble("t", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+                val durMs = (o.optDouble("d", 0.0) * 1000.0).toLong().coerceAtLeast(0L)
+                    .takeIf { it > 0L } ?: (tab.videoDurationSec.coerceAtLeast(0) * 1000L)
+                if (!fromPlayerOpen && o.optInt("dec", 0) == 1 && durMs < 45_000L) return@evaluateJavascript
+                val effectivePage = infoUrl.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) } ?: curUrl
+                val rate = o.optDouble("r", 1.0).toFloat()
+                commitHistory(effectivePage, posMs, durMs, vw, vh, rate)
+            }
+        }
+    }
+
     fun openPlayer(ctx: android.content.Context, tab: Tab, url: String, accent: Int?, audio: String?) {
         claimMediaFocus(tab)
         val w = tab.web
@@ -3834,19 +5748,137 @@ class BrowserState(private val act: Activity) {
         val wasPlaying = tab.videoPlaying || (w as? AurexWebView)?.isMediaPlaying == true
         allowMediaResume()
         (w as? AurexWebView)?.armBackgroundTransition(2_500L, forcePlaying = wasPlaying)
-        w.evaluateJavascript("(function(){try{var p=window.__lqPip;return !!(p&&p.enter&&p.enter(true));}catch(e){return false;}})()") { r ->
-            if (r == "true") {
+        w.evaluateJavascript(
+            "(function(){try{var p=window.__lqPip;if(!p||!p.enter||!p.enter(true))return '';var raw=p.info?p.info():'';if(raw){var o=JSON.parse(raw);if(o&&o.w>0&&o.h>0)return o.w+'x'+o.h;}return 'ok';}catch(e){return '';}})()"
+        ) { raw ->
+            val r = raw.orEmpty().trim().trim('"')
+            if (r.isNotEmpty() && r != "null") {
+                val parts = r.split('x')
+                if (parts.size == 2) {
+                    val vw = parts[0].toIntOrNull() ?: 0
+                    val vh = parts[1].toIntOrNull() ?: 0
+                    if (vw > 0 && vh > 0) {
+                        tab.videoWidth = vw
+                        tab.videoHeight = vh
+                    }
+                }
+                val kw = tab.videoWidth
+                val kh = tab.videoHeight
+                inlineWantLandscape = autoLandscape && kw > 0 && kh > 0 && kw >= kh
+                inlineWantPortrait = kw > 0 && kh > 0 && kh > kw
                 allowMediaResume()
                 if (fullscreen != null) exitFullscreen()
+                inlineReturnToHub = false
+                inlineVideoReady = true
                 inlinePlayer = true
+                snapshotInlineBrowserWatch(tab, fromPlayerOpen = true)
             } else launchPlayer(ctx, tab, url, accent, audio)
         }
     }
 
-    /** Leaves the in-app player: the video continues seamlessly in the page with zero pause on exit/rotation. */
-    fun exitInlinePlayer() {
+    /** Immediately pauses & veils the currently floating PiP video before switching to a different online video. */
+    fun pauseCurrentForPipSwitch() {
+        val curTab = tabs.getOrNull(current)
+        if (curTab != null) {
+            if (curTab.hasVideo && !curTab.incognito) snapshotInlineBrowserWatch(curTab)
+            pauseTabMedia(curTab)
+        }
+        inlineVideoReady = false
+        inlinePipExpandSettling = true
+    }
+
+    /** Leaves the in-app player: returns straight to Aurex Player when opened from Continue Watching, else back to page. */
+    fun exitInlinePlayer(allowReturnToHub: Boolean = true) {
         if (!inlinePlayer) return
         val curTab = tabs.getOrNull(current)
+        val shouldReturnHub = allowReturnToHub && inlineReturnToHub && !pipMode
+        curTab?.let { t ->
+            t.pendingResumeVideoMs = -1L
+            t.pendingResumeUntilMs = 0L
+            t.pendingResumeGen = ++resumeWatchGen
+        }
+        if (shouldReturnHub) {
+            val exitGen = resumeWatchGen
+            snapshotInlineBrowserWatch(curTab)
+            val awNow = curTab?.web as? AurexWebView
+            val explicitlyPaused = curTab != null && curTab.videoPaused && !curTab.videoPlaying && awNow?.isMediaPlaying != true
+            val isPlayingNow = curTab != null && !explicitlyPaused &&
+                (curTab.videoPlaying || awNow?.isMediaPlaying == true || curTab.videoActive || OnlineVideoPip.lastReclaimedWantPlay)
+            if (isPlayingNow && effectiveAutoPip) {
+                awNow?.armSeamlessReparent(4_500L)
+            }
+            val handoffToInternalPip = isPlayingNow && effectiveAutoPip && curTab != null &&
+                OnlineVideoPip.attach(act.applicationContext, this, curTab, silent = false)
+            (act as? MainActivity)?.suppressAutoPipImmediately()
+            if (handoffToInternalPip) {
+                // Unified In-App PiP (100% identical to Local videos!): keep live video playing inside MediaHubActivity!
+                Haptics.fire(null, Hx.WINDOW_CLOSE)
+                allowMediaResume()
+                pipTrustUntil = System.currentTimeMillis() + 4_800L
+                awNow?.backgroundMediaActive = true
+                awNow?.armSeamlessReparent(4_500L)
+                awNow?.armBackgroundTransition(5_200L, forcePlaying = true)
+            } else {
+                // Paused (or Auto-PiP off): smooth native emphasized close back to Aurex Player (zero website flash).
+                Haptics.fire(null, Hx.WINDOW_CLOSE)
+                inlineVideoReady = false
+                pipCommand("setPlay(false)")
+                curTab?.let { t ->
+                    t.videoPlaying = false
+                    t.videoPaused = true
+                    pauseMediaService(t)
+                }
+            }
+            val backToHub = android.content.Intent(act, MediaHubActivity::class.java).apply {
+                addFlags(
+                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                        android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+            }
+            val isLandNow = act.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+            val closeEnter = if (isLandNow) R.anim.aurex_player_land_close_enter else R.anim.aurex_player_port_close_enter
+            val closeExit = if (isLandNow) R.anim.aurex_player_land_close_exit else R.anim.aurex_player_port_close_exit
+            // Release MainActivity's landscape lock right BEFORE returning to MediaHubActivity so it never slides sideways!
+            if (isLandNow) {
+                act.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            val opts = if (PerfTier.low) {
+                android.app.ActivityOptions.makeCustomAnimation(act, 0, 0).toBundle()
+            } else {
+                android.app.ActivityOptions.makeCustomAnimation(act, closeEnter, closeExit).toBundle()
+            }
+            runCatching { act.startActivity(backToHub, opts) }.onFailure { runCatching { act.startActivity(backToHub) } }
+            if (!PerfTier.low && android.os.Build.VERSION.SDK_INT < 34) {
+                @Suppress("DEPRECATION")
+                runCatching { act.overridePendingTransition(closeEnter, closeExit) }
+            }
+            act.window.decorView.postDelayed({
+                if (resumeWatchGen == exitGen) {
+                    act.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    if (handoffToInternalPip && OnlineVideoPip.active) {
+                        // Keep OnlineVideoPip's WebView playing & isolated inside MediaHubActivity; only clear MainActivity's inline overlay!
+                        inlinePlayer = false
+                        inlineReturnToHub = false
+                        inlineVideoReady = true
+                        val retId = browserReturnTabId
+                        if (retId >= 0) {
+                            val idx = tabs.indexOfFirst { it.id == retId }
+                            if (idx >= 0 && idx != current) {
+                                current = idx
+                                splitFocusSecondary = false
+                                barVisible = true
+                            }
+                        }
+                    } else {
+                        if (!pipMode) pipCommand("exit()")
+                        restoreBrowserTabAfterPipClose()
+                    }
+                }
+            }, 240L)
+            return
+        }
+        snapshotInlineBrowserWatch(curTab)
         val aw = curTab?.web as? AurexWebView
         val wasPlaying = curTab?.videoPlaying == true || aw?.isMediaPlaying == true
         allowMediaResume()
@@ -3856,6 +5888,8 @@ class BrowserState(private val act: Activity) {
             aw?.prepareForPip()
         }
         inlinePlayer = false
+        inlineReturnToHub = false
+        inlineVideoReady = true
         if (!pipMode) {
             pipCommand("exit()")
             if (wasPlaying) {
@@ -3870,19 +5904,222 @@ class BrowserState(private val act: Activity) {
         }
     }
 
+    /** True when two URLs point to the same video/page (normalized URL or identical YouTube video ID). */
+    fun sameVideoOrPage(urlA: String?, urlB: String?): Boolean {
+        val a = urlA.orEmpty().trim()
+        val b = urlB.orEmpty().trim()
+        if (a.isEmpty() || b.isEmpty()) return false
+        val ytA = YtThumb.idOf(a)
+        val ytB = YtThumb.idOf(b)
+        if (ytA != null && ytB != null) return ytA == ytB
+        return a.substringBefore('#').trimEnd('/').equals(b.substringBefore('#').trimEnd('/'), ignoreCase = true)
+    }
+
+    /**
+     * Unified Browser-Entry PiP Handoff (mirrors LocalVideoPip behavior 1:1 for online streams):
+     * Called when the user explicitly opens Aurex Browser (launcher icon or external link) while an online
+     * video from Aurex Player or System PiP is active:
+     *  - If the user's open Browser tab IS that video's website -> ends PiP cleanly and continues playback
+     *    inside the website's own player with zero reload or pause.
+     *  - If the user's open Browser tab is ANYTHING ELSE (Start Page, another site, or a newly opened link) ->
+     *    converts the video seamlessly into Internal Floating Mini-PiP over their Browser tab!
+     */
+    fun absorbOnlinePipIntoBrowser(openedExternalUrl: String? = null) {
+        val videoTab = tabs.getOrNull(current) ?: miniPipTab
+        val savedReturn = tabs.firstOrNull { it.id == browserReturnTabId }
+        val videoUrl = videoTab?.url.orEmpty()
+        val aw = videoTab?.web as? AurexWebView
+        val isVideoLive = videoTab != null && !videoTab.isHome && (
+            videoTab.videoPlaying ||
+                aw?.isMediaPlaying == true ||
+                (videoTab.videoActive && !videoTab.videoPaused) ||
+                (videoTab.id == miniPipTabId && miniPipPlaying)
+            )
+
+        // Cancel any pending Continue Watching auto-fullscreen resume so it never hijacks the browser!
+        videoTab?.let { t ->
+            t.pendingResumeVideoMs = -1L
+            t.pendingResumeUntilMs = 0L
+            t.pendingResumeGen = ++resumeWatchGen
+        }
+        inlinePlayer = false
+        inlineReturnToHub = false
+        inlineVideoReady = true
+        pipMode = false
+        pipEntering = false
+        browserReturnTabId = -1
+        promotedFromMiniPip = false
+        openPanelRequest = null
+        closePanelsTick++
+
+        // Determine which tab Aurex Browser should display
+        val extUrl = openedExternalUrl?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        val destTab: Tab? = when {
+            extUrl != null && videoTab != null && sameVideoOrPage(videoUrl, extUrl) -> videoTab
+            extUrl != null -> {
+                val homeReuse = savedReturn?.takeIf { it.isHome && !it.incognito && it.id != videoTab?.id }
+                    ?: tabs.firstOrNull { it.isHome && !it.incognito && it.id != videoTab?.id }
+                if (homeReuse != null) {
+                    load(homeReuse, extUrl)
+                    homeReuse
+                } else {
+                    newTab(extUrl, incognito = false, defer = false, select = false)
+                }
+            }
+            savedReturn != null -> savedReturn
+            else -> videoTab
+        }
+
+        val sameDestination = destTab == null || videoTab == null ||
+            destTab.id == videoTab.id ||
+            (!destTab.isHome && !videoTab.isHome && sameVideoOrPage(destTab.url, videoTab.url))
+
+        if (sameDestination) {
+            // Current open website IS the playing video's website -> end PiP & play naturally inside the page!
+            val showTab = videoTab ?: destTab
+            if (showTab != null) {
+                if (miniPipTabId == showTab.id) {
+                    exitMiniPip(returnToTab = false, pauseVideo = false)
+                }
+                val idx = tabs.indexOf(showTab)
+                if (idx >= 0) {
+                    current = idx
+                    splitFocusSecondary = false
+                    barVisible = true
+                }
+                if (isVideoLive) {
+                    allowMediaResume()
+                    pipTrustUntil = System.currentTimeMillis() + 4_500L
+                    (showTab.web as? AurexWebView)?.let { w ->
+                        w.pipLowPower = false
+                        w.armBackgroundTransition(4_200L, forcePlaying = true)
+                        w.prepareForPip()
+                        w.onReturnFromPip(keepTransition = true)
+                    }
+                }
+                showTab.web?.evaluateJavascript(
+                    "(function(){try{var p=window.__lqPip;if(p&&p.exit)p.exit();}catch(e){}})()",
+                    null
+                )
+                if (isVideoLive) {
+                    act.window.decorView.postDelayed({
+                        if (!pipMode && !inlinePlayer && tabs.getOrNull(current)?.id == showTab.id) {
+                            showTab.web?.evaluateJavascript(
+                                "(function(){try{var p=window.__lqPip;if(p&&p.resume)p.resume();}catch(e){}})()",
+                                null
+                            )
+                        }
+                    }, 300L)
+                }
+                onActiveTabChanged()
+            }
+        } else {
+            // Browser has a DIFFERENT page open -> convert video seamlessly into Internal Floating Mini-PiP!
+            val destIdx = tabs.indexOf(destTab)
+            if (isVideoLive && backgroundPlay) {
+                enterMiniPip(videoTab, forceVideo = true)
+                if (destIdx >= 0) {
+                    linkMenu = null
+                    splitFocusSecondary = false
+                    current = destIdx
+                    barVisible = true
+                    onActiveTabChanged()
+                }
+            } else {
+                // Video was paused (or background playback off): cleanly exit video PiP and show Browser's tab
+                videoTab.web?.evaluateJavascript(
+                    "(function(){try{var p=window.__lqPip;if(p){p.pause&&p.pause();p.exit&&p.exit();}}catch(e){}})()",
+                    null
+                )
+                if (destIdx >= 0) {
+                    linkMenu = null
+                    splitFocusSecondary = false
+                    current = destIdx
+                    barVisible = true
+                    onActiveTabChanged()
+                }
+            }
+        }
+    }
+
+    /** Reclaims a live [OnlineVideoPip] tab straight back into fullscreen [InlinePlayer] with ZERO reload or pause! */
+    fun reclaimOnlinePipToInlinePlayer(preferLandscape: Boolean? = null): Boolean {
+        val wantPlay = OnlineVideoPip.wantPlaying || OnlineVideoPip.isPlaying
+        val t = OnlineVideoPip.reclaim() ?: return false
+        val idx = tabs.indexOfFirst { it.id == t.id }
+        if (idx < 0) return false
+        val prevFg = tabs.getOrNull(current)
+        if (prevFg != null && prevFg.id != t.id && browserReturnTabId < 0) {
+            browserReturnTabId = prevFg.id
+        }
+        ++resumeWatchGen
+        openPanelRequest = null
+        closePanelsTick++
+        splitFocusSecondary = false
+        val kw = t.videoWidth
+        val kh = t.videoHeight
+        inlineWantLandscape = when {
+            kw > 0 && kh > 0 -> autoLandscape && kw >= kh
+            preferLandscape != null -> autoLandscape && preferLandscape
+            else -> false
+        }
+        inlineWantPortrait = when {
+            kw > 0 && kh > 0 -> kh > kw
+            preferLandscape == false -> true
+            else -> false
+        }
+        inlineReturnToHub = true
+        inlineVideoReady = true
+        inlinePlayer = true
+        if (wantPlay) {
+            t.videoPlaying = true
+            t.videoPaused = false
+        }
+        if (current != idx) {
+            current = idx
+            onActiveTabChanged()
+        }
+        allowMediaResume()
+        pipTrustUntil = System.currentTimeMillis() + 4_800L
+        (t.web as? AurexWebView)?.let { w ->
+            w.armSeamlessReparent(4_000L)
+            w.ensureSeamlessPlayAfterAttach(wasPlaying = wantPlay)
+        }
+        return true
+    }
+
+    /** Restores the user's original Browser tab after a borrowed System PiP window is dismissed with X. */
+    fun restoreBrowserTabAfterPipClose() {
+        val targetId = browserReturnTabId
+        browserReturnTabId = -1
+        promotedFromMiniPip = false
+        inlinePlayer = false
+        inlineReturnToHub = false
+        inlineVideoReady = true
+        if (targetId >= 0) {
+            val idx = tabs.indexOfFirst { it.id == targetId }
+            if (idx >= 0 && idx != current) {
+                current = idx
+                splitFocusSecondary = false
+                barVisible = true
+                onActiveTabChanged()
+            }
+        }
+    }
+
     /** Separate engine (quality list, subtitles, download) - picks up exactly where the video is. */
     fun openAdvancedPlayer(ctx: android.content.Context, tab: Tab, height: Int = 0) {
         val url = playableMedia(tab) ?: "blob:aurex-page"
         // The in-app player stays on screen while the full player looks the stream up (4K can take a few
         // seconds); it only closes once the full player has really started, so the page never flashes in between.
         launchPlayer(ctx, tab, url, effectiveAccent, playableAudio(tab, url), height, keepLandscape = true,
-            onStarted = { PlayerActivity.whenFirstFrame { exitInlinePlayer() } })
+            onStarted = { PlayerActivity.whenFirstFrame { exitInlinePlayer(allowReturnToHub = false) } })
     }
 
     /** Quality picked from the page's own HLS ladder: the full player plays that variant, from the same position. */
     fun openVariantPlayer(ctx: android.content.Context, tab: Tab, variantUrl: String) {
         launchPlayer(ctx, tab, variantUrl, effectiveAccent, null, keepLandscape = true,
-            onStarted = { PlayerActivity.whenFirstFrame { exitInlinePlayer() } })
+            onStarted = { PlayerActivity.whenFirstFrame { exitInlinePlayer(allowReturnToHub = false) } })
     }
 
     // Swipe controls preferences
@@ -3994,6 +6231,8 @@ class BrowserState(private val act: Activity) {
 
     val bookmarks = mutableStateListOf<Bookmark>()
     val privateBookmarks = mutableStateListOf<Bookmark>()
+    val bookmarkFolders = mutableStateListOf<String>()
+    val privateBookmarkFolders = mutableStateListOf<String>()
     val history = mutableStateListOf<HistoryEntry>()
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -4045,7 +6284,7 @@ class BrowserState(private val act: Activity) {
     /** Only the most recently foregrounded browser instance may write preferences. */
     companion object {
         /** A jump the page makes on its own to another site, not an ad for sure but suspicious enough (guard score) to get its own tab. */
-        private const val DETOUR_SCORE = 20
+        private const val DETOUR_SCORE = 42
         private val SPOTIFY_TITLE_SUFFIX_RE = Regex("""\s*[-|]\s*Spotify.*$""", RegexOption.IGNORE_CASE)
         private val MOBILE_TO_WWW_HOSTS = setOf(
             "m.imdb.com", "m.cricbuzz.com", "m.ndtv.com", "m.rediff.com", "m.espncricinfo.com",
@@ -4054,6 +6293,10 @@ class BrowserState(private val act: Activity) {
         )
         private val MOBILE_TO_BARE_HOSTS = setOf(
             "m.vk.com", "m.ok.ru", "m.soundcloud.com", "m.vimeo.com", "m.reddit.com"
+        )
+        private val SKIP_SNIFF_EXTS = setOf(
+            "js", "mjs", "css", "svg", "ico", "woff", "woff2", "ttf", "otf", "eot",
+            "map", "wasm", "ts", "m4s", "cmfv", "cmfa"
         )
         private val EMPTY_BYTES = ByteArray(0)
     private val EMPTY_JSON_BYTES = "{}".toByteArray()
@@ -4075,6 +6318,9 @@ private val EMPTY_GIF = byteArrayOf(
             live?.onMemoryPressure(aggressive)
         }
 
+        /** Hands an active OnlineVideoPip seamlessly back into Browser Mini-PiP when MediaHub finishes. */
+        fun handoffOnlinePipIfLive(): Boolean = live?.let { OnlineVideoPip.handoffToBrowser(it) } == true
+
         /** Keeps live BrowserState.autoLandscape synced when toggled from Player Settings inside PlayerActivity. */
         fun syncAutoLandscape(on: Boolean) {
             val st = live ?: return
@@ -4094,6 +6340,9 @@ private val EMPTY_GIF = byteArrayOf(
                     st.pipMode = false
                     st.pipEntering = false
                     st.togglePipVideoFullscreenCss(false)
+                }
+                if (OnlineVideoPip.active) {
+                    OnlineVideoPip.close(pauseVideo = true, dismissCard = dismissCard)
                 }
                 if (st.miniPipTabId >= 0) {
                     st.exitMiniPip(returnToTab = false, pauseVideo = true, stopService = dismissCard)
@@ -4252,15 +6501,32 @@ private val EMPTY_GIF = byteArrayOf(
                 val p = line.split('\t', limit = 3)
                 if (p[0].isNotBlank()) {
                     val title = Uri.decode(p.getOrElse(1) { p[0] })
-                    out.add(Bookmark(p[0], title, 0L))
+                    val folder = if (p.size >= 3) Uri.decode(p[2]).trim() else ""
+                    out.add(Bookmark(p[0], title, 0L, folder))
                 }
             }
         }
         return out
     }
 
+    private fun parseBookmarkFoldersRaw(raw: String): ArrayList<String> {
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        raw.lines().forEach { line ->
+            val name = Uri.decode(line).trim()
+            if (name.isNotEmpty() && seen.add(name.lowercase(java.util.Locale.US))) out.add(name)
+        }
+        return out
+    }
+
     private fun encodeBookmarks(list: List<Bookmark>): String =
-        list.joinToString("\n") { it.url + "\t" + Uri.encode(it.title) }
+        list.joinToString("\n") { bm ->
+            val base = bm.url + "\t" + Uri.encode(bm.title)
+            if (bm.folder.isNotBlank()) base + "\t" + Uri.encode(bm.folder.trim()) else base
+        }
+
+    private fun encodeBookmarkFolders(list: List<String>): String =
+        list.filter { it.isNotBlank() }.joinToString("\n") { Uri.encode(it.trim()) }
 
     private fun seedInitialBookmarksIfNeeded(rawBm: String) {
         if (prefs.getBoolean("bmSeeded_v1", false)) return
@@ -4281,9 +6547,11 @@ private val EMPTY_GIF = byteArrayOf(
     private fun loadLibrary() {
         val rawBm = prefs.getString("bookmarks", "").orEmpty()
         val rawPrivBm = prefs.getString("privateBookmarks", "").orEmpty()
+        val rawBmFolders = prefs.getString("bookmarkFolders", "").orEmpty()
+        val rawPrivBmFolders = prefs.getString("privateBookmarkFolders", "").orEmpty()
         val rawHist = prefs.getString("history", "").orEmpty()
         seedInitialBookmarksIfNeeded(rawBm)
-        if (rawBm.isEmpty() && rawPrivBm.isEmpty() && rawHist.isEmpty()) {
+        if (rawBm.isEmpty() && rawPrivBm.isEmpty() && rawBmFolders.isEmpty() && rawPrivBmFolders.isEmpty() && rawHist.isEmpty()) {
             libraryLoaded = true
             if (bookmarksDirty) save()
             return
@@ -4291,6 +6559,8 @@ private val EMPTY_GIF = byteArrayOf(
         Thread({
             val parsedBm = parseBookmarksRaw(rawBm)
             val parsedPrivBm = parseBookmarksRaw(rawPrivBm)
+            val parsedBmFolders = parseBookmarkFoldersRaw(rawBmFolders)
+            val parsedPrivBmFolders = parseBookmarkFoldersRaw(rawPrivBmFolders)
             val parsedHist = ArrayList<HistoryEntry>()
             rawHist.lines().forEach { line ->
                 val p = line.split('\t', limit = 3)
@@ -4307,6 +6577,14 @@ private val EMPTY_GIF = byteArrayOf(
                 if (parsedPrivBm.isNotEmpty()) {
                     val existing = privateBookmarks.map { it.url }.toHashSet()
                     parsedPrivBm.forEach { if (it.url !in existing) privateBookmarks.add(it) }
+                }
+                val normFSeen = bookmarkFolders.map { it.lowercase(java.util.Locale.US) }.toHashSet()
+                (parsedBmFolders + bookmarks.mapNotNull { it.folder.trim().takeIf { f -> f.isNotEmpty() } }).forEach { f ->
+                    if (normFSeen.add(f.lowercase(java.util.Locale.US))) bookmarkFolders.add(f)
+                }
+                val privFSeen = privateBookmarkFolders.map { it.lowercase(java.util.Locale.US) }.toHashSet()
+                (parsedPrivBmFolders + privateBookmarks.mapNotNull { it.folder.trim().takeIf { f -> f.isNotEmpty() } }).forEach { f ->
+                    if (privFSeen.add(f.lowercase(java.util.Locale.US))) privateBookmarkFolders.add(f)
                 }
                 if (parsedHist.isNotEmpty() && !historyClearedEarly) {
                     val existing = history.map { it.url }.toHashSet()
@@ -4386,10 +6664,12 @@ private val EMPTY_GIF = byteArrayOf(
         if (bookmarksDirty && libraryLoaded) {
             bookmarksDirty = false
             ed.putString("bookmarks", encodeBookmarks(bookmarks))
+            ed.putString("bookmarkFolders", encodeBookmarkFolders(bookmarkFolders))
         }
         if (privateBookmarksDirty && libraryLoaded) {
             privateBookmarksDirty = false
             ed.putString("privateBookmarks", encodeBookmarks(privateBookmarks))
+            ed.putString("privateBookmarkFolders", encodeBookmarkFolders(privateBookmarkFolders))
         }
         if (historyDirty && (libraryLoaded || historyClearedEarly)) {
             historyDirty = false
@@ -4455,17 +6735,27 @@ private val EMPTY_GIF = byteArrayOf(
         return if (u.startsWith("http://", true) || u.startsWith("https://", true)) u else ""
     }
 
-    private fun saveSession() {
+    private fun saveSession(immediate: Boolean = false) {
+        if (!sessionRestored) return
+        val dv = act.window?.decorView
+        if (immediate || dv == null) {
+            dv?.removeCallbacks(sessionSaveRun)
+            saveSessionNow()
+        } else {
+            dv.removeCallbacks(sessionSaveRun)
+            dv.postDelayed(sessionSaveRun, 350L)
+        }
+    }
+
+    private fun saveSessionNow() {
         if (!sessionRestored) return
         val normalTabs = tabs.filter { !it.incognito && persistableUrlOf(it).isNotEmpty() }
-        val privTabs = tabs.filter { it.incognito && persistableUrlOf(it).isNotEmpty() }
         val urls = normalTabs.map { persistableUrlOf(it) }
         val activeObj = tabs.getOrNull(current)
         val activeNormalIdx = normalTabs.indexOfFirst { it === activeObj }.coerceAtLeast(0)
-        val activePrivIdx = if (activeObj?.incognito == true) privTabs.indexOfFirst { it === activeObj } else -1
+        // Private tabs are strictly RAM-only: NEVER write private URLs or titles to SharedPreferences!
         val root = JSONObject().apply {
             put("active", activeNormalIdx)
-            put("activePrivate", activePrivIdx)
             put("nextGroupId", nextGroupId)
             val ga = JSONArray()
             tabGroups.forEach { g ->
@@ -4479,24 +6769,13 @@ private val EMPTY_GIF = byteArrayOf(
                     JSONObject()
                         .put("url", u)
                         .put("title", t.title)
+                        .apply { if (t.customTitle.isNotBlank()) put("customTitle", t.customTitle) }
                         .put("pinned", t.pinned)
                         .put("groupId", t.groupId ?: -1)
                         .put("lastUsed", t.lastUsedMs)
                 )
             }
             put("tabs", ta)
-            val pa = JSONArray()
-            privTabs.forEach { t ->
-                val u = persistableUrlOf(t)
-                pa.put(
-                    JSONObject()
-                        .put("url", u)
-                        .put("title", t.title)
-                        .put("pinned", t.pinned)
-                        .put("lastUsed", t.lastUsedMs)
-                )
-            }
-            put("privateTabs", pa)
         }
         prefs.edit()
             .putString("session", urls.joinToString("\n"))
@@ -4581,21 +6860,16 @@ private val EMPTY_GIF = byteArrayOf(
                             }
                         }
                     }
+                    if (root.has("privateTabs") || root.has("activePrivate")) {
+                        root.remove("privateTabs")
+                        root.remove("activePrivate")
+                        prefs.edit().putString("session_v2", root.toString()).apply()
+                    }
                     val ta = root.optJSONArray("tabs")
-                    val pa = root.optJSONArray("privateTabs")
                     val normalCount = minOf(ta?.length() ?: 0, restoreCap)
-                    val privCount = minOf(pa?.length() ?: 0, restoreCap)
-                    if (normalCount == 0 && privCount == 0) return@runCatching false
+                    if (normalCount == 0) return@runCatching false
 
-                    val savedPrivActive = root.optInt("activePrivate", -1)
-                    val selectPrivate = savedPrivActive in 0 until privCount || (normalCount == 0 && privCount > 0)
-                    val activePrivIdx = if (selectPrivate) {
-                        (if (savedPrivActive in 0 until privCount) savedPrivActive else privCount - 1)
-                    } else -1
-                    val activeNormalIdx = if (!selectPrivate && normalCount > 0) {
-                        root.optInt("active", normalCount - 1).coerceIn(0, normalCount - 1)
-                    } else -1
-
+                    val activeNormalIdx = root.optInt("active", normalCount - 1).coerceIn(0, normalCount - 1)
                     val validGroupIds = tabGroups.map { it.id }.toSet()
                     if (ta != null) {
                         for (i in 0 until normalCount) {
@@ -4605,24 +6879,10 @@ private val EMPTY_GIF = byteArrayOf(
                             val isSel = i == activeNormalIdx
                             val t = newTab(u, incognito = false, defer = !isSel, select = isSel)
                             o.optString("title").takeIf { it.isNotBlank() }?.let { t.title = it }
+                            o.optString("customTitle").trim().takeIf { it.isNotEmpty() }?.let { t.customTitle = it }
                             t.pinned = o.optBoolean("pinned", false)
                             val gid = o.optInt("groupId", -1)
                             t.groupId = if (gid in validGroupIds) gid else null
-                            val lu = o.optLong("lastUsed", 0L)
-                            if (lu > 0L) t.lastUsedMs = lu
-                        }
-                    }
-                    if (pa != null) {
-                        val lockPriv = privateNeedsAuth()
-                        for (i in 0 until privCount) {
-                            val o = pa.optJSONObject(i) ?: continue
-                            val u = o.optString("url")
-                            if (!u.startsWith("http", true)) continue
-                            val isSel = i == activePrivIdx
-                            // Never wake/load a locked private tab until the user passes biometric/PIN lock!
-                            val t = newTab(u, incognito = true, defer = !isSel || lockPriv, select = isSel)
-                            o.optString("title").takeIf { it.isNotBlank() }?.let { t.title = it }
-                            t.pinned = o.optBoolean("pinned", false)
                             val lu = o.optLong("lastUsed", 0L)
                             if (lu > 0L) t.lastUsedMs = lu
                         }
@@ -4642,9 +6902,13 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     fun onPause() {
+        snapshotInlineBrowserWatch(tabs.getOrNull(current))
         runCatching { CookieManager.getInstance().flush() }
-        saveSession()
+        saveSession(immediate = true)
         save()
+        if (MemoryWatchdog.isTightMemory(act) || tabs.count { it.web != null } > (if (PerfTier.low) 2 else 6)) {
+            hibernateIdleTabs(forceAggressive = MemoryWatchdog.isTightMemory(act))
+        }
     }
 
     fun initialize(intentUrl: String?) {
@@ -4694,15 +6958,20 @@ private val EMPTY_GIF = byteArrayOf(
         return k.isNotEmpty() && darkOnHosts.any { k == it || k.endsWith(".$it") }
     }
 
-    /** Dark mode active for this address (respects global switch + per-site override in both ON and OFF modes). */
-    fun darkOnFor(url: String?): Boolean {
+    /** Dark mode active for this address (respects global switch + per-site override; Private tabs use RAM-only overrides). */
+    fun darkOnFor(url: String?, tab: Tab? = null): Boolean {
+        if (tab != null && tab.incognito && tab.privateDarkOverride != null) return tab.privateDarkOverride == true
         val h = hostOf(url)
         return if (darkWebEnabled()) !isDarkOffHost(h) else isDarkOnHost(h)
     }
 
-    private fun darkCfgJsonForHost(host: String?): String {
+    private fun darkCfgJsonForHost(host: String?, tab: Tab? = null): String {
         val handsOff = isHandsOffHost(host)
-        val siteDark = if (darkWebEnabled()) !isDarkOffHost(host) else isDarkOnHost(host)
+        val siteDark = if (tab != null && tab.incognito && tab.privateDarkOverride != null) {
+            tab.privateDarkOverride == true
+        } else {
+            if (darkWebEnabled()) !isDarkOffHost(host) else isDarkOnHost(host)
+        }
         val nativeDark = siteDark && !handsOff && DarkEngine.isNativeHost(host)
         val on = siteDark && !handsOff
         val light = !siteDark && !handsOff
@@ -4712,13 +6981,19 @@ private val EMPTY_GIF = byteArrayOf(
     fun toggleDarkForSite(tab: Tab) {
         val key = DarkEngine.hostKey(hostOf(tab.url))
         if (key.isEmpty()) return
-        if (darkWebEnabled()) {
-            darkOffHosts = if (key in darkOffHosts) darkOffHosts - key else darkOffHosts + key
+        val nowDark: Boolean
+        if (tab.incognito) {
+            nowDark = !darkOnFor(tab.url, tab)
+            tab.privateDarkOverride = nowDark
         } else {
-            darkOnHosts = if (key in darkOnHosts) darkOnHosts - key else darkOnHosts + key
+            if (darkWebEnabled()) {
+                darkOffHosts = if (key in darkOffHosts) darkOffHosts - key else darkOffHosts + key
+            } else {
+                darkOnHosts = if (key in darkOnHosts) darkOnHosts - key else darkOnHosts + key
+            }
+            save()
+            nowDark = darkOnFor(tab.url, tab)
         }
-        save()
-        val nowDark = darkOnFor(tab.url)
         tab.web?.let { w ->
             w.setBackgroundColor(if (nowDark) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
             applyDarkWeb(w, nowDark, tab.url)
@@ -4731,9 +7006,9 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     /** Sends ~70-byte fast config push first; falls back to full injection ONLY if DarkEngine wasn't loaded yet. */
-    private fun pushDarkConfig(view: WebView, url: String) {
+    private fun pushDarkConfig(view: WebView, url: String, tab: Tab? = null) {
         if (!url.startsWith("http", true) || isHandsOffHost(url)) return
-        val cfgJson = darkCfgJsonForHost(hostOf(url))
+        val cfgJson = darkCfgJsonForHost(hostOf(url), tab)
         if (hasDocStartScript) {
             view.evaluateJavascript(DarkEngine.fastApplyJs(cfgJson)) { res ->
                 if (res != "1" && runCatching { view.url }.getOrNull() == url) {
@@ -4750,14 +7025,14 @@ private val EMPTY_GIF = byteArrayOf(
         tabs.forEach { t ->
             val w = t.web ?: return@forEach
             val u = runCatching { w.url }.getOrNull()?.takeIf { it.startsWith("http", true) } ?: t.url
-            pushDarkConfig(w, u)
+            pushDarkConfig(w, u, t)
         }
     }
 
     /** Page config asked by the document-start engine (runs on a WebView thread). */
-    private inner class DarkBridge {
+    private inner class DarkBridge(private val tab: Tab) {
         @android.webkit.JavascriptInterface
-        fun cfg(host: String?): String = darkCfgJsonForHost(host)
+        fun cfg(host: String?): String = darkCfgJsonForHost(host, tab)
     }
 
     /** Enables Android Credential Manager / WebAuthn Passkeys when supported by the installed WebView/AndroidX runtime. */
@@ -4945,7 +7220,7 @@ private val EMPTY_GIF = byteArrayOf(
             ?: tab.url.takeIf { it.startsWith("http", true) }
             ?: return
         if (isHandsOffHost(liveUrl)) return
-        val siteDark = darkOnFor(liveUrl)
+        val siteDark = darkOnFor(liveUrl, tab)
         tab.loadedDarkWeb = siteDark
         tab.freshReloadOnce = true
         w.stopLoading()
@@ -4976,7 +7251,7 @@ private val EMPTY_GIF = byteArrayOf(
         val activeTab = tabs.getOrNull(current)
         tabs.forEach { t ->
             val w = t.web ?: return@forEach
-            val siteDark = darkOnFor(t.url)
+            val siteDark = darkOnFor(t.url, t)
             w.setBackgroundColor(if (siteDark) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
             applyDarkWeb(w, siteDark, t.url)
         }
@@ -5001,7 +7276,28 @@ private val EMPTY_GIF = byteArrayOf(
         notify(if (now) "Dark websites on (auto)" else "Dark websites off")
     }
 
-    // ── Tabs ─────────────────────────────────────────────────────────────────
+    // ── Tabs & Instant WebView Engine Pre-Warm ───────────────────────────────
+    /**
+     * Pre-warms Chromium's WebView process + CookieManager + 1 spare AurexWebView right after Frame 1
+     * so the very first webpage opens with 0ms Chromium cold-start latency!
+     */
+    fun prewarmWebViewEngine() {
+        if (webEngineWarmed || act.isFinishing || act.isDestroyed) return
+        webEngineWarmed = true
+        runCatching { CookieManager.getInstance() }
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.START_SAFE_BROWSING)) {
+            runCatching { WebViewCompat.startSafeBrowsing(act.applicationContext) {} }
+        }
+        if (!PerfTier.low && spareWebView == null && tabs.none { it.web != null }) {
+            runCatching {
+                spareWebView = AurexWebView(act).apply {
+                    backgroundMediaActive = false
+                    sniffEnabled = false
+                }
+            }
+        }
+    }
+
     /** Ensures a tab has a live WebView (waking it seamlessly if it was hibernated to save RAM). */
     private fun wakeWeb(tab: Tab): WebView {
         tab.web?.let { return it }
@@ -5076,6 +7372,7 @@ private val EMPTY_GIF = byteArrayOf(
     fun pauseActiveMediaForBackground() {
         if (backgroundPlay || pipMode || pipEntering) return
         tabs.forEach { t ->
+            if (OnlineVideoPip.ownsTab(t.id)) return@forEach
             val aw = t.web as? AurexWebView
             if (t.videoPlaying || t.audioPlaying || aw?.backgroundMediaActive == true || aw?.isMediaPlaying == true) {
                 pauseTabMedia(t)
@@ -5100,7 +7397,7 @@ private val EMPTY_GIF = byteArrayOf(
                 t.videoPlaying || t.videoPaused || t.audioPlaying || t.audioPaused ||
                 (t === mediaTab) || ((w as? AurexWebView)?.backgroundMediaActive == true)
             )
-            val keepAwake = (t === active) || (t === splitSec) || (t === miniPip) || bgMediaKept
+            val keepAwake = (t === active) || (t === splitSec) || (t === miniPip) || OnlineVideoPip.ownsTab(t.id) || bgMediaKept
             runCatching {
                 if (keepAwake) {
                     w.onResume()
@@ -5131,11 +7428,12 @@ private val EMPTY_GIF = byteArrayOf(
             val w = t.web ?: return@forEach
             val aw = w as? AurexWebView
             val isSysPipOwner = (pipMode || pipEntering) && t === tabs.getOrNull(current)
-            val activeMedia = keepMedia && (
+            val isOnlineHubPip = OnlineVideoPip.ownsTab(t.id)
+            val activeMedia = isOnlineHubPip || (keepMedia && (
                 isSysPipOwner ||
                 (backgroundPlay && (t.videoPlaying || t.audioPlaying || t === mediaTab || t.id == miniPipTabId || aw?.backgroundMediaActive == true)) ||
                 (!backgroundPlay && isSysPipOwner)
-            )
+            ))
             if (!activeMedia) {
                 val hadMedia = t.videoPlaying || t.audioPlaying || aw?.backgroundMediaActive == true || aw?.isMediaPlaying == true
                 if (hadMedia) {
@@ -5188,6 +7486,7 @@ private val EMPTY_GIF = byteArrayOf(
                 t !== active &&
                 t !== splitSec &&
                 t !== miniPip &&
+                !OnlineVideoPip.ownsTab(t.id) &&
                 t !== mediaTab &&
                 !t.videoPlaying &&
                 !t.videoPaused &&
@@ -5206,6 +7505,9 @@ private val EMPTY_GIF = byteArrayOf(
                 t.pendingUrl = t.url
             }
             earlyScriptSigs.remove(t.id); earlyHandles.remove(t.id)?.remove()
+            t.media.clear(); t.videoSrcs.clear(); t.mediaRef.clear()
+            t.hlsUrls.clear(); t.hlsMasterUrls.clear(); t.hlsDuration.clear(); t.hlsOrder.clear(); synchronized(t.hlsText) { t.hlsText.clear() }
+            synchronized(t.subUrls) { t.subUrls.clear() }; synchronized(t.ytSubPayloads) { t.ytSubPayloads.clear() }
             t.web = null
             runCatching {
                 (w as? AurexWebView)?.onBackdropDirty = null
@@ -5226,9 +7528,9 @@ private val EMPTY_GIF = byteArrayOf(
         active.lastUsedMs = System.currentTimeMillis()
         ensureLoaded(active)
         if (!active.isHome && active.url.startsWith("http", true) && !isHandsOffHost(active.url)) {
-            if (active.loadedDesktop != null && active.loadedDesktop != desktopOnFor(active.url)) {
+            if (active.loadedDesktop != null && active.loadedDesktop != desktopOnFor(active.url, active)) {
                 reloadForDesktopChange(active)
-            } else if (active.loadedDarkWeb != null && active.loadedDarkWeb != darkOnFor(active.url) &&
+            } else if (active.loadedDarkWeb != null && active.loadedDarkWeb != darkOnFor(active.url, active) &&
                 DarkEngine.needsReloadOnFlip(hostOf(active.url))
             ) {
                 reloadForThemeChange(active)
@@ -5243,6 +7545,17 @@ private val EMPTY_GIF = byteArrayOf(
         if (aggressive) blocker.trimCache()
         act.runOnUiThread {
             if (live !== this) return@runOnUiThread
+            if (aggressive) {
+                spareWebView?.let { sw -> runCatching { sw.destroy() } }
+                spareWebView = null
+            }
+            val curId = tabs.getOrNull(current)?.id
+            for (t in tabs) {
+                if (aggressive || t.id != curId) {
+                    synchronized(t.hlsText) { t.hlsText.clear() }
+                    synchronized(t.ytSubPayloads) { t.ytSubPayloads.clear() }
+                }
+            }
             hibernateIdleTabs(forceAggressive = aggressive)
             syncTabActivity()
         }
@@ -5349,7 +7662,7 @@ private val EMPTY_GIF = byteArrayOf(
         val w = tab.web ?: return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val h264 = !SiteQualityPrefs.needsHiResCodecs(act)
-        val desk = desktopOnFor(tab.url)
+        val desk = desktopOnFor(tab.url, tab)
         val floatBot = overlayToolbar && !barTop
         val slowNet = networkAware && NetworkAdvisor.isSlowOrDataSaver(act)
         val langJs = AppLang.webScript()
@@ -5404,18 +7717,26 @@ private val EMPTY_GIF = byteArrayOf(
     fun closeTab(index: Int, recordHistory: Boolean = true) {
         if (index !in tabs.indices) return
         val t = tabs[index]
+        if (OnlineVideoPip.ownsTab(t.id)) {
+            OnlineVideoPip.close(pauseVideo = true, dismissCard = true)
+        }
         val wasCurrent = index == current
         val wasSplitSec = t.id == splitTabId
         val prevSplitSec = splitSecondaryTab
-        if (recordHistory) recordClosedTab(t)
+        if (recordHistory && !t.hiddenPopup) recordClosedTab(t)
         if (linkMenu?.tabId == t.id) linkMenu = null
         earlyScriptSigs.remove(t.id); earlyHandles.remove(t.id)?.let { runCatching { it.remove() } }
         topHosts.remove(t.id)
         cacheFallbackTried.remove(t.id)
+        lastProtectedUrl.remove(t.id)
         guard.forget(t.id)
         shotSession?.let { if (it.owns(t.web)) it.cancel() }
+        t.media.clear(); t.videoSrcs.clear(); t.mediaRef.clear()
+        t.hlsUrls.clear(); t.hlsMasterUrls.clear(); t.hlsDuration.clear(); t.hlsOrder.clear()
+        synchronized(t.hlsText) { t.hlsText.clear() }; synchronized(t.subUrls) { t.subUrls.clear() }; synchronized(t.ytSubPayloads) { t.ytSubPayloads.clear() }
         destroyTabWeb(t)
         tabs.removeAt(index)
+        if (t.id == browserReturnTabId) { browserReturnTabId = -1; promotedFromMiniPip = false }
         if (t.id == miniPipTabId) { miniPipTabId = -1; miniPipAudioOnly = false; miniPipHasVideo = true }
         if (wasSplitSec) {
             splitTabId = -1
@@ -5570,13 +7891,6 @@ private val EMPTY_GIF = byteArrayOf(
         )
     }
 
-    fun sleepTabs(targets: List<Tab>) {
-        var slept = 0
-        targets.forEach { if (suspendTab(it)) slept++ }
-        if (slept > 0) notify("Put $slept ${if (slept == 1) "tab" else "tabs"} to sleep")
-        else notify("Selected tabs are active or already asleep")
-    }
-
     fun shareTabs(targets: List<Tab>) {
         val urls = targets.mapNotNull { it.url.takeIf { u -> u.startsWith("http", true) } }.distinct()
         if (urls.isEmpty()) {
@@ -5587,6 +7901,26 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     // ── Advanced Tab Management (Pin, Groups, Duplicates, Sleep, Auto-Close, Sessions, Split-Screen) ──
+
+    /** Sets or clears a custom display name for [tab] (blank resets back to the page's live title). */
+    fun renameTab(tab: Tab, name: String) {
+        val clean = name.trim().take(80)
+        if (clean == tab.customTitle) return
+        tab.customTitle = clean
+        saveSession()
+        notify(if (clean.isEmpty()) "Tab name reset" else "Tab renamed")
+    }
+
+    /** Opens a duplicate of [tab] in the same mode & group right beside it. */
+    fun duplicateTab(tab: Tab) {
+        val u = tab.url.ifBlank { tab.pendingUrl.orEmpty() }
+        val dup = newTab(u, incognito = tab.incognito, defer = false, select = false)
+        if (!tab.incognito && tab.groupId != null) dup.groupId = tab.groupId
+        if (tab.customTitle.isNotBlank()) dup.customTitle = tab.customTitle
+        if (u.isNotBlank() && tab.title.isNotBlank()) dup.title = tab.title
+        saveSession()
+        notify("Tab duplicated")
+    }
 
     fun togglePinTab(tab: Tab) {
         tab.pinned = !tab.pinned
@@ -5756,27 +8090,6 @@ private val EMPTY_GIF = byteArrayOf(
         saveTabMeta()
     }
 
-    /** Manually suspends a single background tab's WebView to free RAM while keeping URL/title intact. */
-    fun suspendTab(tab: Tab): Boolean {
-        val active = tabs.getOrNull(current)
-        if (tab === active || tab === splitSecondaryTab || tab === mediaTab || tab.videoPlaying || tab.web == null || tab.isHome) {
-            return false
-        }
-        if (tab.url.isNotBlank() && tab.pendingUrl == null) tab.pendingUrl = tab.url
-        earlyScriptSigs.remove(tab.id); earlyHandles.remove(tab.id)?.let { runCatching { it.remove() } }
-        destroyTabWeb(tab)
-        return true
-    }
-
-    /** Suspends every idle background tab to reclaim maximum RAM immediately. */
-    fun suspendAllIdleTabs(): Int {
-        var slept = 0
-        tabs.toList().forEach { t -> if (suspendTab(t)) slept++ }
-        if (slept > 0) notify("Put $slept idle ${if (slept == 1) "tab" else "tabs"} to sleep")
-        else notify("All background tabs are already asleep")
-        return slept
-    }
-
     /** Closes inactive non-pinned normal tabs older than [autoCloseTabsDays] (pushed to recentlyClosed for recovery). */
     fun pruneInactiveTabs(force: Boolean = false): Int {
         val days = autoCloseTabsDays
@@ -5794,6 +8107,7 @@ private val EMPTY_GIF = byteArrayOf(
                 t !== active &&
                 t !== splitSec &&
                 t !== miniPipTab &&
+                !OnlineVideoPip.ownsTab(t.id) &&
                 t !== mediaTab &&
                 !t.videoPlaying &&
                 t.lastUsedMs in 1L until cutoff
@@ -5965,11 +8279,15 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
-    fun enterMiniPip(tab: Tab) {
+    fun enterMiniPip(tab: Tab, forceVideo: Boolean = false) {
         if (!backgroundPlay) return
-        val hasVid = isVideoPlayingTab(tab)
+        val hasVid = forceVideo || isVideoPlayingTab(tab)
         val hasAud = !hasVid && isAudioPlayingTab(tab)
         if (!hasVid && !hasAud) return
+        if (forceVideo) {
+            tab.videoPlaying = true
+            tab.videoPaused = false
+        }
         val w = tab.web ?: return
         if (miniPipTabId >= 0 && miniPipTabId != tab.id) {
             exitMiniPip(returnToTab = false, pauseVideo = true)
@@ -6122,8 +8440,22 @@ private val EMPTY_GIF = byteArrayOf(
             pauseTabMedia(tab)
             return false
         }
-        val recentTouch = (android.os.SystemClock.uptimeMillis() - tab.lastUserTouchAt) <= 6_000L
+        val recentTouch = (android.os.SystemClock.uptimeMillis() - tab.lastUserTouchAt) <= 8_000L
         val dedicatedMedia = YtDlpEngine.isQualitySite(tab.url)
+        // Unified Smart Video Gate: reject irrelevant videos (auth/login/search/GIFs/tiny loops/silent hero banners)
+        // BEFORE they ever reach the player, MediaFab, PiP, or Continue Watching History!
+        if (!isAudioOnly && !MediaHubStore.isRealPlayerVideo(
+                pageUrl = tab.url,
+                title = tab.title,
+                width = width,
+                height = height,
+                durSec = durSec,
+                audible = audible,
+                recentTouch = recentTouch
+            )
+        ) {
+            return false
+        }
         if (otherActive) {
             if (!audible) {
                 // Muted/silent clip while user is listening to music/PiP -> never steal focus or interrupt audio!
@@ -6136,12 +8468,6 @@ private val EMPTY_GIF = byteArrayOf(
             }
             claimMediaFocus(tab)
             return true
-        }
-        // Nothing else playing: still accept real silent/muted videos when user tapped them, on video sites,
-        // or for substantial non-decorative players (>=260x160 and >=8s / live), while ignoring small muted feed loops!
-        if (!isAudioOnly && !audible && !dedicatedMedia) {
-            val substantialSilent = (width >= 260 && height >= 160 && (durSec == 0 || durSec >= 8))
-            if (!recentTouch && !substantialSilent) return false
         }
         // Even if the previous Audio Pill / Mini-PiP / Aurex Player PiP was PAUSED, dismiss it cleanly once foreground media starts!
         if (isTabVisible(tab) && (
@@ -6202,7 +8528,8 @@ private val EMPTY_GIF = byteArrayOf(
             runCatching {
                 w?.settings?.mediaPlaybackRequiresUserGesture = false
                 w?.evaluateJavascript(
-                    "(function(){try{var p=window.__lqPip;if(p){p.exit&&p.exit();p.exitAudio&&p.exitAudio(false);}}catch(e){}})()",
+                    if (inlinePlayer) "(function(){try{var p=window.__lqPip;if(p&&p.exitAudio)p.exitAudio(false);}catch(e){}})()"
+                    else "(function(){try{var p=window.__lqPip;if(p){p.exit&&p.exit();p.exitAudio&&p.exitAudio(false);}}catch(e){}})()",
                     null
                 )
             }
@@ -6423,6 +8750,11 @@ private val EMPTY_GIF = byteArrayOf(
         val t = miniPipTab ?: return null
         val idx = tabs.indexOf(t)
         if (idx < 0) return null
+        val prevFg = tabs.getOrNull(current)
+        if (prevFg != null && prevFg.id != t.id) {
+            browserReturnTabId = prevFg.id
+            promotedFromMiniPip = true
+        }
         val w = t.web
         val aw = w as? AurexWebView
         val wasPlaying = miniPipPlaying || t.videoPlaying || aw?.isMediaPlaying == true
@@ -6464,11 +8796,25 @@ private val EMPTY_GIF = byteArrayOf(
             } else {
                 splitFocusSecondary = false
             }
-            if (tab.id != prev?.id) {
+            val returningToMiniPipTab = (miniPipTabId == tab.id)
+            if (tab.id != prev?.id && !returningToMiniPipTab) {
+                if (prev != null && prev.hasVideo && !prev.incognito) snapshotInlineBrowserWatch(prev)
                 autoMiniPipOnLeave(prev, tab)
+            }
+            if (returningToMiniPipTab) {
+                // Switching to the video's own tab -> end Internal Mini-PiP cleanly and continue in webpage player!
+                exitMiniPip(returnToTab = false, pauseVideo = false)
             }
             current = i
             barVisible = true
+            if (!inlinePlayer && !pipMode && tab.id != miniPipTabId) {
+                runCatching {
+                    tab.web?.evaluateJavascript(
+                        "(function(){try{window.__aurexBgTransitionUntil=0;if(window.__lqPip&&window.__lqPipOn&&window.__lqPip.exit)window.__lqPip.exit();}catch(e){}})()",
+                        null
+                    )
+                }
+            }
             onActiveTabChanged()
         }
     }
@@ -6498,6 +8844,11 @@ private val EMPTY_GIF = byteArrayOf(
     fun load(tab: Tab, input: String) {
         val typed = normalize(input)
         if (typed.isNotBlank()) {
+            val activeMini = miniPipTab
+            if (activeMini != null && activeMini.id != tab.id && sameVideoOrPage(activeMini.url, typed)) {
+                exitMiniPip(returnToTab = true, pauseVideo = false)
+                return
+            }
             // Watching an actively playing video and moving to another website -> move video to built-in PiP (same rules as app-close PiP)
             if (tabs.getOrNull(current)?.id == tab.id &&
                 canAutoMiniPip(tab) && typed.startsWith("http", true) && !sameSite(tab.url, typed)
@@ -6512,29 +8863,27 @@ private val EMPTY_GIF = byteArrayOf(
             }
             val cleaned = if (adblock) AdBlocker.stripTrackingParams(typed) ?: typed else typed
             val url = if (blockAdult) AdultFilter.safeSearchUrl(cleaned) ?: cleaned else cleaned
-            tab.error = null
-            // DNT is only attached to this one top-level request (never to the page's own XHR / fetch calls), which
-            // makes a signed-in Instagram session look odd; Instagram gets a plain, header-for-header normal load.
-            val hdr = HashMap<String, String>()
-            val hostKey = hostOf(url).lowercase().removePrefix("www.")
+            val fullHost = hostOf(url)
+            val hostKey = fullHost.lowercase().removePrefix("www.")
             if (hostKey.isNotEmpty()) {
-                sitePrivacy.touchSite(hostKey)
-                AurexDns.prewarm(hostOf(url))
+                AurexDns.prewarm(fullHost)
             }
             if (adblock && hostKey.isNotEmpty() && blocker.isBadwareHost(hostKey) && hostKey !in badwareBypassHosts) {
                 showBadwareWarning(tab, url, hostKey)
                 return
             }
+            tab.error = null
             val slowLink = networkAware && NetworkAdvisor.isSlowOrDataSaver(act)
+            val hdr = HashMap<String, String>(6)
             if (!isHandsOffHost(url)) {
                 if (dnt) hdr["DNT"] = "1"
                 if (gpcEnabled) hdr["Sec-GPC"] = "1"
                 if (slowLink || blockImages) hdr["Save-Data"] = "on"
-                hdr["Sec-CH-Prefers-Color-Scheme"] = if (darkOnFor(url)) "dark" else "light"
+                hdr["Sec-CH-Prefers-Color-Scheme"] = if (darkOnFor(url, tab)) "dark" else "light"
                 AppLang.webHeader()?.let { hdr["Accept-Language"] = it }
             }
             val w = wakeWeb(tab)
-            (w as? AurexWebView)?.sniffEnabled = videoDownload && !slowLink && !isNoCookieReplayHost(url)
+            (w as? AurexWebView)?.sniffEnabled = videoDownload && !slowLink && !isNoCookieReplayHost(url) && tab.pendingResumeVideoMs < 0L
             runCatching {
                 w.settings.cacheMode = when {
                     tab.incognito -> WebSettings.LOAD_NO_CACHE
@@ -6543,17 +8892,28 @@ private val EMPTY_GIF = byteArrayOf(
                 }
             }
             if (url.startsWith("http", true)) {
+                val switchingPage = tab.url.isNotBlank() && !sameVideoOrPage(tab.url, url)
+                if (switchingPage) {
+                    resetTabMediaForNavigation(tab)
+                    if (!hostOf(tab.url).equals(fullHost, ignoreCase = true)) tab.title = fullHost
+                }
                 tab.url = url
-                if (tab.title.isBlank() || tab.title == "New tab") tab.title = hostOf(url)
-                saveSession()
+                if (tab.title.isBlank() || tab.title == "New tab") tab.title = fullHost
             }
             if (url.startsWith("http", true) && !isHandsOffHost(url)) {
-                val wantDesk = desktopOnFor(url)
-                (w as? AurexWebView)?.setPreferredUa(if (wantDesk) DESKTOP_UA else null)
+                val wantDesk = tab.pendingResumeDesktop ?: desktopOnFor(url, tab)
+                tab.pendingResumeDesktop = null
+                (w as? AurexWebView)?.setPreferredUaForUrl(if (wantDesk) DESKTOP_UA else null, url)
                 installEarlyScript(tab)
             }
+            // Start Chromium navigation IMMEDIATELY before any non-critical bookkeeping or session persistence!
             w.loadUrl(url, hdr)
             barVisible = true
+            if (!tab.incognito) {
+                SearchSuggestions.recordSearch(act, input)
+                if (hostKey.isNotEmpty()) sitePrivacy.touchSite(hostKey)
+                if (url.startsWith("http", true)) saveSession()
+            }
         }
     }
 
@@ -6773,9 +9133,14 @@ private val EMPTY_GIF = byteArrayOf(
     /** A hidden window a page opened passed the guard: bring it up (only if the user is still on the page that opened it). */
     private fun revealPopup(t: Tab) {
         if (!t.hiddenPopup) return
-        t.hiddenPopup = false
         val i = tabs.indexOf(t)
-        if (i < 0) return
+        if (i < 0) { t.hiddenPopup = false; return }
+        val loadedUrl = t.url.ifBlank { runCatching { t.web?.url }.getOrNull().orEmpty() }
+        if (loadedUrl.isBlank() || loadedUrl == "about:blank") {
+            closeTab(i, recordHistory = false)
+            return
+        }
+        t.hiddenPopup = false
         if (tabs.getOrNull(current)?.id == t.openerId) {
             current = i
             barVisible = true
@@ -6859,9 +9224,11 @@ private val EMPTY_GIF = byteArrayOf(
         }.getOrDefault(rawUrl)
     }
 
-    /** Effective desktop mode for [url]: per-website preference if set, else the global [desktop] switch. */
-    fun desktopOnFor(url: String?): Boolean =
-        SiteDesktopPrefs.effectiveDesktop(act, url, desktop)
+    /** Effective desktop mode for [url]: Private tabs use RAM-only override, normal tabs use per-website preference. */
+    fun desktopOnFor(url: String?, tab: Tab? = null): Boolean {
+        if (tab != null && tab.incognito && tab.privateDesktopOverride != null) return tab.privateDesktopOverride == true
+        return SiteDesktopPrefs.effectiveDesktop(act, url, desktop)
+    }
 
     /** Cleanly reloads [tab] into its effective desktop/mobile mode with zero stale HTTP cache or stuck zoom. */
     private fun reloadForDesktopChange(tab: Tab) {
@@ -6870,7 +9237,7 @@ private val EMPTY_GIF = byteArrayOf(
             ?: tab.url.takeIf { it.startsWith("http", true) }
             ?: return
         if (isHandsOffHost(liveUrl)) return
-        val useDesktop = desktopOnFor(liveUrl)
+        val useDesktop = desktopOnFor(liveUrl, tab)
         val targetUrl = rewriteUrlForDesktopMode(liveUrl, useDesktop)
         w.stopLoading()
         (w as? AurexWebView)?.setPreferredUa(if (useDesktop) DESKTOP_UA else null)
@@ -6887,7 +9254,7 @@ private val EMPTY_GIF = byteArrayOf(
         hdr["Cache-Control"] = "no-cache"
         hdr["Pragma"] = "no-cache"
         if (dnt) hdr["DNT"] = "1"
-        hdr["Sec-CH-Prefers-Color-Scheme"] = if (darkOnFor(targetUrl)) "dark" else "light"
+        hdr["Sec-CH-Prefers-Color-Scheme"] = if (darkOnFor(targetUrl, tab)) "dark" else "light"
         AppLang.webHeader()?.let { hdr["Accept-Language"] = it }
         w.loadUrl(targetUrl, hdr)
     }
@@ -6910,7 +9277,7 @@ private val EMPTY_GIF = byteArrayOf(
         desktop = !desktop
         tabs.forEach { t ->
             val w = t.web ?: return@forEach
-            val useDesk = desktopOnFor(t.url)
+            val useDesk = desktopOnFor(t.url, t)
             // Instagram keeps the phone's own user agent whatever the switch says (see AurexWebView.setPreferredUa).
             (w as? AurexWebView)?.setPreferredUa(if (useDesk) DESKTOP_UA else null)
             w.settings.apply {
@@ -6935,7 +9302,7 @@ private val EMPTY_GIF = byteArrayOf(
         tabs.forEach { t ->
             if (SiteDesktopPrefs.hostKey(t.url) == key && !t.isHome) {
                 val w = t.web ?: return@forEach
-                val useDesk = desktopOnFor(t.url)
+                val useDesk = desktopOnFor(t.url, t)
                 (w as? AurexWebView)?.setPreferredUa(if (useDesk) DESKTOP_UA else null)
                 if (!useDesk) runCatching { w.setInitialScale(0) }
                 installEarlyScript(t)
@@ -6963,7 +9330,19 @@ private val EMPTY_GIF = byteArrayOf(
             toggleDesktop()
             return
         }
-        val next = !desktopOnFor(tab.url)
+        if (tab.incognito) {
+            val next = !desktopOnFor(tab.url, tab)
+            tab.privateDesktopOverride = next
+            tab.web?.let { w ->
+                (w as? AurexWebView)?.setPreferredUa(if (next) DESKTOP_UA else null)
+                if (!next) runCatching { w.setInitialScale(0) }
+                installEarlyScript(tab)
+                reloadForDesktopChange(tab)
+            }
+            notify(if (next) "Desktop site on for this private tab" else "Mobile site on for this private tab")
+            return
+        }
+        val next = !desktopOnFor(tab.url, tab)
         // If matching global default again, clear per-site override so global toggles continue to control it.
         setSiteDesktop(host, if (next == desktop) null else next)
     }
@@ -7047,7 +9426,7 @@ private val EMPTY_GIF = byteArrayOf(
         val oneScreen = singleScreen || handsOff
         barVisible = false
         val title = tab.title.ifBlank { hostOf(tab.url).ifBlank { "Webpage" } }
-        val pageBg = if (darkOnFor(tab.url)) 0xFF0A0B0F.toInt() else 0xFFFFFFFF.toInt()
+        val pageBg = if (darkOnFor(tab.url, tab)) 0xFF0A0B0F.toInt() else 0xFFFFFFFF.toInt()
         val session = LongShot(web, pageBg, singleScreenOnly = oneScreen) { bmp, message, screens ->
             shotSession = null
             barVisible = true
@@ -7219,9 +9598,9 @@ private val EMPTY_GIF = byteArrayOf(
                     mediaPlaybackRequiresUserGesture = !autoplay
                     javaScriptCanOpenWindowsAutomatically = !(popupBlock || adblock)
                 }
-                (w as? AurexWebView)?.setPreferredUa(if (desktopOnFor(t.url)) DESKTOP_UA else null)
+                (w as? AurexWebView)?.setPreferredUa(if (desktopOnFor(t.url, t)) DESKTOP_UA else null)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(w, !t.incognito && thirdPartyCookies)
-                val sd = darkOnFor(t.url)
+                val sd = darkOnFor(t.url, t)
                 w.setBackgroundColor(if (sd) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
                 applyDarkWeb(w, sd, t.url)
                 installEarlyScript(t)
@@ -7236,6 +9615,48 @@ private val EMPTY_GIF = byteArrayOf(
 
     // ── Library actions (Separate Normal & Private Bookmark Vaults) ──────────
     private fun bookmarkListFor(privateMode: Boolean) = if (privateMode) privateBookmarks else bookmarks
+    fun bookmarkFoldersFor(privateMode: Boolean) = if (privateMode) privateBookmarkFolders else bookmarkFolders
+
+    private fun ensureFolderRegistered(rawFolder: String, privateMode: Boolean): String {
+        val clean = rawFolder.trim().take(40)
+        if (clean.isEmpty()) return ""
+        val folders = bookmarkFoldersFor(privateMode)
+        val existing = folders.firstOrNull { it.equals(clean, ignoreCase = true) }
+        if (existing != null) return existing
+        folders.add(clean)
+        markBookmarksDirty(privateMode)
+        return clean
+    }
+
+    /** Private bookmarks ALWAYS open in Private mode; Normal bookmarks open in Normal mode. */
+    fun openBookmark(bm: Bookmark, privateMode: Boolean) {
+        val url = bm.url.trim()
+        if (url.isBlank()) return
+        val cur = tabs.getOrNull(current)
+        if (privateMode) {
+            if (cur != null && cur.incognito) {
+                load(cur, url)
+            } else {
+                val emptyPrivIdx = tabs.indexOfFirst { it.incognito && it.isHome }
+                if (emptyPrivIdx >= 0) {
+                    val t = tabs[emptyPrivIdx]; selectTab(t); load(t, url)
+                } else {
+                    newTab(url, incognito = true, defer = false, select = true)
+                }
+            }
+        } else {
+            if (cur != null && !cur.incognito) {
+                load(cur, url)
+            } else {
+                val emptyNormIdx = tabs.indexOfFirst { !it.incognito && it.isHome }
+                if (emptyNormIdx >= 0) {
+                    val t = tabs[emptyNormIdx]; selectTab(t); load(t, url)
+                } else {
+                    newTab(url, incognito = false, defer = false, select = true)
+                }
+            }
+        }
+    }
 
     private fun markBookmarksDirty(privateMode: Boolean) {
         if (privateMode) privateBookmarksDirty = true else bookmarksDirty = true
@@ -7275,20 +9696,21 @@ private val EMPTY_GIF = byteArrayOf(
         return if (t.startsWith("http://", true) || t.startsWith("https://", true)) t else "https://$t"
     }
 
-    fun addCustomBookmark(rawUrl: String, rawTitle: String, privateMode: Boolean = false): Boolean {
+    fun addCustomBookmark(rawUrl: String, rawTitle: String, privateMode: Boolean = false, folder: String = ""): Boolean {
         val url = normalizeBookmarkUrl(rawUrl)
         if (url.isBlank() || hostOf(url).isBlank()) {
             notify("Enter a valid website link")
             return false
         }
         val title = rawTitle.trim().ifBlank { hostOf(url).removePrefix("www.") }.take(64)
+        val effFolder = ensureFolderRegistered(folder, privateMode)
         val list = bookmarkListFor(privateMode)
         val existingIdx = list.indexOfFirst { it.url.equals(url, ignoreCase = true) }
         if (existingIdx >= 0) {
-            list[existingIdx] = list[existingIdx].copy(url = url, title = title)
+            list[existingIdx] = list[existingIdx].copy(url = url, title = title, folder = effFolder)
             notify("Bookmark updated")
         } else {
-            list.add(0, Bookmark(url, title, System.currentTimeMillis()))
+            list.add(0, Bookmark(url, title, System.currentTimeMillis(), effFolder))
             notify(if (privateMode) "Added to Private bookmarks" else "Bookmark added")
         }
         markBookmarksDirty(privateMode)
@@ -7296,7 +9718,7 @@ private val EMPTY_GIF = byteArrayOf(
         return true
     }
 
-    fun updateBookmark(old: Bookmark, rawTitle: String, rawUrl: String, privateMode: Boolean = false): Boolean {
+    fun updateBookmark(old: Bookmark, rawTitle: String, rawUrl: String, privateMode: Boolean = false, folder: String = old.folder): Boolean {
         val list = bookmarkListFor(privateMode)
         val idx = list.indexOf(old)
         if (idx < 0) return false
@@ -7306,7 +9728,8 @@ private val EMPTY_GIF = byteArrayOf(
             return false
         }
         val title = rawTitle.trim().ifBlank { hostOf(url).removePrefix("www.") }.take(64)
-        list[idx] = old.copy(url = url, title = title)
+        val effFolder = ensureFolderRegistered(folder, privateMode)
+        list[idx] = old.copy(url = url, title = title, folder = effFolder)
         markBookmarksDirty(privateMode)
         save()
         notify("Bookmark updated")
@@ -7323,6 +9746,94 @@ private val EMPTY_GIF = byteArrayOf(
         save()
     }
 
+    /** Reorders a bookmark by URL (safe inside filtered folders as well as root). */
+    fun reorderBookmarkByUrl(fromUrl: String, toUrl: String, privateMode: Boolean = false) {
+        if (fromUrl == toUrl) return
+        val list = bookmarkListFor(privateMode)
+        val fromIdx = list.indexOfFirst { it.url == fromUrl }
+        val toIdx = list.indexOfFirst { it.url == toUrl }
+        if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return
+        val moved = list.removeAt(fromIdx)
+        list.add(toIdx, moved)
+        markBookmarksDirty(privateMode)
+        save()
+    }
+
+    fun createBookmarkFolder(rawName: String, privateMode: Boolean = false): String? {
+        val clean = rawName.trim().take(40)
+        if (clean.isEmpty()) { notify("Enter a folder name"); return null }
+        val folders = bookmarkFoldersFor(privateMode)
+        val dup = folders.firstOrNull { it.equals(clean, ignoreCase = true) }
+        if (dup != null) { notify("Folder \"$dup\" already exists"); return dup }
+        folders.add(clean)
+        markBookmarksDirty(privateMode)
+        save()
+        notify("Folder \"$clean\" created")
+        return clean
+    }
+
+    fun renameBookmarkFolder(oldName: String, newRawName: String, privateMode: Boolean = false): Boolean {
+        val clean = newRawName.trim().take(40)
+        if (clean.isEmpty()) { notify("Enter a folder name"); return false }
+        val folders = bookmarkFoldersFor(privateMode)
+        val idx = folders.indexOfFirst { it.equals(oldName, ignoreCase = true) }
+        if (idx < 0) return false
+        if (folders.any { it.equals(clean, ignoreCase = true) && !it.equals(oldName, ignoreCase = true) }) {
+            notify("Folder \"$clean\" already exists"); return false
+        }
+        folders[idx] = clean
+        val list = bookmarkListFor(privateMode)
+        for (i in list.indices) {
+            if (list[i].folder.equals(oldName, ignoreCase = true)) list[i] = list[i].copy(folder = clean)
+        }
+        markBookmarksDirty(privateMode)
+        save()
+        notify("Folder renamed to \"$clean\"")
+        return true
+    }
+
+    fun deleteBookmarkFolder(folderName: String, deleteBookmarks: Boolean, privateMode: Boolean = false) {
+        bookmarkFoldersFor(privateMode).removeAll { it.equals(folderName, ignoreCase = true) }
+        val list = bookmarkListFor(privateMode)
+        if (deleteBookmarks) {
+            list.removeAll { it.folder.equals(folderName, ignoreCase = true) }
+        } else {
+            for (i in list.indices) {
+                if (list[i].folder.equals(folderName, ignoreCase = true)) list[i] = list[i].copy(folder = "")
+            }
+        }
+        markBookmarksDirty(privateMode)
+        save()
+        notify(if (deleteBookmarks) "Folder and bookmarks deleted" else "Folder removed · bookmarks moved to main list")
+    }
+
+    fun reorderBookmarkFolder(fromIndex: Int, toIndex: Int, privateMode: Boolean = false) {
+        val folders = bookmarkFoldersFor(privateMode)
+        if (fromIndex !in folders.indices || toIndex !in folders.indices || fromIndex == toIndex) return
+        val moved = folders.removeAt(fromIndex)
+        folders.add(toIndex, moved)
+        markBookmarksDirty(privateMode)
+        save()
+    }
+
+    fun moveBookmarksToFolder(items: Collection<Bookmark>, targetFolder: String, privateMode: Boolean = false) {
+        if (items.isEmpty()) return
+        val effFolder = ensureFolderRegistered(targetFolder, privateMode)
+        val urls = items.map { it.url }.toHashSet()
+        val list = bookmarkListFor(privateMode)
+        var moved = 0
+        for (i in list.indices) {
+            val b = list[i]
+            if (b.url in urls && b.folder != effFolder) { list[i] = b.copy(folder = effFolder); moved++ }
+        }
+        if (moved > 0) {
+            markBookmarksDirty(privateMode)
+            save()
+            val dest = effFolder.ifBlank { "Main list" }
+            notify(if (moved == 1) "Moved to $dest" else "Moved $moved bookmarks to $dest")
+        }
+    }
+
     fun importBookmarksHtml(html: String, privateMode: Boolean = false): Int {
         val parsed = BookmarkCodec.importHtml(html)
         if (parsed.isEmpty()) return 0
@@ -7331,14 +9842,12 @@ private val EMPTY_GIF = byteArrayOf(
         var added = 0
         for (b in parsed) {
             if (existing.add(b.url)) {
-                list.add(0, b)
+                val effF = if (b.folder.isNotBlank()) ensureFolderRegistered(b.folder, privateMode) else ""
+                list.add(0, if (effF != b.folder) b.copy(folder = effF) else b)
                 added++
             }
         }
-        if (added > 0) {
-            markBookmarksDirty(privateMode)
-            save()
-        }
+        if (added > 0) { markBookmarksDirty(privateMode); save() }
         return added
     }
 
@@ -7424,16 +9933,16 @@ private val EMPTY_GIF = byteArrayOf(
         history.remove(entry); historyDirty = true; save()
     }
 
-    /** Removes all history visits for [host] (used when removing a site from Frequently visited). */
+    /** Removes all history visits for canonical [host] (merges www/m/mobile variants cleanly). */
     fun deleteHistoryForHost(host: String) {
-        val clean = host.trim().lowercase().removePrefix("www.")
+        val clean = canonicalFrequentHost(host)
         if (clean.isEmpty()) return
         val before = history.size
-        history.removeAll { hostOf(it.url).lowercase().removePrefix("www.") == clean }
+        history.removeAll { canonicalFrequentHost(hostOf(it.url)) == clean }
         if (history.size != before) {
             historyDirty = true
             save()
-            notify("Removed $clean from history")
+            notify("Removed ${friendlySiteName(clean)} from history")
         }
     }
 
@@ -7522,6 +10031,48 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
+    /** Opens selected bookmarks in browser tabs (first active, remaining deferred to save RAM). */
+    fun openBookmarksMany(items: List<Bookmark>, privateMode: Boolean) {
+        val urls = items.map { it.url.trim() }
+            .filter { it.startsWith("http://", true) || it.startsWith("https://", true) }
+            .distinct()
+        if (urls.isEmpty()) return
+        var opened = 0
+        for (u in urls) {
+            if (tabs.size >= 60) break
+            newTab(u, incognito = privateMode, defer = opened > 0, select = opened == 0)
+            opened++
+        }
+        if (opened > 0) notify(if (opened == 1) "Opened bookmark" else "Opened $opened tabs")
+    }
+
+    /** Removes a batch of selected bookmarks cleanly. */
+    fun removeBookmarksMany(items: Collection<Bookmark>, privateMode: Boolean) {
+        if (items.isEmpty()) return
+        val urls = items.map { it.url }.toHashSet()
+        val list = if (privateMode) privateBookmarks else bookmarks
+        val before = list.size
+        list.removeAll { it.url in urls }
+        val removed = (before - list.size).coerceAtLeast(0)
+        if (removed > 0) {
+            if (privateMode) privateBookmarksDirty = true else bookmarksDirty = true
+            save()
+            notify(if (removed == 1) "Bookmark removed" else "Removed $removed bookmarks")
+        }
+    }
+
+    /** Shares one or multiple selected bookmarks via Android Share sheet. */
+    fun shareBookmarksMany(items: List<Bookmark>) {
+        val valid = items.filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+        if (valid.isEmpty()) return
+        if (valid.size == 1) { share(valid[0].url); return }
+        val text = valid.joinToString("\n\n") { b ->
+            val t = b.title.trim().takeIf { it.isNotEmpty() && !it.equals(b.url, true) }
+            if (t != null) "$t\n${b.url}" else b.url
+        }
+        share(text)
+    }
+
     /** Shares one or multiple selected history URLs via Android Share sheet. */
     fun shareHistoryMany(entries: List<HistoryEntry>) {
         val valid = entries.filter { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
@@ -7538,7 +10089,7 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     fun clearHistory() {
-        historyClearedEarly = true; history.clear(); historyDirty = true; save(); notify("History cleared")
+        historyClearedEarly = true; history.clear(); historyDirty = true; MediaHubStore.clearOnlineWatchHistory(act); SearchSuggestions.clearSearches(act); save(); notify("History cleared")
     }
 
     // ── Cookies: the Meta login survives "clear" ──────────────────────────────
@@ -7646,6 +10197,7 @@ private val EMPTY_GIF = byteArrayOf(
             history.clear()
             historyDirty = true
             tabs.forEach { runCatching { it.web?.clearHistory() } }
+            MediaHubStore.clearOnlineWatchHistory(act); SearchSuggestions.clearSearches(act)
             prefs.edit().remove("history").apply()
         }
         if (clearOnExitCookies) {
@@ -7724,7 +10276,7 @@ private val EMPTY_GIF = byteArrayOf(
     private fun recordBlocked(reqHost: String, pageHost: String, cat: BlockCategory, tab: Tab? = null) {
         countBlocked()
         act.runOnUiThread {
-            privacyStats.recordOnUi(reqHost, pageHost, cat)
+            if (tab?.incognito != true) privacyStats.recordOnUi(reqHost, pageHost, cat)
             if (tab != null) tab.blockedOnTab += 1
         }
     }
@@ -7747,6 +10299,7 @@ private val EMPTY_GIF = byteArrayOf(
 
     fun clearBrowsingData() {
         historyClearedEarly = true; history.clear(); historyDirty = true
+        MediaHubStore.clearOnlineWatchHistory(act); SearchSuggestions.clearSearches(act)
         removeCookiesKeepingMeta()
         clearWebStorageKeepingSocial()
         tabs.forEach {
@@ -7783,7 +10336,7 @@ private val EMPTY_GIF = byteArrayOf(
             YtDlpEngine.release()
             tabs.forEach { t ->
                 (t.web as? AurexWebView)?.sniffEnabled = false
-                t.hasGoogleVideo = false; t.media.clear(); t.videoSrcs.clear(); t.mediaRef.clear(); t.hlsUrls.clear(); t.hlsMasterUrls.clear(); t.hlsDuration.clear(); t.hlsOrder.clear()
+                t.hasGoogleVideo = false; t.media.clear(); t.videoSrcs.clear(); t.mediaRef.clear(); t.hlsUrls.clear(); t.hlsMasterUrls.clear(); t.hlsDuration.clear(); t.hlsOrder.clear(); synchronized(t.subUrls) { t.subUrls.clear() }; synchronized(t.ytSubPayloads) { t.ytSubPayloads.clear() }
             }
             if (!quiet) {
                 notify(
@@ -7805,7 +10358,7 @@ private val EMPTY_GIF = byteArrayOf(
         dynamicIsland = true; NotifIsland.enabled = true; glow = true
         barTop = false; overlayToolbar = true; autoHide = true; openInApps = true; networkAware = true; textZoom = 100
         themeMode = ThemeModes.AUTO; darkWeb = DarkWebModes.ON; darkOffHosts = emptySet(); darkOnHosts = emptySet()
-        backgroundPlay = true; autoPip = true; mediaFab = true
+        backgroundPlay = true; autoPip = true; mediaFab = true; saveOnlineVideoHistory = true; MediaHubStore.setSaveOnlineVideoHistory(act, true)
         sponsorBlock = true; SponsorBlock.resetConfig(act, keepStats = false); PlayerPrefs.reset(act); autoLandscape = true; defaultVideoQuality = 0
         SiteQualityPrefs.clearAllHosts(act); siteQualityVersion++; downloadFab = true
         setVideoDownload(true, quiet = true)
@@ -7907,11 +10460,12 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
-    fun copy(url: String) {
+    fun copy(url: String, silentHaptic: Boolean = false) {
         if (url.isBlank()) return
         val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         cm.setPrimaryClip(ClipData.newPlainText("URL", url))
-        notify("Link copied")
+        if (silentHaptic) snack = Snack(System.currentTimeMillis(), "Link copied")
+        else notify("Link copied")
     }
 
     /** True for HTTP(S) or inline `data:image/...` image sources supported by [copyImage]. */
@@ -8132,12 +10686,15 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     fun download(url: String, mime: String? = null) {
-        if (url.isBlank() || url.startsWith("blob:") || url.startsWith("data:")) {
+        val curTab = tabs.getOrNull(current)
+        val tab = if (curTab != null && (playableMedia(curTab) != null || curTab.hasVideo || YtDlpEngine.isItemUrl(curTab.url))) curTab
+                  else miniPipTab?.takeIf { it.hasVideo || playableMedia(it) != null } ?: curTab
+        val inlineHls = tab?.let { synchronized(it.hlsText) { it.hlsText[url] } }
+        if (url.isBlank() || url.startsWith("data:") || (url.startsWith("blob:") && inlineHls.isNullOrBlank())) {
             notify("This link cannot be downloaded")
             return
         }
-        val tab = tabs.getOrNull(current)
-        val isHlsLink = tab?.hlsUrls?.contains(url) == true || isHlsUrl(url, mime)
+        val isHlsLink = !inlineHls.isNullOrBlank() || tab?.hlsUrls?.contains(url) == true || isHlsUrl(url, mime)
         if (!videoDownload) {
             // Engine is off: a plain link is still saved as an ordinary file, streams need the switch.
             if (isHlsLink) notify(VideoDl.OFF_HINT)
@@ -8160,10 +10717,13 @@ private val EMPTY_GIF = byteArrayOf(
             val frameRef = tab?.mediaRef?.get(url)
             // Sites without a quality choice: start the video that is playing right now.
             val direct = {
+                val allInline = tab?.let { synchronized(it.hlsText) { it.hlsText.toMap() } }.orEmpty()
                 downloads.start(
                     url, ua, null,
                     if (isHlsLink) "application/vnd.apple.mpegurl" else mime,
-                    ref, cookieOverride = cookie, title = name, frameReferer = frameRef
+                    ref, cookieOverride = cookie, title = name, frameReferer = frameRef,
+                    inlinePlaylist = inlineHls,
+                    inlinePlaylists = allInline
                 )
                 notify("Download started")
             }
@@ -8195,10 +10755,32 @@ private val EMPTY_GIF = byteArrayOf(
                 askEngineQuality(tab, page, title, null)
             } else {
                 val direct = tab?.let { playableMedia(it) }
-                if (direct != null) download(direct)
-                // No link to hand over (blob / MSE player, protected embed): the engine looks at the page itself.
-                else if (page.startsWith("http", true) && !isHandsOffHost(page)) askEngineQuality(tab, page, title, null)
-                else notify("Open the reel or story first, then tap download")
+                if (direct != null) {
+                    download(direct)
+                    return@resolve
+                }
+                val w = tab?.web
+                if (w != null && page.startsWith("http", true) && !isHandsOffHost(page)) {
+                    // Live on-demand scan across top frame + child embed iframes for JS-player / HLS streams
+                    runCatching {
+                        w.evaluateJavascript(
+                            "(function(){try{if(window.__aurexScanMedia)window.__aurexScanMedia();" +
+                                "var ifs=document.getElementsByTagName('iframe');" +
+                                "for(var i=0;i<ifs.length;i++){try{ifs[i].contentWindow.postMessage({ax:'scanMedia'},'*');}catch(e){}}" +
+                                "}catch(e){}})()",
+                            null
+                        )
+                    }
+                    act.window.decorView.postDelayed({
+                        val foundAfterScan = playableMedia(tab)
+                        if (foundAfterScan != null) download(foundAfterScan)
+                        else askEngineQuality(tab, page, title, null)
+                    }, 220L)
+                } else if (page.startsWith("http", true) && !isHandsOffHost(page)) {
+                    askEngineQuality(tab, page, title, null)
+                } else {
+                    notify("Open the reel or story first, then tap download")
+                }
             }
         }
     }
@@ -8243,54 +10825,185 @@ private val EMPTY_GIF = byteArrayOf(
         return out
     }
 
-    /** Quality sheet fed by the engine (YouTube, Instagram, X, xHamster ... any site it lists heights for). */
+    private fun buildQualityOptions(media: YtDlpEngine.ResolvedMedia, isYt: Boolean): List<QualityOption> {
+        var heights = media.heights.filter { it >= 144 }
+        if (heights.isEmpty() && isYt) {
+            // Never trap YouTube videos in Audio-only when a client returned only audio/duration!
+            heights = listOf(1080, 720, 480, 360).filter { DeviceCaps.supportsHeight(it) }
+        }
+        val sizes = predictSizes(heights, media)
+        val opts = ArrayList<QualityOption>()
+        heights.forEach { h ->
+            val (bytes, guess) = sizes[h] ?: (0L to true)
+            opts.add(QualityOption(MediaTools.labelForHeight(h), sizeDetail(bytes), h, bytes = bytes, guess = guess))
+            if (h in media.hdrHeights) {
+                val hb = bytes + bytes / 10
+                opts.add(QualityOption(MediaTools.labelForHeight(MediaTools.hdrOf(h)), sizeDetail(hb), MediaTools.hdrOf(h), bytes = hb, guess = guess))
+            }
+        }
+        val m4a = YtDlpEngine.predictAudioBytes(media, YtQuality.M4A)
+        val mp3 = YtDlpEngine.predictAudioBytes(media, YtQuality.MP3)
+        val mp3Exact = media.bestAudioExt == "mp3" && media.audioBytes > 0L
+        val m4aExact = media.directM4aExactBytes > 0L || (media.bestAudioExt == "m4a" && media.audioBytes > 0L)
+        opts.add(QualityOption("MP3", "audio only", audioQuality = YtQuality.MP3, bytes = mp3, guess = !mp3Exact))
+        opts.add(QualityOption("M4A", "audio only", audioQuality = YtQuality.M4A, bytes = m4a, guess = !m4aExact))
+        return opts
+    }
+
+    /** Quality sheet fed by the engine (0ms cache + instant ~20ms YouTube WebView read + non-blocking exact upgrade). */
     private fun askEngineQuality(tab: Tab?, page: String, title: String, fallback: (() -> Unit)?) {
-        // "Always best quality": no sheet, the highest quality starts at once
         if (alwaysBestQuality) {
             startUniversalFor(tab, page, YtQuality.BEST, title)
             return
         }
+        val isYt = YtDlpEngine.isYoutubeUrl(page)
         val prompt = QualityPrompt(title.ifBlank { hostOf(page) })
+        prompt.onPick = { o ->
+            qualityPrompt = null
+            val aq = o.audioQuality
+            if (aq != null) startUniversalFor(tab, page, aq, title, estBytes = o.bytes)
+            else startUniversalFor(tab, page, YtQuality.BEST, title, o.height, estBytes = o.bytes)
+        }
+        // Fast path 1: 0ms RAM cache hit -> render immediately with ZERO spinner!
+        // On YouTube, only short-circuit completely if cache already includes 1080p+; otherwise also merge live WebView qualities!
+        val cached = if (tab?.incognito == true) null else YtDlpEngine.peekCached(page)
+        val cacheHasFullHd = cached != null && (!isYt || cached.heights.any { it >= 1080 })
+        if (cached != null && (cached.heights.any { it >= 144 } || !isYt)) {
+            prompt.options = buildQualityOptions(cached, isYt)
+            prompt.loading = false
+            qualityPrompt = prompt
+            if (cacheHasFullHd) return
+        }
         qualityPrompt = prompt
-        val cookies = if (tab?.incognito == true) null
-        else siteCookie(page)
+        val cookies = if (tab?.incognito == true) null else siteCookie(page)
         val appCtx = act.applicationContext
+        var webViewMedia: YtDlpEngine.ResolvedMedia? = null
+
+        fun mergeYoutubeMedia(a: YtDlpEngine.ResolvedMedia?, b: YtDlpEngine.ResolvedMedia?): YtDlpEngine.ResolvedMedia? {
+            if (a == null) return b
+            if (b == null) return a
+            val mergedH = (a.heights + b.heights).filter { it >= 144 && DeviceCaps.supportsHeight(it) }.distinct().sortedDescending()
+            val mergedHdr = (a.hdrHeights + b.hdrHeights).filter { it >= 1080 }.distinct().sortedDescending()
+            val mergedSizes = HashMap<Int, Long>(a.sizeByHeight)
+            b.sizeByHeight.forEach { (h, sz) -> if (sz > 0L && (mergedSizes[h] ?: 0L) <= 0L) mergedSizes[h] = sz }
+            return YtDlpEngine.ResolvedMedia(
+                title = b.title.ifBlank { a.title },
+                choices = if (b.choices.isNotEmpty()) b.choices else a.choices,
+                userAgent = b.userAgent ?: a.userAgent,
+                heights = mergedH,
+                sizeByHeight = mergedSizes,
+                durationSec = if (b.durationSec > 0.0) b.durationSec else a.durationSec,
+                audioBytes = maxOf(a.audioBytes, b.audioBytes),
+                hdrHeights = mergedHdr,
+                directM4aUrl = b.directM4aUrl ?: a.directM4aUrl,
+                directM4aHeaders = if (b.directM4aUrl != null) b.directM4aHeaders else a.directM4aHeaders,
+                directM4aExactBytes = if (b.directM4aExactBytes > 0L) b.directM4aExactBytes else a.directM4aExactBytes,
+                bestAudioExt = b.bestAudioExt ?: a.bestAudioExt,
+                audioBitrateKbps = if (b.audioBitrateKbps > 0.0) b.audioBitrateKbps else a.audioBitrateKbps,
+                audioTracks = if (b.audioTracks.isNotEmpty()) b.audioTracks else a.audioTracks,
+                subtitles = if (b.subtitles.isNotEmpty()) b.subtitles else a.subtitles
+            )
+        }
+
+        // Fast path 2 (~20ms): on YouTube, read live movie_player levels + ytInitialPlayerResponse directly from WebView!
+        val web = tab?.web
+        if (isYt && web != null) {
+            val wantVid = YtThumb.idOf(page).orEmpty()
+            val ytJs = "(function(){try{" +
+                "var mp=document.getElementById('movie_player')||document.getElementById('shorts-player')||document.querySelector('.html5-video-player');" +
+                "var map={hd2160:2160,hd1440:1440,hd1080:1080,hd720:720,large:480,medium:360,small:240,tiny:144};" +
+                "var hs={},sz={},hdr={},dur=0,aud=0;" +
+                "if(mp&&mp.getDuration){var d=mp.getDuration();if(isFinite(d)&&d>0)dur=d;}" +
+                "if(mp&&mp.getAvailableQualityLevels){var lv=mp.getAvailableQualityLevels()||[];for(var i=0;i<lv.length;i++){var h=map[lv[i]];if(h)hs[h]=1;}}" +
+                "var pr=window.ytInitialPlayerResponse;" +
+                "var prVid=pr&&pr.videoDetails&&pr.videoDetails.videoId||'';" +
+                "if(pr&&pr.streamingData&&(!'$wantVid'||prVid==='$wantVid')){" +
+                "if(!dur&&pr.videoDetails&&pr.videoDetails.lengthSeconds)dur=Number(pr.videoDetails.lengthSeconds)||0;" +
+                "var af=pr.streamingData.adaptiveFormats||[];" +
+                "for(var j=0;j<af.length;j++){var f=af[j];if(!f)continue;var m=(f.mimeType||'').toLowerCase();var cl=Number(f.contentLength)||0;" +
+                "if(m.indexOf('audio/')===0){if(cl>aud)aud=cl;}else if(m.indexOf('video/')===0&&f.height>=144){" +
+                "var fh=f.height;hs[fh]=1;if(cl>(sz[fh]||0))sz[fh]=cl;" +
+                "var cs=f.colorInfo&&f.colorInfo.transferCharacteristics||'';if(/SMPTEST2084|ARIB_STD_B67/i.test(cs))hdr[fh]=1;}}}" +
+                "var hl=Object.keys(hs).map(Number).filter(function(x){return x>=144;}).sort(function(a,b){return b-a;});" +
+                "var hdl=Object.keys(hdr).map(Number);" +
+                "return JSON.stringify({h:hl,sz:sz,hdr:hdl,d:dur,a:aud});" +
+                "}catch(e){return '';}})()"
+            runCatching {
+                web.evaluateJavascript(ytJs) { raw ->
+                    if (qualityPrompt !== prompt) return@evaluateJavascript
+                    val txt = runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull().orEmpty()
+                    val obj = runCatching { JSONObject(txt) }.getOrNull() ?: return@evaluateJavascript
+                    val arr = obj.optJSONArray("h")
+                    val foundH = ArrayList<Int>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val tier = DeviceCaps.tierOf(0, arr.optInt(i, 0))
+                            if (tier >= 144 && DeviceCaps.supportsHeight(tier) && tier !in foundH) foundH.add(tier)
+                        }
+                    }
+                    val dur = obj.optDouble("d", 0.0).takeIf { !it.isNaN() && it > 0.0 }
+                        ?: (tab.videoDurationSec.takeIf { it > 0 }?.toDouble() ?: 0.0)
+                    val audBytes = obj.optLong("a", 0L).coerceAtLeast(0L)
+                    val szObj = obj.optJSONObject("sz")
+                    val szMap = HashMap<Int, Long>()
+                    if (szObj != null) {
+                        val ks = szObj.keys()
+                        while (ks.hasNext()) {
+                            val k = ks.next()
+                            val tier = DeviceCaps.tierOf(0, k.toIntOrNull() ?: 0)
+                            val vLen = szObj.optLong(k, 0L)
+                            if (tier >= 144 && vLen > 0L) szMap[tier] = vLen + audBytes
+                        }
+                    }
+                    val hdrList = ArrayList<Int>()
+                    val hArr = obj.optJSONArray("hdr")
+                    if (hArr != null) {
+                        for (i in 0 until hArr.length()) {
+                            val tier = DeviceCaps.tierOf(0, hArr.optInt(i, 0))
+                            if (tier >= 1080 && tier !in hdrList) hdrList.add(tier)
+                        }
+                    }
+                    if (foundH.isNotEmpty()) {
+                        val instantMedia = YtDlpEngine.ResolvedMedia(
+                            title = title,
+                            choices = emptyList(),
+                            userAgent = null,
+                            heights = foundH.sortedDescending(),
+                            sizeByHeight = szMap,
+                            durationSec = dur,
+                            audioBytes = audBytes,
+                            hdrHeights = hdrList.sortedDescending()
+                        )
+                        webViewMedia = instantMedia
+                        val combined = mergeYoutubeMedia(instantMedia, cached) ?: instantMedia
+                        prompt.options = buildQualityOptions(combined, isYt = true)
+                        prompt.loading = false
+                    }
+                }
+            }
+        }
+
+        // Background engine resolve: pre-warms download streams AND upgrades sheet with exact byte sizes!
         Thread {
-            val media = runCatching { YtDlpEngine.resolveCached(appCtx, page, cookies) }.getOrNull()
+            val media = runCatching {
+                if (tab?.incognito == true) YtDlpEngine.resolveStreams(appCtx, page, null)
+                else YtDlpEngine.resolveCached(appCtx, page, cookies)
+            }.getOrNull()
             act.runOnUiThread {
-                if (qualityPrompt !== prompt) return@runOnUiThread   // dismissed while looking
+                if (qualityPrompt !== prompt) return@runOnUiThread
+                val alreadyHasVideo = !prompt.loading && prompt.options.any { it.audioQuality == null }
                 val heights = media?.heights.orEmpty().filter { it >= 144 }
-                val hasAudioOption = media != null && (media.audioBytes > 0L || media.durationSec > 0.0 || heights.isNotEmpty())
-                if (media == null || (heights.isEmpty() && !hasAudioOption)) {
+                if (media == null || (heights.isEmpty() && !isYt && media.audioBytes <= 0L && media.durationSec <= 0.0)) {
+                    if (alreadyHasVideo) return@runOnUiThread
                     qualityPrompt = null
                     if (fallback != null) fallback()
                     else startUniversalFor(tab, page, YtQuality.BEST, title)
                     return@runOnUiThread
                 }
-                val sizes = predictSizes(heights, media)
-                val opts = ArrayList<QualityOption>()
-                heights.forEach { h ->
-                    val (bytes, guess) = sizes[h] ?: (0L to true)
-                    opts.add(QualityOption(MediaTools.labelForHeight(h), sizeDetail(bytes), h, bytes = bytes, guess = guess))
-                    if (h in media.hdrHeights) {
-                        val hb = bytes + bytes / 10
-                        opts.add(QualityOption(MediaTools.labelForHeight(MediaTools.hdrOf(h)), sizeDetail(hb), MediaTools.hdrOf(h), bytes = hb, guess = guess))
-                    }
-                }
-                val m4a = YtDlpEngine.predictAudioBytes(media, YtQuality.M4A)
-                val mp3 = YtDlpEngine.predictAudioBytes(media, YtQuality.MP3)
-                val mp3Exact = media.bestAudioExt == "mp3" && media.audioBytes > 0L
-                val m4aExact = media.directM4aExactBytes > 0L || (media.bestAudioExt == "m4a" && media.audioBytes > 0L)
-                opts.add(QualityOption("MP3", "audio only", audioQuality = YtQuality.MP3, bytes = mp3, guess = !mp3Exact))
-                opts.add(QualityOption("M4A", "audio only", audioQuality = YtQuality.M4A, bytes = m4a, guess = !m4aExact))
-                prompt.options = opts
+                if (alreadyHasVideo && heights.isEmpty()) return@runOnUiThread
+                val merged = if (isYt) (mergeYoutubeMedia(webViewMedia, media) ?: media) else media
+                prompt.options = buildQualityOptions(merged, isYt)
                 prompt.loading = false
-                prompt.onPick = { o ->
-                    qualityPrompt = null
-                    val aq = o.audioQuality
-                    if (aq != null) startUniversalFor(tab, page, aq, title)
-                    else startUniversalFor(tab, page, YtQuality.BEST, title, o.height)
-                }
             }
         }.start()
     }
@@ -8306,47 +11019,59 @@ private val EMPTY_GIF = byteArrayOf(
     ) {
         // Check ALL discovered HLS master playlists first (newest first), then the passed URL:
         // guarantees sites like tube.perverzija.com & embed CDNs always show the full Quality Selection sheet!
-        val candidates = buildList {
+        val rawCandidates = buildList {
             tab?.hlsMasterUrls?.toList()?.asReversed()?.forEach { add(it) }
             add(url)
         }.distinct()
+        // Parse already-cached inline #EXTM3U playlists FIRST (0ms network!) before remote playlists
+        val candidates = rawCandidates.sortedByDescending { cand ->
+            tab?.let { synchronized(it.hlsText) { !it.hlsText[cand].isNullOrBlank() } } == true
+        }.take(4)
+        val knownDurSec = (tab?.videoDurationSec ?: 0).takeIf { it > 0 }?.toDouble() ?: 0.0
+        val prompt = if (!alwaysBestQuality) QualityPrompt(name ?: hostOf(url)).also { qualityPrompt = it } else null
         Thread {
             var bestUrl = url
             var bestFrameRef = frameRef
             var bestCookie = cookie
+            var bestInline = tab?.let { synchronized(it.hlsText) { it.hlsText[url] } }
             var variants: List<DownloadManager.HlsVariant> = emptyList()
             for (cand in candidates) {
                 val cFrameRef = tab?.mediaRef?.get(cand) ?: frameRef
                 val cEffRef = cFrameRef ?: pageRef
                 val cCookie = if (tab?.incognito == true) null else (siteCookie(cand) ?: cookie)
-                val v = runCatching { downloads.listHlsVariants(cand, ua, cEffRef, cCookie) }.getOrDefault(emptyList())
+                val cInline = tab?.let { synchronized(it.hlsText) { it.hlsText[cand] } }
+                val v = runCatching {
+                    downloads.listHlsVariants(cand, ua, cEffRef, cCookie, inlinePlaylist = cInline, knownDurationSec = knownDurSec)
+                }.getOrDefault(emptyList())
                 if (v.size > variants.size) {
                     variants = v
                     bestUrl = cand
                     bestFrameRef = cFrameRef
                     bestCookie = cCookie
+                    bestInline = cInline
                 }
                 if (variants.size > 1) break
             }
             act.runOnUiThread {
+                if (prompt != null && qualityPrompt !== prompt) return@runOnUiThread
                 if (variants.size < 2) {
+                    if (prompt != null) qualityPrompt = null
                     direct()
                     return@runOnUiThread
                 }
-                if (alwaysBestQuality) {
-                    val best = variants.first()   // sorted: highest quality first
+                if (alwaysBestQuality || prompt == null) {
+                    val best = variants.first()
                     downloads.start(
                         bestUrl, ua, null, "application/vnd.apple.mpegurl", pageRef,
                         cookieOverride = bestCookie, title = name,
                         qualityLabel = MediaTools.qualityLabel(best.width, best.height),
                         frameReferer = bestFrameRef, targetHeight = best.height,
-                        estBytesHint = best.estBytes
+                        estBytesHint = best.estBytes, inlinePlaylist = bestInline,
+                        inlinePlaylists = tab?.let { synchronized(it.hlsText) { it.hlsText.toMap() } }.orEmpty()
                     )
                     notify("Download started · best quality")
                     return@runOnUiThread
                 }
-                val prompt = QualityPrompt(name ?: hostOf(bestUrl))
-                prompt.loading = false
                 prompt.options = variants.map { v ->
                     val label = MediaTools.qualityLabel(v.width, v.height)
                     QualityOption(label, sizeDetail(v.estBytes), v.height, hlsUrl = v.url, bytes = v.estBytes, guess = true)
@@ -8357,11 +11082,12 @@ private val EMPTY_GIF = byteArrayOf(
                         bestUrl, ua, null, "application/vnd.apple.mpegurl", pageRef,
                         cookieOverride = bestCookie, title = name, qualityLabel = o.label,
                         frameReferer = bestFrameRef, targetHeight = o.height,
-                        estBytesHint = o.bytes
+                        estBytesHint = o.bytes, inlinePlaylist = bestInline,
+                        inlinePlaylists = tab?.let { synchronized(it.hlsText) { it.hlsText.toMap() } }.orEmpty()
                     )
                     notify("Download started · ${o.label}")
                 }
-                qualityPrompt = prompt
+                prompt.loading = false
             }
         }.start()
     }
@@ -8370,7 +11096,12 @@ private val EMPTY_GIF = byteArrayOf(
     private fun prefetchPage(tab: Tab, url: String) {
         // The look-up starts the engine for every video page: never while "Video download" is off.
         if (!videoDownload || tab.incognito || blockImages || !url.startsWith("http", true) || !YtDlpEngine.isItemUrl(url)) return
-        if (!NetworkAdvisor.shouldPrefetch(act, networkAware)) return
+        val allowPrefetch = if (YtDlpEngine.isYoutubeUrl(url)) {
+            NetworkAdvisor.isOnline(act) && !NetworkAdvisor.isSlowOrDataSaver(act)
+        } else {
+            NetworkAdvisor.shouldPrefetch(act, networkAware)
+        }
+        if (!allowPrefetch) return
         if (isHandsOffHost(url)) return   // Instagram: only ever looked up when the user asks
         val id = YT_VIDEO_ID_RE.find(url)?.groupValues?.get(1)
         val key = if (id != null && YtDlpEngine.isYoutubeUrl(url)) "https://www.youtube.com/watch?v=$id" else url
@@ -8409,7 +11140,7 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     private fun startUniversalFor(
-        tab: Tab?, pageUrl: String, quality: YtQuality, title: String?, height: Int = 0
+        tab: Tab?, pageUrl: String, quality: YtQuality, title: String?, height: Int = 0, estBytes: Long = 0L
     ) {
         if (!YtDlpEngine.canTry(pageUrl)) {
             notify("Open a page with a video first")
@@ -8433,20 +11164,20 @@ private val EMPTY_GIF = byteArrayOf(
             altUrls = backup,
             height = height,
             altRefs = backup.mapNotNull { u -> tab?.mediaRef?.get(u)?.let { r -> u to r } }.toMap(),
-            estBytesHint = YtDlpEngine.peekCached(pageUrl)?.let { m ->
+            estBytesHint = estBytes.takeIf { it > 0L } ?: (YtDlpEngine.peekCached(pageUrl)?.let { m ->
                 if (quality.audio) {
                     YtDlpEngine.predictAudioBytes(m, quality)
                 } else {
                     val ph = MediaTools.plainHeight(height)
                     if (ph > 0) m.sizeByHeight[ph] else m.sizeByHeight.maxByOrNull { it.key }?.value
                 }
-            } ?: 0L
+            } ?: 0L)
         )
         notify("Download started" + if (height > 0) " · " + MediaTools.labelForHeight(height) else "")
     }
 
     private fun mediaRank(tab: Tab, u: String): Int {
-        var score = mediaScore(u)
+        var score = if (u in tab.hlsUrls) maxOf(mediaScore(u), 135) else mediaScore(u)
         if (u in tab.hlsMasterUrls) {
             // Master HLS playlists carry all quality variants: always rank above any single-quality variant playlist!
             score += 220
@@ -8483,11 +11214,15 @@ private val EMPTY_GIF = byteArrayOf(
 
     fun playableMedia(tab: Tab): String? {
         fun orderOf(u: String): Int = tab.hlsOrder[u] ?: 0
-        fun isAllowedMedia(u: String): Boolean =
-            u.isNotBlank() && !u.startsWith("blob:") && !u.startsWith("data:") &&
-                !isSegmentUrl(u) && !isUnwantedMediaUrl(u) &&
-                (tab.hlsDuration[u] ?: 0) !in 1..8 &&
-                (isMediaUrl(u) || u in tab.videoSrcs || u in tab.hlsUrls)
+        fun isAllowedMedia(u: String): Boolean {
+            if (u.isBlank() || u.startsWith("data:")) return false
+            val isVerifiedHls = u in tab.hlsUrls
+            val hasInline = isVerifiedHls && synchronized(tab.hlsText) { !tab.hlsText[u].isNullOrBlank() }
+            if (u.startsWith("blob:")) return hasInline
+            if (!isVerifiedHls && (isSegmentUrl(u) || isUnwantedMediaUrl(u))) return false
+            if ((tab.hlsDuration[u] ?: 0) in 1..8) return false
+            return isVerifiedHls || isMediaUrl(u) || u in tab.videoSrcs
+        }
         val active = tab.activeMedia?.takeIf { isAllowedMedia(it) && mediaRank(tab, it) > 0 }
         val discovered = tab.media.asSequence()
             .filter { isAllowedMedia(it) && mediaRank(tab, it) > 0 }
@@ -8542,11 +11277,11 @@ private val EMPTY_GIF = byteArrayOf(
      * Quality change without leaving the player: the page's own <video> switches to [url] in place and continues
      * at the same position. [done] gets: start | unsupported | nov | err (see PIP_JS setSource).
      */
-    fun switchPageSource(url: String, done: (String) -> Unit) {
+    fun switchPageSource(url: String, targetHeight: Int = 0, done: (String) -> Unit) {
         val w = tabs.getOrNull(current)?.web ?: run { done("nov"); return }
         w.evaluateJavascript(
             "(function(){try{var p=window.__lqPip;return (p&&p.setSource)?p.setSource(" +
-                org.json.JSONObject.quote(url) + "):'nov';}catch(e){return 'err';}})()"
+                org.json.JSONObject.quote(url) + "," + targetHeight + "):'nov';}catch(e){return 'err';}})()"
         ) { raw -> done(raw.orEmpty().trim('"')) }
     }
 
@@ -8565,17 +11300,63 @@ private val EMPTY_GIF = byteArrayOf(
         )
     }
 
-    // ── Find in page ─────────────────────────────────────────────────────────
+    private val subDataCallbacks = java.util.concurrent.ConcurrentHashMap<String, (String) -> Unit>()
+
+    /**
+     * Fetches a subtitle URL directly inside the active WebView's own JS context (main page or active iframe),
+     * inheriting real session cookies, Cloudflare clearance, Origin/Referer, and YouTube PO token!
+     */
+    fun fetchCaptionViaPage(url: String, onDone: (String) -> Unit) {
+        val w = tabs.getOrNull(current)?.web
+        if (w == null || url.isBlank()) {
+            onDone("")
+            return
+        }
+        val reqId = "sub_${System.nanoTime()}"
+        subDataCallbacks[reqId] = onDone
+        val safeUrl = org.json.JSONObject.quote(url)
+        w.evaluateJavascript(
+            "(function(){try{var p=window.__lqPip;if(p&&p.fetchCaption){p.fetchCaption('$reqId',$safeUrl);return 1;}}catch(e){}return 0;})()"
+        ) { res ->
+            if (res != "1") {
+                subDataCallbacks.remove(reqId)?.invoke("")
+            }
+        }
+        act.window?.decorView?.postDelayed({
+            subDataCallbacks.remove(reqId)?.invoke("")
+        }, 7_500L)
+    }
+
+    // ── Find in page (Unified Glow Find Engine + Native WebView Fallback) ────
     fun find(tab: Tab, query: String) {
-        if (query.isBlank()) tab.web?.clearMatches() else tab.web?.findAllAsync(query)
+        if (query.isBlank()) {
+            clearFind(tab)
+            return
+        }
+        val wv = tab.web
+        if (wv == null) {
+            tab.findCurrent = 0
+            tab.findTotal = 0
+            return
+        }
+        WebGlowFind.find(wv, query, darkWebEnabled()) { cur, tot ->
+            tab.findTotal = tot
+            tab.findCurrent = cur
+        }
     }
 
     fun findNext(tab: Tab, forward: Boolean) {
-        runCatching { tab.web?.findNext(forward) }
+        val wv = tab.web ?: return
+        WebGlowFind.step(wv, forward) { cur, tot ->
+            tab.findTotal = tot
+            tab.findCurrent = cur
+        }
     }
 
     fun clearFind(tab: Tab) {
-        runCatching { tab.web?.clearMatches() }
+        tab.findCurrent = 0
+        tab.findTotal = 0
+        WebGlowFind.clear(tab.web)
     }
 
     // ── Fullscreen ───────────────────────────────────────────────────────────
@@ -8660,7 +11441,7 @@ private val EMPTY_GIF = byteArrayOf(
     private fun webBackground(): Int = if (darkWebEnabled()) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt()
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
-    private fun createWeb(tab: Tab): WebView = AurexWebView(act).apply {
+    private fun createWeb(tab: Tab): WebView = (spareWebView?.also { spareWebView = null } ?: AurexWebView(act)).apply {
         // Fix 1: AurexWebView's init already sets LAYER_TYPE_HARDWARE, RENDERER_PRIORITY_IMPORTANT,
         // mediaPlaybackRequiresUserGesture = false, javaScriptEnabled, domStorageEnabled.
         // Only active media playback enables background renderer keep-alive (stops idle tabs from draining CPU/RAM).
@@ -8718,7 +11499,7 @@ private val EMPTY_GIF = byteArrayOf(
         // Lets the document-start script ask the filter engine before a script sends a request (see AdBlocker.NET_GUARD_JS).
         addJavascriptInterface(AdGuardBridge(tab), "AurexAdGuard")
         addJavascriptInterface(AdultBridge(tab), "AurexAdult")
-        addJavascriptInterface(DarkBridge(), "AurexDark")
+        addJavascriptInterface(DarkBridge(tab), "AurexDark")
         addJavascriptInterface(PassBridge(tab), "AurexPass")
         enablePasskeysIfSupported(settings)
         onMediaStateChanged = { playing, _, hasNext ->
@@ -8732,9 +11513,9 @@ private val EMPTY_GIF = byteArrayOf(
                 }
             }
         }
-        setFindListener { total, cur, _ ->
-            tab.findTotal = total
-            tab.findCurrent = if (total > 0) cur + 1 else 0
+        setFindListener { activeOrdinal, numberOfMatches, _ ->
+            tab.findTotal = numberOfMatches
+            tab.findCurrent = if (numberOfMatches > 0) activeOrdinal + 1 else 0
         }
         // A finger swipe on the page decides the toolbar on its own, whether or not the page can scroll:
         // swipe up always hides it, swipe down brings it back (so a short page can never trap a hidden bar).
@@ -8755,6 +11536,7 @@ private val EMPTY_GIF = byteArrayOf(
         var swipeDirSign = 0
         var swipeDone = true
         var isFingerDown = false
+        var lastFingerUpAt = 0L
         var scrollAccum = 0
         var scrolledInTouch = false
         var lastResizeAt = 0L
@@ -8808,7 +11590,9 @@ private val EMPTY_GIF = byteArrayOf(
                     val zoomedIn = tab.webBaseScale > 0.1f && tab.webScale > tab.webBaseScale * 1.05f
                     val inSafeZone = ev.y >= ptrTopGuardPx && (v.height <= 0 || ev.y <= v.height * 0.84f)
                     val scrollSettled = (nowDown - lastNonTopScrollAt) >= 480L
-                    ptrEligible = pullToRefresh && !tab.isHome && tab.error == null &&
+                    val liveUrlNow = runCatching { (v as? WebView)?.url }.getOrNull()
+                    val onVerticalFeed = isVerticalSwipeFeedUrl(liveUrlNow) || isVerticalSwipeFeedUrl(tab.url)
+                    ptrEligible = pullToRefresh && !onVerticalFeed && !tab.isHome && tab.error == null &&
                         !toolbarLocked && fullscreen == null && !inlinePlayer &&
                         !tab.ptrRefreshing && tab.progress >= 0.90f &&
                         !zoomedIn && inSafeZone && scrollSettled &&
@@ -8818,6 +11602,7 @@ private val EMPTY_GIF = byteArrayOf(
                 android.view.MotionEvent.ACTION_UP -> {
                     val nowUp = android.os.SystemClock.uptimeMillis()
                     tab.lastUserTouchAt = nowUp
+                    lastFingerUpAt = nowUp
                     isFingerDown = false
                     swipeDone = true
                     if (ptrActive) {
@@ -8841,7 +11626,9 @@ private val EMPTY_GIF = byteArrayOf(
                     }
                 }
                 android.view.MotionEvent.ACTION_CANCEL -> {
-                    tab.lastUserTouchAt = android.os.SystemClock.uptimeMillis()
+                    val nowCancel = android.os.SystemClock.uptimeMillis()
+                    tab.lastUserTouchAt = nowCancel
+                    lastFingerUpAt = nowCancel
                     isFingerDown = false
                     swipeDone = true
                     ptrActive = false
@@ -8861,7 +11648,8 @@ private val EMPTY_GIF = byteArrayOf(
                 android.view.MotionEvent.ACTION_MOVE -> {
                     if (ptrEligible) {
                         val domBlocked = tab.ptrDomBlocked
-                        if (!pullToRefresh || domBlocked || toolbarLocked || ev.pointerCount > 1 || v.scrollY > 0 || scrolledInTouch) {
+                        val onVerticalNow = isVerticalSwipeFeedUrl(tab.url) || isVerticalSwipeFeedUrl(runCatching { (v as? WebView)?.url }.getOrNull())
+                        if (!pullToRefresh || onVerticalNow || domBlocked || toolbarLocked || ev.pointerCount > 1 || v.scrollY > 0 || scrolledInTouch) {
                             ptrEligible = false
                             if (ptrActive) {
                                 ptrActive = false
@@ -8951,6 +11739,8 @@ private val EMPTY_GIF = byteArrayOf(
             if (abs(dy) >= 4) scrolledInTouch = true
             val canAutoHide = autoHide && overlayToolbar
             if (!canAutoHide || toolbarLocked || tab.isHome || shotSession != null) return@setOnScrollChangeListener
+            // Ignore synthetic scroll jumps from slow page loads, lazy images, or DOM reflows when the user isn't scrolling
+            if (!isFingerDown && (tab.progress < 0.99f || nowMs - lastFingerUpAt > 900L)) return@setOnScrollChangeListener
             // Ignore micro overscroll-spring rebound ticks after the finger has already lifted
             if (!isFingerDown && abs(dy) < minFlingStepPx && y > topRevealY) return@setOnScrollChangeListener
             if (dy > 0) {
@@ -9017,13 +11807,53 @@ private val EMPTY_GIF = byteArrayOf(
             }
         }
         setDownloadListener { url, ua, cd, mime, _ ->
-            if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
-                notify("This download cannot be saved")
-                return@setDownloadListener
-            }
             if (tab.hiddenPopup) {
                 blocked = blocked + 1
                 quietNotify("Blocked background popup download")
+                return@setDownloadListener
+            }
+            if (url.startsWith("blob:", true)) {
+                val suggestedFromCd = cd?.takeIf { it.contains("filename", true) }?.let { hdr ->
+                    runCatching { android.webkit.URLUtil.guessFileName(url, hdr, mime) }.getOrNull()
+                }.orEmpty()
+                val jsCall = "(function(){try{" +
+                    "if(typeof window.__axExportBlob==='function'){" +
+                    "window.__axExportBlob(" +
+                    org.json.JSONObject.quote(url) + "," +
+                    org.json.JSONObject.quote(suggestedFromCd) + "," +
+                    org.json.JSONObject.quote(mime.orEmpty()) + "," +
+                    org.json.JSONObject.quote(tab.url) + ");" +
+                    "}else{" +
+                    "fetch(" + org.json.JSONObject.quote(url) + ").then(function(r){return r.blob();}).then(function(b){" +
+                    "var B=window.AurexMedia;if(!B||!B.blobBegin)return;" +
+                    "var id=B.blobBegin(" + org.json.JSONObject.quote(url) + "," + org.json.JSONObject.quote(suggestedFromCd) + ",b.type||" + org.json.JSONObject.quote(mime.orEmpty()) + ",b.size," + org.json.JSONObject.quote(tab.url) + ");" +
+                    "if(!(id>0))return;var off=0,CH=524288;" +
+                    "function nxt(){if(off>=b.size){B.blobDone(id);return;}" +
+                    "var fr=new FileReader();fr.onload=function(){var s=String(fr.result||'');var i=s.indexOf(',');if(!B.blobChunk(id,i>=0?s.slice(i+1):s))return;off+=CH;setTimeout(nxt,0);};" +
+                    "fr.onerror=function(){B.blobFail(id,'Read failed');};fr.readAsDataURL(b.slice(off,Math.min(off+CH,b.size)));}nxt();" +
+                    "}).catch(function(e){try{window.AurexMedia&&window.AurexMedia.blobError(String(e));}catch(x){}});" +
+                    "}}catch(e){try{window.AurexMedia&&window.AurexMedia.blobError(String(e));}catch(x){}}})()"
+                notify("Saving download…")
+                runCatching { evaluateJavascript(jsCall, null) }.onFailure { notify("This download cannot be saved") }
+                return@setDownloadListener
+            }
+            if (url.startsWith("data:", true)) {
+                val pageUrlSnap = tab.url
+                val pageTitleSnap = VideoPage.clean(tab.title).ifBlank { null }
+                val prefixQ = org.json.JSONObject.quote(url.take(256))
+                runCatching {
+                    evaluateJavascript("(function(){try{return window.__axTakeDlName?window.__axTakeDlName($prefixQ):'';}catch(e){return '';}})()") { raw ->
+                        val pickedName = runCatching { org.json.JSONTokener(raw).nextValue() as? String }.getOrNull()?.takeIf { it.isNotBlank() }
+                        downloads.saveDataUrl(url, pickedName, cd, mime, pageUrlSnap, pageTitleSnap)
+                    }
+                }.onFailure {
+                    downloads.saveDataUrl(url, null, cd, mime, pageUrlSnap, pageTitleSnap)
+                }
+                notify("Saving download…")
+                return@setDownloadListener
+            }
+            if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) {
+                notify("This download cannot be saved")
                 return@setDownloadListener
             }
             val dlHost = hostOf(url).lowercase().removePrefix("www.")
@@ -9114,7 +11944,7 @@ private val EMPTY_GIF = byteArrayOf(
                 }
                 if (adblock && isSub && !handsOffPage && isSiteAdblockOn(pageHost)) {
                     val reqType = blocker.inferType(url, request.requestHeaders?.get("Accept"))
-                    if (blocker.shouldBlockRequest(url, reqHost, pageHost, reqType)) {
+                    if (blocker.shouldBlockRequest(url, reqHost, pageHost, reqType, essentialsChecked = true)) {
                         val cat = blocker.classifyBlock(url, reqHost)
                         recordBlocked(reqHost, pageHost, cat, tab)
                         val acceptHdr = request.requestHeaders?.get("Accept").orEmpty()
@@ -9128,12 +11958,20 @@ private val EMPTY_GIF = byteArrayOf(
                         }
                     }
                 }
-                if (mediaDetect && isSub && !isStaticNonMediaUrl(url)) {
-                    // The Referer of the request is the FRAME that asked (the embed player), which is what the
-                    // video host expects when the link is played or saved later.
+                if (mediaDetect && isSub) {
                     val frameRef = request.requestHeaders?.get("Referer") ?: request.requestHeaders?.get("referer")
-                    if (isMediaUrl(url)) addMedia(tab, url, frameRef)
-                    else if (looksLikeMediaFetch(request)) addMedia(tab, url, frameRef, confirmed = true)
+                    if (looksLikeMediaFetch(request)) {
+                        addMedia(tab, url, frameRef, confirmed = true)
+                    } else if (!isStaticNonMediaUrl(url)) {
+                        if (Subtitles.isLikelySubtitleUrl(url)) {
+                            synchronized(tab.subUrls) {
+                                if (tab.subUrls.size >= 24 && !tab.subUrls.containsKey(url)) {
+                                    tab.subUrls.keys.firstOrNull()?.let { tab.subUrls.remove(it) }
+                                }
+                                tab.subUrls[url] = frameRef ?: tab.url
+                            }
+                        } else if (isMediaUrl(url)) addMedia(tab, url, frameRef)
+                    }
                 }
                 return null
             }
@@ -9180,31 +12018,42 @@ private val EMPTY_GIF = byteArrayOf(
                         return true
                     }
                 }
+                fun closeHiddenPopupNow() {
+                    if (tab.hiddenPopup || (tab.url.isBlank() && tab.openerId >= 0)) {
+                        act.window.decorView.post {
+                            val idx = tabs.indexOf(tab)
+                            if (idx >= 0 && (tab.hiddenPopup || tab.url.isBlank())) closeTab(idx, recordHistory = false)
+                        }
+                    }
+                }
                 if (request.isForMainFrame && !metaNav && vetPopup(tab, uri.toString(), request.isRedirect)) return true
-                // Smart redirect guard: a page that sends the tab to another site on its own, or an ad-looking jump.
+                // Smart redirect guard: checks opener tab's real button/link tap so target=_blank & link-protectors work cleanly.
+                val intentTabId = if (tab.openerId >= 0) tab.openerId else tab.id
+                val recentTapForGuard = (android.os.SystemClock.uptimeMillis() - tab.lastUserTouchAt) <= 3_500L
+                val effGesture = request.hasGesture() || recentTapForGuard || guard.hasRecentInteractiveTap(intentTabId)
                 if (request.isForMainFrame && !metaNav && redirectGuard && (popupBlock || adblock) &&
                     (scheme == "http" || scheme == "https")
                 ) {
                     val target = uri.toString()
                     val v = guard.assess(
-                        PopupGuard.Kind.NAVIGATION, tab.id, target, guardPageHost(tab),
-                        request.hasGesture(), request.isRedirect,
+                        PopupGuard.Kind.NAVIGATION, intentTabId, target, guardPageHost(tab),
+                        effGesture, request.isRedirect,
                         blocker.shouldBlock(target) || guard.knownPopNetwork(target), guardStrict,
                         adultJump(target, guardPageHost(tab))
                     )
                     if (v.block) {
+                        closeHiddenPopupNow()
                         act.runOnUiThread {
                             blocked = blocked + 1
                             redirectsBlocked += 1
-                            quietNotify("Redirect blocked · " + guard.hostOf(target))
+                            quietNotifyBlocked("Redirect blocked · " + guard.hostOf(target), target)
                         }
                         return true
                     }
-                    // Not an ad for sure, but the PAGE (not a tapped link) is sending this tab to another site:
-                    // the new site gets its own tab, the page the user is on stays. Back returns to it.
+                    // Only split into a separate tab if the page hijacked navigation WITHOUT a user tap.
                     val here = view.url.orEmpty()
                     val now = android.os.SystemClock.uptimeMillis()
-                    if (!request.isRedirect && v.score >= DETOUR_SCORE && here.startsWith("http", true) &&
+                    if (!request.isRedirect && !effGesture && v.score >= DETOUR_SCORE && here.startsWith("http", true) &&
                         !tab.hiddenPopup && now - lastDetourAt > 1200 && tabs.size < 25
                     ) {
                         lastDetourAt = now
@@ -9213,10 +12062,11 @@ private val EMPTY_GIF = byteArrayOf(
                     }
                 }
                 if (request.isForMainFrame && !metaNav && adblock && !guard.isSearchEngine(guardPageHost(tab)) &&
-                    (request.isRedirect || !request.hasGesture()) &&
+                    (request.isRedirect || !effGesture) &&
                     blocker.shouldBlock(uri.toString())
                 ) {
-                    act.runOnUiThread { blocked = blocked + 1; quietNotify("Blocked an ad redirect") }
+                    closeHiddenPopupNow()
+                    act.runOnUiThread { blocked = blocked + 1; quietNotifyBlocked("Blocked an ad redirect", uri.toString()) }
                     return true
                 }
                 val recentTouch = (android.os.SystemClock.uptimeMillis() - tab.lastUserTouchAt) <= 8_000L
@@ -9284,7 +12134,7 @@ private val EMPTY_GIF = byteArrayOf(
             }
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
-                val sdStart = darkOnFor(url)
+                val sdStart = darkOnFor(url, tab)
                 view.setBackgroundColor(if (sdStart) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
                 applyDarkWeb(view, sdStart, url)
                 applySiteZoom(view, url)
@@ -9299,9 +12149,10 @@ private val EMPTY_GIF = byteArrayOf(
                     adultBlockedPage(tab, url)
                     return
                 }
+                lastProtectedUrl.remove(tab.id)
                 tab.url = if (url == "about:blank") "" else url
                 if (url.startsWith("http", true)) {
-                    val siteDesk = desktopOnFor(url)
+                    val siteDesk = desktopOnFor(url, tab)
                     (view as? AurexWebView)?.setPreferredUaForUrl(if (siteDesk) DESKTOP_UA else null, url)
                     val isSpotifyPage = hostOf(url).let { h -> h == "spotify.com" || h.endsWith(".spotify.com") }
                     val needsCrossSiteCookies = thirdPartyCookies || isSpotifyPage || isNoCookieReplayHost(url)
@@ -9309,7 +12160,7 @@ private val EMPTY_GIF = byteArrayOf(
                         CookieManager.getInstance().setAcceptThirdPartyCookies(view, !tab.incognito && needsCrossSiteCookies)
                     }
                     tab.loadedDesktop = siteDesk
-                    tab.loadedDarkWeb = darkOnFor(url)
+                    tab.loadedDarkWeb = darkOnFor(url, tab)
                     guard.visit(tab.id, guard.hostOf(url))
                 }
                 if (tab.hiddenPopup && url != "about:blank") revealPopup(tab)
@@ -9317,11 +12168,14 @@ private val EMPTY_GIF = byteArrayOf(
                 tab.progress = 0.08f
                 tab.error = null
                 tab.favicon = favicon
+                tab.navGen++
                 tab.videoActive = false
                 tab.videoPlaying = false
                 tab.videoPaused = false
                 tab.videoAudible = false
                 tab.videoDurationSec = 0
+                tab.videoWidth = 0
+                tab.videoHeight = 0
                 tab.videoPlayingStableSince = 0L
                 tab.videoStoppedAt = 0L
                 tab.audioPlaying = false
@@ -9341,17 +12195,26 @@ private val EMPTY_GIF = byteArrayOf(
                 (view as? AurexWebView)?.resetMediaState()
                 tab.canBack = view.canGoBack()
                 tab.canForward = view.canGoForward()
-                tab.hasGoogleVideo = false; tab.media.clear(); tab.videoSrcs.clear(); tab.mediaRef.clear(); tab.hlsUrls.clear(); tab.hlsMasterUrls.clear(); tab.hlsDuration.clear(); tab.hlsOrder.clear()
+                tab.hasGoogleVideo = false; tab.media.clear(); tab.videoSrcs.clear(); tab.mediaRef.clear(); tab.hlsUrls.clear(); tab.hlsMasterUrls.clear(); tab.hlsDuration.clear(); tab.hlsOrder.clear(); synchronized(tab.hlsText) { tab.hlsText.clear() }; synchronized(tab.subUrls) { tab.subUrls.clear() }; synchronized(tab.ytSubPayloads) { tab.ytSubPayloads.clear() }
                 tab.findCurrent = 0; tab.findTotal = 0; tab.blockedOnTab = 0
-                if (url.startsWith("http", true)) sitePrivacy.touchSite(hostOf(url))
+                if (!tab.incognito && url.startsWith("http", true)) sitePrivacy.touchSite(hostOf(url))
                 barVisible = true
 
                 // Fix 3: inject visibility-spoof early (document-start) for YouTube so
                 // YouTube's own scripts never see the page as hidden.
                 val isYt = url.contains("youtube.com") || url.contains("youtu.be") ||
                     url.contains("youtube-nocookie.com")
+                if (isYt) {
+                    runCatching { view.settings.mediaPlaybackRequiresUserGesture = false }
+                    view.evaluateJavascript(YT_UX_JS, null)
+                }
                 if (backgroundPlay && isYt) {
                     view.evaluateJavascript(AUREX_YT_VISIBILITY_JS, null)
+                }
+                if (tab.pendingResumeVideoMs >= 0L && url.startsWith("http", true)) {
+                    view.postDelayed({
+                        if (tab.pendingResumeVideoMs >= 0L && tab.web === view) injectPendingResumeVideo(tab)
+                    }, 180L)
                 }
             }
 
@@ -9395,9 +12258,11 @@ private val EMPTY_GIF = byteArrayOf(
                     val nextBase = url.substringBefore('#')
                     tab.url = url
                     if (prevBase.isNotEmpty() && prevBase != nextBase) {
+                        if (!sameVideoOrPage(prevBase, nextBase)) tab.navGen++
                         barVisible = true
                         tab.activeMedia = null
-                        tab.ptrDomBlocked = false
+                        tab.ptrDomBlocked = isVerticalSwipeFeedUrl(url)
+                        if (tab.ptrDomBlocked) tab.ptrProgress = 0f
                         tab.hasGoogleVideo = false
                         if (YtDlpEngine.isYoutubeUrl(url) && !isYoutubeMusicUrl(url)) {
                             tab.mediaTitle = ""
@@ -9405,7 +12270,7 @@ private val EMPTY_GIF = byteArrayOf(
                             tab.mediaArtUrl = ""
                         }
                         tab.media.clear(); tab.videoSrcs.clear(); tab.mediaRef.clear()
-                        tab.hlsUrls.clear(); tab.hlsMasterUrls.clear(); tab.hlsDuration.clear(); tab.hlsOrder.clear()
+                        tab.hlsUrls.clear(); tab.hlsMasterUrls.clear(); tab.hlsDuration.clear(); tab.hlsOrder.clear(); synchronized(tab.hlsText) { tab.hlsText.clear() }; synchronized(tab.subUrls) { tab.subUrls.clear() }; synchronized(tab.ytSubPayloads) { tab.ytSubPayloads.clear() }
                         if (tab === mediaTab && (tab.videoPlaying || tab.audioPlaying)) {
                             refreshMediaInfo(tab)
                         }
@@ -9419,8 +12284,12 @@ private val EMPTY_GIF = byteArrayOf(
 
             override fun onPageCommitVisible(view: WebView, url: String) {
                 // Inject before first paint so ads, popups, and white flashes never show.
-                injectProtection(view, url)
-                pushDarkConfig(view, url)
+                injectProtection(view, url, tab.id)
+                pushDarkConfig(view, url, tab)
+                if (YtDlpEngine.isYoutubeUrl(url) && YtDlpEngine.isItemUrl(url)) prefetchPage(tab, url)
+                if (tab.pendingResumeVideoMs >= 0L && url.startsWith("http", true)) {
+                    injectPendingResumeVideo(tab)
+                }
                 (view as? AurexWebView)?.notifyBackdropDirty()
             }
 
@@ -9459,8 +12328,10 @@ private val EMPTY_GIF = byteArrayOf(
                 tab.url = url
                 tab.title = view.title?.takeIf { it.isNotBlank() && !it.startsWith("file:", true) } ?: hostOf(url)
                 if (!tab.incognito && url.startsWith("http")) recordHistory(url, tab.title)
+                if (tab.pendingResumeVideoMs >= 0L && url.startsWith("http", true)) injectPendingResumeVideo(tab)
                 prefetchPage(tab, url)
-                injectProtection(view, url)
+                val alreadyProtected = lastProtectedUrl[tab.id] == url
+                if (!alreadyProtected) injectProtection(view, url, tab.id)
                 val isSlowNow = networkAware && NetworkAdvisor.isSlowOrDataSaver(act)
                 val isYt = url.contains("youtube.com") || url.contains("youtu.be") ||
                     url.contains("youtube-nocookie.com")
@@ -9478,13 +12349,16 @@ private val EMPTY_GIF = byteArrayOf(
                         }
                         if (!hasDocStartScript) {
                             view.evaluateJavascript(PIP_JS, null)
-                            if (url.startsWith("http", true)) {
-                                view.evaluateJavascript(PasswordVault.PASSWORD_JS, null)
-                            }
+                        }
+                        if (url.startsWith("http", true)) {
+                            view.evaluateJavascript(PasswordVault.PASSWORD_JS, null)
                         }
                     }
                 }
-                if (isSlowNow) {
+                val warmingPlayer = inlinePlayer && !inlineVideoReady && tabs.getOrNull(current)?.id == tab.id
+                if (warmingPlayer) {
+                    view.postDelayed({ if (runCatching { view.url }.getOrNull() == url) runPostLoad() }, 1_800L)
+                } else if (isSlowNow) {
                     view.postDelayed({ if (runCatching { view.url }.getOrNull() == url) runPostLoad() }, 240L)
                 } else {
                     runPostLoad()
@@ -9499,14 +12373,19 @@ private val EMPTY_GIF = byteArrayOf(
                             networkAware && !NetworkAdvisor.isOnline(act) -> WebSettings.LOAD_CACHE_ELSE_NETWORK
                             else -> WebSettings.LOAD_DEFAULT
                         }
-                        if (wasFresh && !desktopOnFor(url)) view.setInitialScale(0)
+                        if (wasFresh && !desktopOnFor(url, tab)) view.setInitialScale(0)
                     }
                 }
-                val darkEnabled = darkOnFor(url)
+                val darkEnabled = darkOnFor(url, tab)
                 view.setBackgroundColor(if (darkEnabled) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
-                applyDarkWeb(view, darkEnabled, url)
-                pushDarkConfig(view, url)
-                saveSession()
+                if (!alreadyProtected) {
+                    applyDarkWeb(view, darkEnabled, url)
+                    pushDarkConfig(view, url, tab)
+                } else {
+                    // External stylesheets have finished loading now: re-verify dark detection once (zero 25KB re-inject!)
+                    runCatching { view.evaluateJavascript("(function(){if(window.__aurexDark&&window.__aurexDark.detect)window.__aurexDark.detect();})()", null) }
+                }
+                if (!tab.incognito) saveSession()
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
@@ -9699,7 +12578,7 @@ private val EMPTY_GIF = byteArrayOf(
 
             override fun onReceivedIcon(view: WebView, icon: Bitmap) {
                 tab.favicon = icon
-                Favicons.saveFromWebView(act, view.url ?: tab.url, icon)
+                if (!tab.incognito) Favicons.saveFromWebView(act, view.url ?: tab.url, icon)
             }
 
             override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
@@ -9716,13 +12595,13 @@ private val EMPTY_GIF = byteArrayOf(
                 lastPopupAt = now
                 // The window starts hidden and comes up when its first address passed the guard: an ad window
                 // is closed unseen instead of flashing up and snapping back to the page.
+                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
                 val nt = newTab("", tab.incognito, select = false)
                 nt.hiddenPopup = true
                 nt.openerId = tab.id
                 if (isUserGesture) nt.lastUserTouchAt = now
                 nt.popupGuardUntil = now + 6000
                 nt.openerHost = pageHostOf(tab)
-                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
                 val childWeb = wakeWeb(nt)
                 val tappedHref = guard.lastClickUrl(tab.id)
                 if (isHandsOffHost(nt.openerHost) || isHandsOffHost(tappedHref)) {
@@ -9730,8 +12609,18 @@ private val EMPTY_GIF = byteArrayOf(
                 }
                 transport.webView = childWeb
                 resultMsg.sendToTarget()
-                // A window that never loads anything is shown anyway after a moment (scripted pages that fill it later).
-                act.window.decorView.postDelayed({ revealPopup(nt) }, 2500)
+                // Never open a blank/blocked hidden popup! Auto-close if it still has no real URL after 2.5s.
+                act.window.decorView.postDelayed({
+                    if (nt.hiddenPopup) {
+                        val u = nt.url.ifBlank { runCatching { nt.web?.url }.getOrNull().orEmpty() }
+                        if (u.isBlank() || u == "about:blank") {
+                            val idx = tabs.indexOf(nt)
+                            if (idx >= 0) closeTab(idx, recordHistory = false)
+                        } else {
+                            revealPopup(nt)
+                        }
+                    }
+                }, 2500)
                 return true
             }
 
@@ -9805,7 +12694,7 @@ private val EMPTY_GIF = byteArrayOf(
                     return
                 }
                 if (states.all { it == SitePerm.ALLOW }) {
-                    sitePrivacy.touchSite(host)
+                    if (!tab.incognito) sitePrivacy.touchSite(host)
                     grantWithOsCheck()
                     return
                 }
@@ -9850,7 +12739,7 @@ private val EMPTY_GIF = byteArrayOf(
                 }
                 when (sitePrivacy.permissionOf(host, PermKind.LOCATION)) {
                     SitePerm.BLOCK -> { callback.invoke(origin, false, false); return }
-                    SitePerm.ALLOW -> { sitePrivacy.touchSite(host); grantLocWithOsCheck(); return }
+                    SitePerm.ALLOW -> { if (!tab.incognito) sitePrivacy.touchSite(host); grantLocWithOsCheck(); return }
                 }
                 act.runOnUiThread {
                     sitePermissionPrompt = SitePermissionPrompt(
@@ -9887,7 +12776,8 @@ private val EMPTY_GIF = byteArrayOf(
                     if (r == "true") {
                         allowMediaResume()
                         if (fullscreen != null) exitFullscreen()
-                        inlineWantLandscape = autoLandscape && tab.videoWidth >= tab.videoHeight
+                        inlineWantLandscape = autoLandscape && tab.videoWidth > 0 && tab.videoHeight > 0 && tab.videoWidth >= tab.videoHeight
+                        inlineWantPortrait = tab.videoWidth > 0 && tab.videoHeight > 0 && tab.videoHeight > tab.videoWidth
                         inlinePlayer = true
                         runCatching { callback.onCustomViewHidden() }   // let the page leave its own fullscreen
                     } else {
@@ -10057,8 +12947,9 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     /** Cosmetic, popup and YouTube ad protection, safe to run more than once. */
-    private fun injectProtection(view: WebView, url: String) {
+    private fun injectProtection(view: WebView, url: String, tabId: Int = -1) {
         if (isHandsOffHost(url)) return
+        if (tabId >= 0) lastProtectedUrl[tabId] = url
         if (desktop) view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
         val host = runCatching { android.net.Uri.parse(url).host }.getOrNull().orEmpty()
         val siteAb = isSiteAdblockOn(host)
@@ -10102,6 +12993,22 @@ private val EMPTY_GIF = byteArrayOf(
         notify(text)
     }
 
+    private fun quietNotifyBlocked(text: String, blockedUrl: String) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastQuietAt < 2200) return
+        lastQuietAt = now
+        val canOpen = blockedUrl.startsWith("http://", true) || blockedUrl.startsWith("https://", true)
+        if (canOpen) {
+            snack = Snack(System.currentTimeMillis(), text, actionLabel = "Open") {
+                guard.allowForSession(blockedUrl)
+                tabs.getOrNull(current)?.let { load(it, blockedUrl) }
+            }
+            Haptics.fire(null, Hx.TICK)
+        } else {
+            notify(text)
+        }
+    }
+
     /**
      * A window a page just opened is closed again if its first address is an ad/tracker one, or (smart guard)
      * if the jump behaves like an ad: script-opened window to another site with ad-style address.
@@ -10139,8 +13046,9 @@ private val EMPTY_GIF = byteArrayOf(
             if (i >= 0) {
                 blocked = blocked + 1
                 popupsBlocked += 1
-                quietNotify("Popup blocked")
-                closeTab(i)
+                val h = guard.hostOf(url)
+                quietNotifyBlocked(if (h.isNotEmpty()) "Popup blocked · $h" else "Popup blocked", url)
+                closeTab(i, recordHistory = false)
             }
         }
         return true
@@ -10161,6 +13069,7 @@ private val EMPTY_GIF = byteArrayOf(
     // Sites the user trusts: the guard stays quiet there (popups, redirects, click-hijack removal).
     fun currentSiteHost(): String {
         val t = tabs.getOrNull(current) ?: return ""
+        if (t.incognito) return ""
         return guard.registrable(guard.hostOf(t.url))
     }
 
@@ -10201,11 +13110,15 @@ private val EMPTY_GIF = byteArrayOf(
         confirmed: Boolean = false,
         isHls: Boolean = false,
         isMasterHls: Boolean = false,
-        durationSec: Int = 0
+        durationSec: Int = 0,
+        inlineHls: String? = null
     ) {
-        if (url.length > 2048) return
+        if (url.length > 4096) return
+        val isBlobInline = isHls && url.startsWith("blob:", true) && !inlineHls.isNullOrBlank()
+        if (!isBlobInline && !url.startsWith("http://", true) && !url.startsWith("https://", true)) return
         if (!isHls && isSegmentUrl(url)) return
-        if (isUnwantedMediaUrl(url)) return
+        // Verified `#EXTM3U` HLS playlists may be disguised as `.webp`/`.png`/`.jpg`/`.txt`: never drop them on extension!
+        if (!isHls && isUnwantedMediaUrl(url)) return
         if (isHls && !isMasterHls && durationSec in 1..8) return
         act.runOnUiThread {
             if (!mediaDetect) return@runOnUiThread
@@ -10214,8 +13127,19 @@ private val EMPTY_GIF = byteArrayOf(
                 tab.hlsUrls.add(url)
                 if (durationSec > 0) tab.hlsDuration[url] = maxOf(tab.hlsDuration[url] ?: 0, durationSec)
                 tab.hlsOrder[url] = ++tab.hlsSeq
+                val maxHlsLen = if (PerfTier.low) 260_000 else 480_000
+                val maxHlsEntries = if (PerfTier.low) 6 else 12
+                if (!inlineHls.isNullOrBlank() && inlineHls.length <= maxHlsLen) {
+                    synchronized(tab.hlsText) {
+                        if (tab.hlsText.size >= maxHlsEntries && !tab.hlsText.containsKey(url)) {
+                            tab.hlsText.keys.firstOrNull()?.let { tab.hlsText.remove(it) }
+                        }
+                        tab.hlsText[url] = inlineHls
+                    }
+                }
             }
             if (isMasterHls) tab.hlsMasterUrls.add(url)
+            if (isHls) tab.hlsCatalogVersion++
             if (!ref.isNullOrBlank() && ref.startsWith("http", true) && ref != tab.mediaRef[url]) tab.mediaRef[url] = ref
             if (url !in tab.media) {
                 if (isHls) {
@@ -10228,10 +13152,6 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
-    private val STATIC_EXT = setOf(
-        "js", "mjs", "css", "json", "html", "htm", "png", "jpg", "jpeg", "gif", "webp", "avif", "svg", "ico",
-        "woff", "woff2", "ttf", "otf", "eot", "map", "txt", "xml", "pdf", "zip", "apk", "rar", "7z", "wasm"
-    )
 
     /**
      * A link with no file extension and no mime hint that the page loads like a video: the browser asks media
@@ -10248,7 +13168,7 @@ private val EMPTY_GIF = byteArrayOf(
         val urlStr = request.url.toString()
         if (isSegmentUrl(urlStr)) return false
         val ext = request.url.lastPathSegment?.substringAfterLast('.', "")?.lowercase().orEmpty()
-        return ext !in STATIC_EXT && ext != "ts" && ext != "m4s" && ext != "cmfv" && ext != "cmfa"
+        return ext !in SKIP_SNIFF_EXTS
     }
 
     private fun recordHistory(url: String, title: String) {
@@ -10332,7 +13252,11 @@ private val EMPTY_GIF = byteArrayOf(
                 val v = guard.assessOpen(url, pageHostOf(tab), flags, listHit, guardStrict, adultJump(url, pageHostOf(tab)))
                 if (v.block) {
                     countBlocked()
-                    act.runOnUiThread { popupsBlocked += 1; quietNotify("Popup blocked") }
+                    val h = guard.hostOf(url)
+                    act.runOnUiThread {
+                        popupsBlocked += 1
+                        quietNotifyBlocked(if (h.isNotEmpty()) "Popup blocked · $h" else "Popup blocked", url)
+                    }
                 }
                 v.block
             } catch (_: Throwable) {
@@ -10344,6 +13268,12 @@ private val EMPTY_GIF = byteArrayOf(
         @JavascriptInterface
         fun clicked(href: String?) {
             if (!href.isNullOrEmpty() && href.length <= 4096) guard.click(tab.id, href)
+        }
+
+        /** A real tap landed on a visible button/control (used to distinguish user buttons from ad scripts). */
+        @JavascriptInterface
+        fun tappedInteractive() {
+            guard.interactiveTap(tab.id)
         }
 
         /** The user trusts this site: the guard script stays out of it. */
@@ -10377,6 +13307,45 @@ private val EMPTY_GIF = byteArrayOf(
 
     private inner class WebBridge(private val tab: Tab) {
         @JavascriptInterface
+        fun blobBegin(url: String?, fileName: String?, mime: String?, totalBytes: Double, pageUrl: String?): Int {
+            val safeUrl = url?.trim().orEmpty().ifBlank { "blob:${tab.url}" }
+            val total = if (totalBytes.isFinite() && totalBytes >= 0.0) totalBytes.toLong() else -1L
+            return downloads.beginBlobDownload(
+                sourceUrl = safeUrl,
+                suggestedName = fileName?.takeIf { it.isNotBlank() },
+                contentDisposition = null,
+                mime = mime?.takeIf { it.isNotBlank() },
+                totalBytes = total,
+                pageUrl = pageUrl?.takeIf { it.startsWith("http", true) } ?: tab.url,
+                pageTitle = VideoPage.clean(tab.title).ifBlank { null }
+            )
+        }
+
+        @JavascriptInterface
+        fun blobChunk(id: Int, base64Chunk: String?): Boolean {
+            if (id <= 0 || base64Chunk == null) return false
+            return downloads.appendBlobChunk(id, base64Chunk)
+        }
+
+        @JavascriptInterface
+        fun blobDone(id: Int) {
+            if (id > 0) downloads.finishBlobDownload(id)
+        }
+
+        @JavascriptInterface
+        fun blobFail(id: Int, reason: String?) {
+            if (id > 0) downloads.failBlobDownload(id, reason)
+        }
+
+        @JavascriptInterface
+        fun blobError(reason: String?) {
+            act.runOnUiThread {
+                Haptics.fire(null, Hx.ERROR)
+                notify("This download cannot be saved")
+            }
+        }
+
+        @JavascriptInterface
         fun found(url: String) {
             if (url.length > 2048 || (!url.startsWith("https://", true) && !url.startsWith("http://", true))) return
             addMedia(tab, url)
@@ -10394,6 +13363,43 @@ private val EMPTY_GIF = byteArrayOf(
         fun hls(url: String?, frame: String?, master: Boolean, durationSec: Int) {
             if (url.isNullOrBlank() || !url.startsWith("http", true)) return
             addMedia(tab, url, frame, confirmed = true, isHls = true, isMasterHls = master, durationSec = durationSec)
+        }
+
+        /** Verified `#EXTM3U` playlist with body (catches disguised `.txt`/`.png` URLs, one-time tokens & decrypted `blob:` HLS). */
+        @JavascriptInterface
+        fun hlsText(url: String?, frame: String?, master: Boolean, durationSec: Int, text: String?) {
+            if (url.isNullOrBlank() || text.isNullOrBlank()) return
+            if (!url.startsWith("http", true) && !url.startsWith("blob:", true)) return
+            addMedia(tab, url, frame, confirmed = true, isHls = true, isMasterHls = master, durationSec = durationSec, inlineHls = text)
+        }
+
+        /** Delivers page-context fetched subtitle text (VTT/SRT/JSON3/XML) back to InlinePlayer. */
+        @JavascriptInterface
+        fun subData(reqId: String?, text: String?) {
+            if (reqId.isNullOrBlank()) return
+            val cb = subDataCallbacks.remove(reqId) ?: return
+            val payload = text.orEmpty()
+            act.runOnUiThread { cb(payload) }
+        }
+
+        /** Receives YouTube's live PO-token-signed `/api/timedtext` response directly from SRC_JS! */
+        @JavascriptInterface
+        fun ytSub(url: String?, text: String?) {
+            if (url.isNullOrBlank() || text.isNullOrBlank() || text.length < 20) return
+            val parsed = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return
+            val rawLang = parsed.getQueryParameter("tlang")?.takeIf { it.isNotBlank() }
+                ?: parsed.getQueryParameter("lang")?.takeIf { it.isNotBlank() }
+                ?: return
+            val baseLang = rawLang.replace('_', '-').substringBefore('-').lowercase(Locale.US)
+            val isAuto = if (parsed.getQueryParameter("kind").equals("asr", ignoreCase = true)) 1 else 0
+            val key = "$baseLang|$isAuto"
+            synchronized(tab.ytSubPayloads) {
+                if (tab.ytSubPayloads.size >= 16 && !tab.ytSubPayloads.containsKey(key)) {
+                    tab.ytSubPayloads.keys.firstOrNull()?.let { tab.ytSubPayloads.remove(it) }
+                }
+                tab.ytSubPayloads[key] = text
+            }
+            act.runOnUiThread { tab.ytSubVersion++ }
         }
 
         @JavascriptInterface
@@ -10416,8 +13422,18 @@ private val EMPTY_GIF = byteArrayOf(
                     if (!audible) tab.videoActive = false
                     return@runOnUiThread
                 }
+                val wasAct = tab.videoActive
                 tab.videoActive = true
                 if (audible) tab.videoAudible = true
+                if (!wasAct && !isAudio && !tab.incognito && saveOnlineVideoHistory) {
+                    val snapUrl = tab.url
+                    val snapGen = tab.navGen
+                    act.window.decorView.postDelayed({
+                        if (tab in tabs && tab.navGen == snapGen && tab.url == snapUrl && tab.hasVideo) {
+                            snapshotInlineBrowserWatch(tab)
+                        }
+                    }, 1_600L)
+                }
                 if (durSec > 0) {
                     if (isAudio) tab.audioDurationSec = durSec else tab.videoDurationSec = durSec
                 }
@@ -10449,6 +13465,14 @@ private val EMPTY_GIF = byteArrayOf(
             tab.ptrDomBlocked = blocked
         }
 
+        /** Speculatively resolves DNS on finger touchstart over an external link (~100ms before click navigates!). */
+        @JavascriptInterface
+        fun prewarmHost(host: String?) {
+            if (!host.isNullOrBlank() && host.length <= 253) {
+                AurexDns.prewarm(host)
+            }
+        }
+
         /** The page asked for fullscreen while its video plays and PIP_JS already took the video over: show OUR player. */
         @JavascriptInterface
         fun fullscreen() {
@@ -10456,8 +13480,59 @@ private val EMPTY_GIF = byteArrayOf(
                 if (inlinePlayer || pipMode) return@runOnUiThread
                 allowMediaResume()
                 if (fullscreen != null) exitFullscreen()
-                inlineWantLandscape = autoLandscape && tab.videoWidth >= tab.videoHeight
+                tab.pendingResumeVideoMs = -1L
+                inlineReturnToHub = false
+                inlineVideoReady = true
+                inlineWantLandscape = autoLandscape && tab.videoWidth > 0 && tab.videoHeight > 0 && tab.videoWidth >= tab.videoHeight
+                inlineWantPortrait = tab.videoWidth > 0 && tab.videoHeight > 0 && tab.videoHeight > tab.videoWidth
                 inlinePlayer = true
+            }
+        }
+
+        /** Called by the Environment Resume Engine the instant a Continue Watching video is playing & seeked. */
+        @JavascriptInterface
+        fun resumeReady(enteredPip: Boolean, gen: Long) {
+            act.runOnUiThread {
+                if (tab.pendingResumeGen == gen) {
+                    tab.pendingResumeVideoMs = -1L
+                    tab.pendingResumeUntilMs = 0L
+                }
+                val slowNow = networkAware && NetworkAdvisor.isSlowOrDataSaver(act)
+                (tab.web as? AurexWebView)?.sniffEnabled = videoDownload && !slowNow && !isNoCookieReplayHost(tab.url)
+                if (enteredPip) {
+                    allowMediaResume()
+                    if (fullscreen != null) exitFullscreen()
+                    inlineVideoReady = true
+                    act.window.decorView.postDelayed({
+                        if (inlinePlayer && !pipMode && !pipEntering) {
+                            (tab.web as? AurexWebView)?.reattachVideoSurface(forceVisibilityBounce = true)
+                        }
+                    }, 60L)
+                    if (!pipMode && !inlinePlayer) {
+                        inlineWantLandscape = autoLandscape && tab.videoWidth > 0 && tab.videoHeight > 0 && tab.videoWidth >= tab.videoHeight
+                        inlineWantPortrait = tab.videoWidth > 0 && tab.videoHeight > 0 && tab.videoHeight > tab.videoWidth
+                        inlinePlayer = true
+                    }
+                } else if (inlinePlayer) {
+                    act.window.decorView.postDelayed({
+                        if (inlinePlayer && !inlineVideoReady) {
+                            pipCommand("enter(true)")
+                            inlineVideoReady = true
+                        }
+                    }, 220L)
+                }
+            }
+        }
+
+        /** Called ONLY when a real Cloudflare/CAPTCHA human challenge blocks auto-playback: reveals page to solve it. */
+        @JavascriptInterface
+        fun resumeChallenge(gen: Long) {
+            act.runOnUiThread {
+                if (tab.pendingResumeGen != gen) return@runOnUiThread
+                tab.pendingResumeVideoMs = -1L
+                tab.pendingResumeUntilMs = 0L
+                inlineVideoReady = true
+                if (inlinePlayer) exitInlinePlayer(allowReturnToHub = false)
             }
         }
 
@@ -10490,7 +13565,7 @@ private val EMPTY_GIF = byteArrayOf(
                 val wasPlaying = tab.videoPlaying
                 val now = System.currentTimeMillis()
                 if (state == 0 && wasPlaying && now < pipTrustUntil) return@runOnUiThread
-                val inAnyPip = pipMode || tab.id == miniPipTabId
+                val inAnyPip = pipMode || tab.id == miniPipTabId || OnlineVideoPip.ownsTab(tab.id)
                 val isLive = (state == 1 || state == 3)
                 if (isLive && durSec in 1..2 && !inAnyPip && !YtDlpEngine.isQualitySite(tab.url)) {
                     return@runOnUiThread
@@ -10506,6 +13581,9 @@ private val EMPTY_GIF = byteArrayOf(
                 tab.videoPaused = state == 2
                 tab.videoAudible = (isLive && audible)
                 if (isLive) tab.videoDurationSec = durSec else if (state == 0) tab.videoDurationSec = 0
+                if (OnlineVideoPip.ownsTab(tab.id)) {
+                    OnlineVideoPip.syncVideoState(tab, state, width, height)
+                }
                 if (tab.id == miniPipTabId) {
                     val up = android.os.SystemClock.uptimeMillis()
                     when (state) {
@@ -10525,6 +13603,28 @@ private val EMPTY_GIF = byteArrayOf(
                     }
                 }
                 if (isLive) {
+                    if (inlinePlayer && !inlineVideoReady && tab.id == tabs.getOrNull(current)?.id) {
+                        if (tab.pendingResumeVideoMs >= 0L) {
+                            injectPendingResumeVideo(tab)
+                        } else {
+                            val curGen = tab.pendingResumeGen
+                            runCatching {
+                                tab.web?.evaluateJavascript(
+                                    "(function(){try{var p=window.__lqPip;return !!(p&&p.enter&&p.enter(true));}catch(e){return false;}})()"
+                                ) { res ->
+                                    if (res == "true") {
+                                        act.window.decorView.postDelayed({
+                                            if (tab.pendingResumeGen == curGen) inlineVideoReady = true
+                                        }, 50L)
+                                    }
+                                }
+                            }
+                        }
+                    } else if (tab.pendingResumeVideoMs >= 0L && !inlinePlayer && !pipMode &&
+                        android.os.SystemClock.uptimeMillis() <= tab.pendingResumeUntilMs
+                    ) {
+                        injectPendingResumeVideo(tab)
+                    }
                     if (!wasPlaying) {
                         // Brief stop/start (buffering, seek, PiP hand-over) keeps the running clock;
                         // just after a PiP return the video is already trusted (not an ad).
@@ -10539,6 +13639,17 @@ private val EMPTY_GIF = byteArrayOf(
                     // Fix 5: keep the AurexWebView renderer alive and start the foreground service.
                     (tab.web as? AurexWebView)?.backgroundMediaActive = backgroundPlay
                     if (!wasPlaying || mediaTab !== tab || !MediaCoordinator.isOwner(MediaOwner.BROWSER, tab.id)) startMediaService(tab)
+                    if (!wasPlaying && !tab.incognito && saveOnlineVideoHistory) {
+                        val snapUrl = tab.url
+                        val snapGen = tab.navGen
+                        for (waitMs in longArrayOf(1_800L, 6_000L)) {
+                            act.window.decorView.postDelayed({
+                                if (tab in tabs && tab.navGen == snapGen && tab.url == snapUrl && (tab.videoPlaying || tab.videoPaused)) {
+                                    snapshotInlineBrowserWatch(tab)
+                                }
+                            }, waitMs)
+                        }
+                    }
                 } else {
                     // Video stopped or paused: remember when, the clock itself is only reused when
                     // playback resumes within 2.5 s (see above); a longer pause re-measures from zero.
@@ -10549,6 +13660,9 @@ private val EMPTY_GIF = byteArrayOf(
                     // Not while the PiP window is open: a pause there is a button press, and
                     // dropping the renderer / service on every pause is what let the system
                     // throttle the page and flip play <-> pause repeatedly.
+                    if (wasPlaying && !tab.incognito && saveOnlineVideoHistory) {
+                        snapshotInlineBrowserWatch(tab)
+                    }
                     if (wasPlaying && !inAnyPip) {
                         (tab.web as? AurexWebView)?.backgroundMediaActive = false
                         // A paused video keeps its player card (play button, progress); only a vanished one removes it.
@@ -10729,7 +13843,7 @@ private val EMPTY_GIF = byteArrayOf(
             .putExtra(BrowserMediaService.EXTRA_ACCENT, effectiveAccent)
 
     /** The tab whose video the player card controls (the one that last started playing). */
-    private var mediaTab: Tab? = null
+    internal var mediaTab: Tab? = null
 
     /** Tap on the player card: close what covers the page and show the tab whose video plays. */
     fun showMediaPage() {
@@ -10804,7 +13918,7 @@ private val EMPTY_GIF = byteArrayOf(
      * and is simply updated when the next one starts, instead of vanishing and popping back. If nothing follows
      * within a few seconds the service removes it.
      */
-    private fun stopMediaService(tab: Tab? = null, force: Boolean = false) {
+    internal fun stopMediaService(tab: Tab? = null, force: Boolean = false) {
         if (!force) {
             if (tab != null && tab !== mediaTab) return
             if (!MediaCoordinator.isOwner(MediaOwner.BROWSER, tab?.id ?: -1)) return

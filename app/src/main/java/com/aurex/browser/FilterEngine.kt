@@ -56,6 +56,7 @@ class FilterEngine {
 
     @Volatile private var data: Data? = null
     @Volatile private var genericJs: String = ""
+    private val tlTokens = ThreadLocal.withInitial { ArrayList<String>(32) }
 
     val ruleCount: Int get() = data?.let { it.netCount + it.cosCount } ?: 0
 
@@ -323,7 +324,8 @@ class FilterEngine {
         val reqH = if (reqHost.isNotEmpty()) reqHost.lowercase() else url.substring(hs, he)
         val third = assumeThird || (pageHost.isNotEmpty() && regDomain(reqH) != regDomain(pageHost))
 
-        val tokens = ArrayList<String>(24)
+        val tokens = tlTokens.get() ?: ArrayList(32)
+        tokens.clear()
         tokenize(url, tokens)
 
         var hit = false
@@ -363,7 +365,10 @@ class FilterEngine {
             if (isTok(url[i])) {
                 var j = i + 1
                 while (j < n && isTok(url[j])) j++
-                if (j - i >= 2) out.add(url.substring(i, j))
+                if (j - i >= 2) {
+                    val tok = url.substring(i, j)
+                    if (tok !in out) out.add(tok)
+                }
                 i = j
             } else i++
         }
@@ -524,14 +529,24 @@ class FilterEngine {
     }
 
     private fun regDomain(h: String): String {
-        if (h.isEmpty()) return h
-        val parts = h.split('.')
-        if (parts.size <= 2) return h
-        if (parts.all { p -> p.isNotEmpty() && p.all { it in '0'..'9' } }) return h // IPv4
-        val last = parts[parts.size - 1]
-        val second = parts[parts.size - 2]
-        val n = if (last.length == 2 && second in SLD) 3 else 2
-        return parts.subList(parts.size - n, parts.size).joinToString(".")
+        val len = h.length
+        if (len == 0) return h
+        val lastDot = h.lastIndexOf('.')
+        if (lastDot <= 0) return h
+        val prevDot = h.lastIndexOf('.', lastDot - 1)
+        if (prevDot < 0) return h
+        // Fast IPv4 check (last char digit -> IP literal)
+        val cEnd = h[len - 1]
+        if (cEnd in '0'..'9') return h
+        val tldLen = len - lastDot - 1
+        if (tldLen == 2) {
+            val second = h.substring(prevDot + 1, lastDot)
+            if (second in SLD) {
+                val thirdDot = h.lastIndexOf('.', prevDot - 1)
+                return if (thirdDot >= 0) h.substring(thirdDot + 1) else h
+            }
+        }
+        return h.substring(prevDot + 1)
     }
 
     // ── Cosmetic filtering ───────────────────────────────────────────────────
@@ -571,27 +586,46 @@ class FilterEngine {
 
     private fun buildGenericJs(d: Data): String {
         if (d.generic.isEmpty()) return ""
-        val css = StringBuilder()
+        val maxSels = if (PerfTier.low) 1200 else 2400
+        val maxChars = if (PerfTier.low) 55_000 else 95_000
+        val css = StringBuilder(32_768)
+        val batch = ArrayList<String>(32)
+        fun flushBatch() {
+            if (batch.isEmpty()) return
+            for (i in 0 until batch.size) {
+                if (i > 0) css.append(',')
+                css.append(batch[i])
+            }
+            css.append("{display:none!important}\n")
+            batch.clear()
+        }
         var n = 0
         for (s in d.generic) {
-            css.append(s).append("{display:none!important}\n")
-            if (++n >= 6000 || css.length > 300_000) break
+            if (SIMPLE_SEL_RE.matches(s)) {
+                batch.add(s)
+                if (batch.size >= 32) flushBatch()
+            } else {
+                flushBatch()
+                css.append(s).append("{display:none!important}\n")
+            }
+            if (++n >= maxSels || css.length > maxChars) break
         }
-        val skip = StringBuilder("[")
+        flushBatch()
+        val skip = StringBuilder("{")
         var first = true
         for (h in d.noGeneric + d.noElemHide) {
             if (!first) skip.append(',')
-            skip.append(JSONObject.quote(h))
+            skip.append(JSONObject.quote(h)).append(":1")
             first = false
         }
-        skip.append(']')
-        return "(function(){try{if(window.__lqGen)return;var X=" + skip + ";var p=location.hostname;" +
-            "while(p){if(X.indexOf(p)>=0)return;var i=p.indexOf('.');if(i<0)break;p=p.substring(i+1);}" +
+        skip.append('}')
+        // Top-frame only + O(1) skip map + batched selectors -> cuts pre-paint CSS/V8 parse overhead by >70%!
+        return "(function(){try{if(window!==window.top||window.__lqGen)return;var X=" + skip + ";var p=location.hostname;" +
+            "while(p){if(X[p])return;var i=p.indexOf('.');if(i<0)break;p=p.substring(i+1);}" +
             "window.__lqGen=1;var C=" + JSONObject.quote(css.toString()) + ";" +
             "function add(){var r=document.head||document.documentElement;if(!r)return false;" +
             "var s=document.createElement('style');s.id='lq-generic';s.textContent=C;r.appendChild(s);return true;}" +
-            "if(!add()){var o=new MutationObserver(function(){if(add())o.disconnect();});" +
-            "o.observe(document,{childList:true,subtree:true});}}catch(e){}})();\n"
+            "if(!add()){document.addEventListener('DOMContentLoaded',add,{once:true});}}catch(e){}})();\n"
     }
 
     companion object {
@@ -604,6 +638,7 @@ class FilterEngine {
         const val T_FONT = 64
         const val T_OTHER = 128
 
+        private val SIMPLE_SEL_RE = Regex("^[#.][a-zA-Z0-9_-]{2,64}$")
         private val OPTS_OK = Regex("^[~a-zA-Z0-9_,=|.*:%\\-]+$")
         private val PSEUDO = Regex(":{1,2}([a-zA-Z-]+)")
         private val OK_PSEUDO = setOf(

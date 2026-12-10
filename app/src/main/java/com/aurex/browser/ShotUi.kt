@@ -205,7 +205,7 @@ fun ShotHud(s: BrowserState, session: LongShot) {
         Row(
             Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+                .comfortableNavBarsPadding()
                 .padding(bottom = 20.dp)
                 .graphicsLayer {
                     alpha = enter.value.coerceIn(0f, 1f)

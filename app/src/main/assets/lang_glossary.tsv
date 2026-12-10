@@ -297,9 +297,7 @@
 259	Ajustes
 191	Contraseñas
 167	Multimedia
-182	Normal
 210	Privado
-183	Normal  0
 211	Privado  0
 272	Página de inicio
 223	Cerradas recientemente
@@ -323,7 +321,6 @@
 13	Acerca de
 78	Créditos
 287	Tema
-33	Auto
 160	Claro
 86	Oscuro
 25	Siempre
@@ -367,7 +364,6 @@
 131	Visitados con frecuencia
 221	Recientes
 222	Historial reciente
-75	Cookies
 51	Caché
 197	Reproducir
 193	Pausar
@@ -376,7 +372,6 @@
 217	Calidad
 269	Velocidad
 276	Subtítulos
-30	Audio
 295	Vídeo
 42	Mejor
 108	Descargado
@@ -424,9 +419,7 @@
 259	Paramètres
 191	Mots de passe
 167	Médias
-182	Normal
 210	Privé
-183	Normal  0
 211	Privé  0
 272	Page d'accueil
 223	Fermés récemment
@@ -450,7 +443,6 @@
 13	À propos
 78	Crédits
 287	Thème
-33	Auto
 160	Clair
 86	Sombre
 25	Toujours
@@ -486,7 +478,6 @@
 157	30 derniers jours
 23	Depuis toujours
 298	Fond d'écran
-133	Galerie
 242	Pivoter
 79	Rogner
 200	Portrait
@@ -494,16 +485,12 @@
 131	Souvent visités
 221	Récents
 222	Historique récent
-75	Cookies
-51	Cache
 197	Lire
-193	Pause
 239	Reprendre
 241	Réessayer
 217	Qualité
 269	Vitesse
 276	Sous-titres
-30	Audio
 295	Vidéo
 42	Meilleure
 108	Téléchargé
@@ -641,7 +628,6 @@
 227	Muat ulang
 225	Segarkan
 285	Tab
-281	Tab
 175	Tab baru
 174	Tab pribadi
 215	Tab pribadi
@@ -664,7 +650,6 @@
 247	Cari
 252	Cari atau masukkan alamat situs
 87	Mode gelap
-100	Desktop
 101	Situs desktop
 220	Mode baca
 219	Baca dengan suara
@@ -674,13 +659,10 @@
 207	Cetak / PDF
 19	Tambahkan ke beranda
 20	Tambahkan ke layar beranda
-169	Menu
 259	Setelan
 191	Kata sandi
 167	Media
-182	Normal
 210	Pribadi
-183	Normal  0
 211	Pribadi  0
 272	Halaman awal
 223	Baru ditutup
@@ -703,7 +685,6 @@
 226	Segarkan terjemahan
 13	Tentang
 78	Kredit
-287	Tema
 33	Otomatis
 160	Terang
 86	Gelap
@@ -749,7 +730,6 @@
 221	Terbaru
 222	Riwayat terbaru
 75	Cookie
-51	Cache
 197	Putar
 193	Jeda
 239	Lanjutkan
@@ -757,8 +737,6 @@
 217	Kualitas
 269	Kecepatan
 276	Subtitel
-30	Audio
-295	Video
 42	Terbaik
 108	Diunduh
 @it
@@ -791,20 +769,16 @@
 247	Cerca
 252	Cerca o inserisci un indirizzo
 87	Modalità scura
-100	Desktop
 101	Sito desktop
 220	Modalità lettura
 219	Leggi ad alta voce
 270	Schermo diviso
 119	Esci da schermo diviso
-246	Screenshot
 207	Stampa / PDF
 19	Aggiungi a Home
 20	Aggiungi alla schermata Home
-169	Menu
 259	Impostazioni
 191	Password
-167	Media
 182	Normale
 210	Privata
 183	Normale  0
@@ -830,12 +804,9 @@
 226	Aggiorna traduzioni
 13	Informazioni
 78	Riconoscimenti
-287	Tema
-33	Auto
 160	Chiaro
 86	Scuro
 25	Sempre
-185	No
 186	Sì
 290	In alto
 49	In basso
@@ -875,8 +846,6 @@
 131	Visitati di frequente
 221	Recenti
 222	Cronologia recente
-75	Cookie
-51	Cache
 197	Riproduci
 193	Pausa
 239	Riprendi
@@ -884,8 +853,6 @@
 217	Qualità
 269	Velocità
 276	Sottotitoli
-30	Audio
-295	Video
 42	Migliore
 108	Scaricato
 @ja
@@ -1002,7 +969,6 @@
 131	よく見るサイト
 221	最近の履歴
 222	最近の履歴
-75	Cookie
 51	キャッシュ
 197	再生
 193	一時停止
@@ -1156,7 +1122,6 @@
 212	Navegação privada
 70	Fechar guia
 62	Fechar
-187	Abrir
 190	Abrir em nova guia
 43	Favorito
 48	Favoritos
@@ -1164,7 +1129,6 @@
 16	Adicionar favorito
 116	Editar favorito
 142	Histórico
-114	Downloads
 105	Baixar
 260	Compartilhar
 125	Localizar
@@ -1178,59 +1142,37 @@
 219	Ler em voz alta
 270	Tela dividida
 119	Sair da tela dividida
-246	Captura
-207	Imprimir / PDF
 19	Adicionar à tela inicial
 20	Adicionar à tela inicial
-169	Menu
 259	Configurações
 191	Senhas
 167	Mídia
-182	Normal
-210	Privado
-183	Normal  0
-211	Privado  0
 272	Página inicial
 223	Fechadas recentemente
-231	Reabrir
 65	Fechar todas as guias
 68	Fechar outras guias
 171	Remover duplicadas
-137	Grupo
 196	Fixar
 292	Desafixar
-267	Suspender
 28	Aparência
 288	Barra de ferramentas
-135	Gestos
 208	Privacidade
 134	Geral
-155	Idioma
 27	Idioma do app
 301	Idioma dos sites
 226	Atualizar traduções
 13	Sobre
-78	Créditos
-287	Tema
-33	Auto
-160	Claro
 86	Escuro
-25	Sempre
 185	Desativado
 186	Ativado
 290	Topo
 49	Inferior
 90	Padrão
 181	Nenhum
-83	Personalizado
-29	Aplicar
-52	Cancelar
 243	Salvar
 104	Concluído
 93	Excluir
 228	Remover
-115	Editar
-76	Copiar
 192	Colar
 54	Limpar
 55	Limpar tudo
@@ -1242,8 +1184,6 @@
 257	Selecionar tudo (0)
 99	Desmarcar tudo
 6	0 selecionados
-159	Última hora
-156	Últimas 24 horas
 158	Últimos 7 dias
 157	Últimos 30 dias
 23	Todo o período
@@ -1256,17 +1196,13 @@
 131	Mais visitados
 221	Recentes
 222	Histórico recente
-75	Cookies
-51	Cache
 197	Reproduzir
-193	Pausar
 239	Retomar
 241	Tentar novamente
 217	Qualidade
 269	Velocidade
 276	Legendas
 30	Áudio
-295	Vídeo
 42	Melhor
 108	Baixado
 @ru
@@ -1614,13 +1550,10 @@
 207	Yazdır / PDF
 19	Ana ekrana ekle
 20	Ana ekrana ekle
-169	Menü
 259	Ayarlar
 191	Şifreler
 167	Medya
-182	Normal
 210	Gizli
-183	Normal  0
 211	Gizli  0
 272	Başlangıç sayfası
 223	Son kapatılanlar
@@ -1628,7 +1561,6 @@
 65	Tüm sekmeleri kapat
 68	Diğer sekmeleri kapat
 171	Yinelenenleri birleştir
-137	Grup
 196	Sabitle
 292	Sabitlemeyi kaldır
 267	Uyut
@@ -1643,7 +1575,6 @@
 226	Çevirileri yenile
 13	Hakkında
 78	Emeği geçenler
-287	Tema
 33	Otomatik
 160	Açık
 86	Koyu
@@ -1680,7 +1611,6 @@
 157	Son 30 gün
 23	Tüm zamanlar
 298	Duvar kağıdı
-133	Galeri
 242	Döndür
 79	Kırp
 200	Dikey
@@ -1698,17 +1628,13 @@
 269	Hız
 276	Altyazılar
 30	Ses
-295	Video
 42	En iyi
 108	İndirildi
 @uk
-39	Назад
 130	Вперед
 148	Головна
 227	Оновити
 225	Оновити
-285	Вкладки
-281	Вкладка
 175	Нова вкладка
 174	Приватна вкладка
 215	Приватна вкладка
@@ -1718,7 +1644,6 @@
 187	Відкрити
 190	Відкрити у новій вкладці
 43	У закладки
-48	Закладки
 213	Приватні закладки
 16	Додати закладку
 116	Змінити закладку
@@ -1741,7 +1666,6 @@
 207	Друк / PDF
 19	На головний екран
 20	Додати на головний екран
-169	Меню
 259	Налаштування
 191	Паролі
 167	Медіа
@@ -1770,8 +1694,6 @@
 226	Оновити переклади
 13	Про додаток
 78	Подяки
-287	Тема
-33	Авто
 160	Світла
 86	Темна
 25	Завжди
@@ -1785,7 +1707,6 @@
 29	Застосувати
 52	Скасувати
 243	Зберегти
-104	Готово
 93	Видалити
 228	Видалити
 115	Змінити
@@ -1807,18 +1728,14 @@
 157	Останні 30 днів
 23	За весь час
 298	Шпалери
-133	Галерея
 242	Повернути
 79	Обрізати
-200	Портрет
-154	Альбом
 131	Часто відвідувані
 221	Нещодавні
 222	Нещодавня історія
 75	Файли cookie
 51	Кеш
 197	Відтворити
-193	Пауза
 239	Продовжити
 241	Повторити
 217	Якість
@@ -1883,7 +1800,6 @@
 68	关闭其他标签页
 171	合并重复项
 137	分组
-196	固定
 292	取消固定
 267	休眠
 28	外观
@@ -1911,7 +1827,6 @@
 83	自定义
 29	应用
 52	取消
-243	保存
 104	完成
 93	删除
 228	移除
@@ -1922,7 +1837,6 @@
 55	全部清除
 236	重置
 21	全部
-166	管理
 15	添加
 256	全选
 257	全选 (0)
@@ -1942,7 +1856,6 @@
 131	常访问网站
 221	最近访问
 222	最近历史
-75	Cookie
 51	缓存
 197	播放
 193	暂停
@@ -1950,8 +1863,6 @@
 241	重试
 217	画质
 269	倍速
-276	字幕
 30	音频
 295	视频
-42	最高
 108	已下载

@@ -171,6 +171,7 @@ fun MediaDockPanel(s: BrowserState, onClose: () -> Unit, onPanel: (Panel) -> Uni
                     }
                 }
                 else -> {
+                    RegisterLazyListForScrollCapture(listState)
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize().liquidOverscrollJelly().liquidScrollTrack(liquidScroll),
@@ -186,7 +187,12 @@ fun MediaDockPanel(s: BrowserState, onClose: () -> Unit, onPanel: (Panel) -> Uni
 
                         if (all.isNotEmpty()) {
                             item("dl-head") {
-                                DockSection("Downloads", if (all.size > 3) "See all" else null) { onPanel(Panel.Downloads) }
+                                AurexSectionHeader(
+                                    title = "Downloads",
+                                    actionLabel = if (all.size > 3) "Show all" else null,
+                                    onAction = { onPanel(Panel.Downloads) },
+                                    modifier = Modifier.padding(start = 2.dp, top = 10.dp)
+                                )
                             }
                             item("dl-sum") {
                                 Box(Modifier.liquidScrollCard(liquidScroll)) { DownloadSummary(s, live, finished.size) }
@@ -200,7 +206,12 @@ fun MediaDockPanel(s: BrowserState, onClose: () -> Unit, onPanel: (Panel) -> Uni
                         }
 
                         if (found.isNotEmpty() && s.mediaPlayerEnabled && tab != null) {
-                            item("found-head") { DockSection("On this page", null) {} }
+                            item("found-head") {
+                                AurexSectionHeader(
+                                    title = "On this page",
+                                    modifier = Modifier.padding(start = 2.dp, top = 10.dp)
+                                )
+                            }
                             items(found.take(12), key = { "m$it" }) { url ->
                                 DetectedRow(s, tab, url, Modifier.animateItem().liquidScrollCard(liquidScroll, 0.025f, 1.8f))
                             }
@@ -249,28 +260,6 @@ fun MediaDockPanel(s: BrowserState, onClose: () -> Unit, onPanel: (Panel) -> Uni
                 strength = 0.65f,
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
-        }
-    }
-}
-
-@Composable
-private fun DockSection(title: String, action: String?, onAction: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(start = 4.dp, end = 2.dp, top = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            title, color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold,
-            letterSpacing = 0.35.sp, modifier = Modifier.weight(1f)
-        )
-        if (action != null) {
-            Row(
-                Modifier.height(44.dp).clickableHaptic { onAction() }.padding(start = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(action, color = LocalGlassStyle.current.accent, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-                Icon(AppleIcons.ChevronRight, null, tint = LocalGlassStyle.current.accent, modifier = Modifier.size(18.dp))
-            }
         }
     }
 }

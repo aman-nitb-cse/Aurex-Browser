@@ -223,7 +223,7 @@ internal fun SiteSecuritySheet(
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("PERMISSIONS", color = TextTertiary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.5.sp)
+                        Text("PERMISSIONS", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.3.sp)
                         PermKind.values().forEach { kind ->
                             val curVal = s.sitePrivacy.permissionOf(host, kind)
                             Row(
@@ -518,11 +518,13 @@ internal fun PrivacyDashboardSettings(s: BrowserState) {
     }
     val recent = st.recent.toList()
     val maxHit = (topDomains.firstOrNull()?.second ?: 1).coerceAtLeast(1)
+    val dashScroll = rememberScrollState()
+    RegisterScrollStateForScrollCapture(dashScroll)
 
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(dashScroll)
             .padding(horizontal = 16.dp)
             .padding(top = 6.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -640,11 +642,13 @@ internal fun FilterListsSettings(s: BrowserState) {
         b.lastUpdate == 0L -> "Pending"
         else -> DateUtils.getRelativeTimeSpanString(b.lastUpdate).toString()
     }
+    val filterScroll = rememberScrollState()
+    RegisterScrollStateForScrollCapture(filterScroll)
 
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(filterScroll)
             .padding(horizontal = 16.dp)
             .padding(top = 6.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -778,11 +782,13 @@ internal fun SitePermissionsSettings(s: BrowserState) {
     val rules = remember(ver) { s.sitePrivacy.allRules() }
     val resetDays = listOf(0, 30, 60, 90)
     val resetIdx = resetDays.indexOf(s.permAutoResetDays).coerceAtLeast(0)
+    val permScroll = rememberScrollState()
+    RegisterScrollStateForScrollCapture(permScroll)
 
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(permScroll)
             .padding(horizontal = 16.dp)
             .padding(top = 6.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -862,11 +868,13 @@ internal fun DnsSecuritySettings(s: BrowserState) {
     val ctx = LocalContext.current
     val privateDns = remember { AurexDns.systemPrivateDnsStatus(ctx) }
     var customDoh by remember(s.dohCustomUrl) { mutableStateOf(s.dohCustomUrl) }
+    val dnsScroll = rememberScrollState()
+    RegisterScrollStateForScrollCapture(dnsScroll)
 
     Column(
         Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(dnsScroll)
             .padding(horizontal = 16.dp)
             .padding(top = 6.dp, bottom = 108.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)

@@ -420,14 +420,82 @@ class AurexWebView(context: Context) : WebView(context) {
      * to the renderer while [backgroundMediaActive] is true we keep everything running
      * at full speed during PiP and background playback.
      */
+    @Volatile private var suppressedWindowHide: Boolean = false
+    @Volatile private var reparentingUntilMs: Long = 0L
+    private var seamlessResumeToken: Int = 0
+
+    /** Protects a live playing WebView during atomic Activity/PiP reparenting so Chromium never sees a hidden bounce. */
+    fun armSeamlessReparent(durationMs: Long = 3_800L) {
+        val target = android.os.SystemClock.uptimeMillis() + durationMs.coerceIn(800L, 6_000L)
+        if (target > reparentingUntilMs) reparentingUntilMs = target
+        backgroundMediaActive = true
+    }
+
+    private fun isReparentingNow(): Boolean =
+        android.os.SystemClock.uptimeMillis() < reparentingUntilMs
+
     override fun onWindowVisibilityChanged(visibility: Int) {
-        // Never on Instagram: pretending the window is still on screen after the app was left (or the screen
-        // turned off) keeps the page "visible" for hours - reels playing, feed polling, time-on-screen counting -
-        // which is exactly the usage pattern of a bot, not a person. There the page must see the truth (hidden).
-        if (backgroundMediaActive && visibility != View.VISIBLE && !isHandsOffHost(url)) {
+        val reparenting = isReparentingNow()
+        if ((backgroundMediaActive || reparenting) && visibility != View.VISIBLE && !isHandsOffHost(url)) {
+            if (!reparenting) suppressedWindowHide = true
+            super.onWindowVisibilityChanged(View.VISIBLE)
+        } else if (visibility == View.VISIBLE && suppressedWindowHide && !reparenting) {
+            suppressedWindowHide = false
+            super.onWindowVisibilityChanged(View.INVISIBLE)
             super.onWindowVisibilityChanged(View.VISIBLE)
         } else {
+            if (visibility == View.VISIBLE) suppressedWindowHide = false
             super.onWindowVisibilityChanged(visibility)
+        }
+    }
+
+    /** Rebinds Chromium's video surface ONLY if window hide was suppressed (never bounces INVISIBLE mid-reparent!). */
+    fun reattachVideoSurface(forceVisibilityBounce: Boolean = false) {
+        val reparenting = isReparentingNow()
+        val needBounce = !reparenting && (suppressedWindowHide || forceVisibilityBounce)
+        suppressedWindowHide = false
+        if (needBounce) {
+            runCatching {
+                super.onWindowVisibilityChanged(View.INVISIBLE)
+                super.onWindowVisibilityChanged(View.VISIBLE)
+            }
+        }
+        runCatching { onResume() }
+        runCatching { resumeTimers() }
+        runCatching { requestLayout(); invalidate() }
+    }
+
+    /**
+     * Keeps HTML5 video playing seamlessly across an atomic WebView reparent (Fullscreen <-> Internal PiP):
+     * wakes the renderer immediately without bouncing INVISIBLE, and issues short token-guarded resume nudges
+     * in case Chromium's native onDetachedFromWindow() paused the media element asynchronously.
+     */
+    fun ensureSeamlessPlayAfterAttach(wasPlaying: Boolean) {
+        val tok = ++seamlessResumeToken
+        suppressedWindowHide = false
+        runCatching {
+            settings.mediaPlaybackRequiresUserGesture = false
+            backgroundMediaActive = true
+            onResume()
+            resumeTimers()
+            requestLayout()
+            invalidate()
+        }
+        if (!wasPlaying) return
+        armSeamlessReparent(3_200L)
+        armBackgroundTransition(4_800L, forcePlaying = true)
+        val resumeJs = "(function(){try{var p=window.__lqPip;if(p){p.armTransition&&p.armTransition(4800);p.enter&&p.enter(true);p.resume&&p.resume();p.revive&&p.revive(false);}}catch(e){}})()"
+        runCatching { evaluateJavascript(resumeJs, null) }
+        val nudgeJs = "(function(){try{var p=window.__lqPip;if(p&&p.resume)p.resume();}catch(e){}})()"
+        for (dMs in longArrayOf(45L, 160L, 380L)) {
+            postDelayed({
+                if (tok != seamlessResumeToken || !isAttachedToWindow) return@postDelayed
+                runCatching {
+                    onResume()
+                    resumeTimers()
+                    evaluateJavascript(nudgeJs, null)
+                }
+            }, dMs)
         }
     }
 
@@ -514,6 +582,10 @@ class AurexWebView(context: Context) : WebView(context) {
                 isMediaMuted = isMuted
                 hasNextMedia = hasNext
                 onMediaStateChanged?.invoke(isPlaying, isMuted, hasNext)
+                if (OnlineVideoPip.ownsWebView(this@AurexWebView)) {
+                    OnlineVideoPip.onWebMediaState(isPlaying, isMuted, hasNext)
+                    return@post
+                }
                 val act = hostActivity() ?: return@post
                 if (act.isFinishing || act.isDestroyed) return@post
                 PipSupport.updatePipState(act, isPlaying, isMuted, hasNext)
@@ -586,16 +658,15 @@ class AurexWebView(context: Context) : WebView(context) {
                 if (r != "true") evaluateJavascript(BOOTSTRAP_JS, null)
                 else if (isMediaPlaying || backgroundMediaActive) evaluateJavascript(SYNC_JS, null)
             }
-            if (sniffEnabled && !pipLowPower) {
+            if (sniffEnabled && !pipLowPower && (!PerfTier.low || isMediaPlaying || backgroundMediaActive)) {
                 evaluateJavascript(CHECK_SNIFF_JS) { r ->
                     if (r != "true" && sniffEnabled && !pipLowPower) evaluateJavascript(SNIFF_JS, null)
                 }
             }
-            // Adaptive battery-aware cadence: 12s in PiP/Audio-only, 3.5s active foreground video, 10s idle pages!
             val nextMs = when {
-                pipLowPower -> 12_000L
-                isMediaPlaying || backgroundMediaActive -> 3_500L
-                else -> 10_000L
+                pipLowPower -> if (PerfTier.low) 16_000L else 12_000L
+                isMediaPlaying || backgroundMediaActive -> if (PerfTier.low) 6_000L else 3_500L
+                else -> if (PerfTier.low) 18_000L else 10_000L
             }
             postDelayed(this, nextMs)
         }
@@ -889,14 +960,22 @@ class AurexWebView(context: Context) : WebView(context) {
             var kind = c.kind
             when (c.kind) {
                 AurexStreamKind.MP4, AurexStreamKind.M4V, AurexStreamKind.WEBM, AurexStreamKind.FILE -> {
-                    val p = probeSize(c.url, ua, cookie, referer)
-                    if (p.reject) return
-                    if (p.overrideKind != null) {
-                        kind = p.overrideKind
-                        size = -1L
-                    } else {
-                        size = p.size
-                        if (size in 0 until MIN_STREAM_BYTES) return      // tiny ad / tracker clip
+                    // Never send a second HTTP probe to signed/one-time-token URLs (can invalidate token or trigger 429/403!)
+                    val lowU = c.url.lowercase()
+                    val hasAuthToken = lowU.contains("token=") || lowU.contains("sig=") || lowU.contains("signature=") ||
+                        lowU.contains("expires=") || lowU.contains("exp=") || lowU.contains("hash=") ||
+                        lowU.contains("auth=") || lowU.contains("hmac=") || lowU.contains("policy=") ||
+                        lowU.contains("md5=") || lowU.contains("key=")
+                    if (!hasAuthToken) {
+                        val p = probeSize(c.url, ua, cookie, referer)
+                        if (p.reject) return
+                        if (p.overrideKind != null) {
+                            kind = p.overrideKind
+                            size = -1L
+                        } else {
+                            size = p.size
+                            if (size in 0 until MIN_STREAM_BYTES) return      // tiny ad / tracker clip
+                        }
                     }
                 }
                 AurexStreamKind.BLOB -> {
@@ -1422,11 +1501,10 @@ class AurexWebView(context: Context) : WebView(context) {
               }
               window.__aurexReport = function(){ hookYt(); report(null, true); };
               window.__aurexSync = function(){ hookYt(); report(null, false); };
-              ['pointerdown','touchstart','keydown'].forEach(function(t){
+              ['pointerdown','touchstart','click','keydown'].forEach(function(t){
                 document.addEventListener(t, function(){
-                  if (Date.now() - (window.__aurexBgTransitionStart || 0) > 450) {
-                    window.__aurexBgTransitionUntil = 0;
-                  }
+                  window.__aurexLastTapAt = Date.now();
+                  window.__aurexBgTransitionUntil = 0;
                 }, { capture: true, passive: true });
               });
               ['play','playing','pause','waiting','canplay','volumechange','ended'].forEach(function(t){
@@ -1434,7 +1512,8 @@ class AurexWebView(context: Context) : WebView(context) {
                   var v = e.target;
                   if (!v || v.tagName !== 'VIDEO') return;
                   if (t === 'play' || t === 'playing') window.__aurexExplicitUserPause = false;
-                  if (t === 'pause' && Date.now() < window.__aurexBgTransitionUntil &&
+                  var recentTap = (Date.now() - (window.__aurexLastTapAt || 0)) < 1500;
+                  if (t === 'pause' && !recentTap && Date.now() < window.__aurexBgTransitionUntil &&
                       !window.__aurexExplicitUserPause && window.__aurexBgWasPlaying === true && !v.ended) {
                     try {
                       var mp = ytPlayer();

@@ -7,6 +7,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.Animatable
@@ -19,12 +20,15 @@ import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
@@ -50,6 +54,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -72,11 +77,14 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -126,6 +134,9 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -142,6 +153,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -265,6 +278,7 @@ fun MainScreen(s: BrowserState) {
     // PiP starting (Home / gesture / back / PiP button) while something covers the page (Downloads, Settings,
     // Tabs, the menu, the address bar, the find bar, a sheet): close it all, so the PiP window shows the VIDEO
     // and returning from PiP lands on the page where the video plays instead of on that screen again.
+    val isScrollCapturing = LocalViewerScrollBridge.current?.capturingScrollShot == true
     val overlaysOn = !s.bare && !s.pipEntering
     LaunchedEffect(s.pipEntering, s.pipMode) {
         if (s.pipEntering || s.pipMode) {
@@ -282,9 +296,10 @@ fun MainScreen(s: BrowserState) {
         }
     }
     LaunchedEffect(s.snack?.id) {
-        if (s.snack != null) {
-            delay(2300)
-            s.snack = null
+        val curSnack = s.snack
+        if (curSnack != null) {
+            delay(if (curSnack.onAction != null) 4200L else 2300L)
+            if (s.snack?.id == curSnack.id) s.snack = null
         }
     }
 
@@ -388,8 +403,16 @@ fun MainScreen(s: BrowserState) {
         }
     }
 
+    val imeInsets = WindowInsets.ime
+    val imeTargetInsets = WindowInsets.imeAnimationTarget
+    val navInsets = WindowInsets.navigationBars
+    val uiDensity = LocalDensity.current
+    val excludeBarPx = with(uiDensity) { (toolbarFootprint(s.toolbarRows, s.compactUi) + 22.dp).roundToPx() }
+    val shouldExcludeBar = !s.bare && s.overlayToolbar && !tab.isHome && (s.barVisible || editing)
     androidx.compose.runtime.SideEffect {
         pageBackdrop.allowScrollSnapshots = s.barVisible || editing || quickTabs || menu || s.toolbarLocked
+        pageBackdrop.excludeTopPx = if (shouldExcludeBar && s.barTop) excludeBarPx else 0
+        pageBackdrop.excludeBottomPx = if (shouldExcludeBar && !s.barTop) excludeBarPx else 0
     }
     androidx.compose.runtime.CompositionLocalProvider(
         LocalGlassBackdrop provides pageBackdrop
@@ -400,12 +423,6 @@ fun MainScreen(s: BrowserState) {
         } else {
             Box(Modifier.fillMaxSize().background(if (s.bare || LocalPalette.current.dark) Color.Black else LocalPalette.current.bg))
         }
-
-        // Exact IME lifecycle tracking hoisted to MainScreen scope (flips only on open/close boundaries, NEVER per-frame!)
-        val imeInsets = WindowInsets.ime
-        val imeTargetInsets = WindowInsets.imeAnimationTarget
-        val navInsets = WindowInsets.navigationBars
-        val uiDensity = LocalDensity.current
         val imeTargetOpen by remember(imeTargetInsets, navInsets, uiDensity) {
             derivedStateOf { imeTargetInsets.getBottom(uiDensity) > navInsets.getBottom(uiDensity) + 4 }
         }
@@ -441,6 +458,18 @@ fun MainScreen(s: BrowserState) {
                             onMenu = { menu = true }
                         )
                     } else {
+                        var lastShownTabId by remember { mutableIntStateOf(tab.id) }
+                        val tabReveal = remember { Animatable(1f) }
+                        LaunchedEffect(tab.id) {
+                            val changed = tab.id != lastShownTabId
+                            lastShownTabId = tab.id
+                            if (changed && dragSign == 0 && !PerfTier.low && !s.inlinePlayer) {
+                                tabReveal.snapTo(0f)
+                                tabReveal.animateTo(1f, tween(155, easing = AurexMotion.EaseApple))
+                            } else if (tabReveal.value < 1f) {
+                                tabReveal.snapTo(1f)
+                            }
+                        }
                         val neighbour = if (dragSign != 0)
                             s.adjacentModeTab(if (dragSign > 0) -1 else 1)
                         else null
@@ -455,6 +484,7 @@ fun MainScreen(s: BrowserState) {
                                     page = page,
                                     isCurrent = page.id == tab.id,
                                     swiping = dragSign != 0,
+                                    revealProgress = if (page.id == tab.id && dragSign == 0) tabReveal.value else 1f,
                                     panelCoversPage = panel != null && panel != Panel.Media,
                                     ignoreWebIme = editing,
                                     liveBackdrop = if (page.id == tab.id && !page.isHome && page.error == null && panel == null && !s.bare && s.fullscreen == null && s.shotSession == null) pageBackdrop else null,
@@ -495,8 +525,8 @@ fun MainScreen(s: BrowserState) {
                     editImeRide = false
                 }
             }
-            val hideBottomForWebIme = mainImeOpen && !editing && !editImeRide && !s.barTop
-            if (!s.bare) {
+            val hideBottomForWebIme = (mainImeOpen || findOpen) && !editing && !editImeRide && !s.barTop
+            if (!s.bare && !isScrollCapturing) {
                 val chrome: @Composable () -> Unit = {
                     BrowserChrome(
                         s = s,
@@ -506,7 +536,7 @@ fun MainScreen(s: BrowserState) {
                         onEditing = { if (it) quickTabs = false; editing = it },
                         onQuickTabs = { menu = false; findOpen = false; quickTabs = !quickTabs },
                         onMenu = { quickTabs = false; menu = true },
-                        onPanel = { p -> quickTabs = false; openPanel(p) }
+                        onPanel = { p -> quickTabs = false; menu = false; findOpen = false; openPanel(p) }
                     )
                 }
                 if (s.barTop) {
@@ -536,11 +566,11 @@ fun MainScreen(s: BrowserState) {
                         Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .navigationBarsPadding()
+                            .comfortableNavBarsPadding()
                             .graphicsLayer {
                                 if (editing || editImeRide) {
                                     val imePx = imeInsets.getBottom(this)
-                                    val navPx = navInsets.getBottom(this)
+                                    val navPx = maxOf(navInsets.getBottom(this), ComfortNavBottomMin.roundToPx())
                                     translationY = -(imePx - navPx).coerceAtLeast(0).toFloat()
                                 }
                             }
@@ -548,12 +578,21 @@ fun MainScreen(s: BrowserState) {
                 }
             }
 
-            // In-app player controls over the page's own full-window video.
+            // Unified Liquid Cinema enter/exit for in-browser fullscreen video (matches Aurex Player 1:1!)
+            val instantInlineCut = PerfTier.low || s.pipMode || s.pipEntering || s.inlineReturnToHub
             AnimatedVisibility(
-                visible = s.inlinePlayer && !s.pipMode && !s.pipEntering,
-                enter = fadeIn(tween(260, delayMillis = 120)),
-                exit = fadeOut(tween(100))
-            ) { InlinePlayerHost(s) }
+                visible = s.inlinePlayer,
+                enter = if (instantInlineCut) androidx.compose.animation.EnterTransition.None
+                        else fadeIn(tween(175, easing = AurexMotion.EaseApple)) +
+                            scaleIn(spring(dampingRatio = 0.86f, stiffness = 460f), initialScale = 0.955f),
+                exit = if (instantInlineCut) androidx.compose.animation.ExitTransition.None
+                       else fadeOut(tween(150, easing = AurexMotion.EaseExit)) +
+                           scaleOut(tween(150, easing = AurexMotion.EaseExit), targetScale = 0.955f)
+            ) {
+                key(tab.id) {
+                    InlinePlayerHost(s, pipMode = s.pipMode || s.pipEntering)
+                }
+            }
 
             // Floating in-page media control, above the toolbar on the right.
             // It travels WITH the toolbar: same hide condition and the same spring as BrowserChrome, so when a
@@ -569,10 +608,10 @@ fun MainScreen(s: BrowserState) {
             )
             val fabShown by remember { derivedStateOf { fabShowState.value > 0.04f } }
             AnimatedVisibility(
-                visible = mediaFabActive && (!chromeHidden || fabShown),
+                visible = !isScrollCapturing && mediaFabActive && (!chromeHidden || fabShown),
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .navigationBarsPadding()
+                    .comfortableNavBarsPadding()
                     .padding(end = 14.dp, bottom = fabBottom)
                     .graphicsLayer {
                         val f = fabShowState.value
@@ -589,7 +628,7 @@ fun MainScreen(s: BrowserState) {
             }
 
             // Find bar
-            if (findOpen && overlaysOn) {
+            if (findOpen && overlaysOn && !isScrollCapturing) {
                 FindBar(
                     s = s,
                     tab = activeTab,
@@ -636,17 +675,17 @@ fun MainScreen(s: BrowserState) {
             prevPanelOpen = isPanelOpen
         }
 
-        // Full screen panels — ultra-snappy spring enter + 95ms exit with Frame-0 touch pass-through!
+        // Full screen panels — smooth Apple-grade spring enter + fluid exit with Frame-0 touch pass-through!
         if (overlaysOn) AnimatedVisibility(
             visible = isPanelOpen,
-            enter = if (PerfTier.low) fadeIn(tween(75))
-                    else slideInVertically(AurexMotion.SlideInSpring) { it / 12 } +
-                        fadeIn(tween(115, easing = AurexMotion.EaseApple)) +
-                        scaleIn(initialScale = 0.968f, animationSpec = AurexMotion.SpringSnappy),
-            exit  = if (PerfTier.low) fadeOut(tween(65))
-                    else slideOutVertically(tween(90, easing = AurexMotion.EaseExit)) { it / 14 } +
-                        scaleOut(targetScale = 0.978f, animationSpec = tween(85, easing = AurexMotion.EaseExit)) +
-                        fadeOut(tween(85, easing = AurexMotion.EaseExit))
+            enter = if (PerfTier.low) fadeIn(tween(90))
+                    else slideInVertically(spring(dampingRatio = 0.80f, stiffness = 420f)) { it / 10 } +
+                        fadeIn(tween(175, easing = AurexMotion.EaseApple)) +
+                        scaleIn(initialScale = 0.945f, animationSpec = spring(dampingRatio = 0.80f, stiffness = 420f)),
+            exit  = if (PerfTier.low) fadeOut(tween(80))
+                    else slideOutVertically(tween(140, easing = AurexMotion.EaseExit)) { it / 12 } +
+                        scaleOut(targetScale = 0.965f, animationSpec = tween(135, easing = AurexMotion.EaseExit)) +
+                        fadeOut(tween(135, easing = AurexMotion.EaseExit))
         ) {
             androidx.compose.runtime.CompositionLocalProvider(LocalWindowInteractive provides isPanelOpen) {
                 PanelHost(s = s, panel = shownPanel, onClose = { panel = null }, onPanel = openPanel)
@@ -658,7 +697,7 @@ fun MainScreen(s: BrowserState) {
         // (while the hidden 1dp WebView host stays alive so audio NEVER pauses!).
         val miniTab = s.miniPipTab
         val anyOverlayForAudioPill = isPanelOpen || quickTabs || menu || editing || findOpen || mainImeOpen ||
-            s.inlinePlayer || s.qualityPrompt != null || s.linkMenu != null ||
+            s.inlinePlayer || s.wallpaperEditorOpen || s.qualityPrompt != null || s.linkMenu != null ||
             s.siteSecurityTab != null || s.homeShortcutPrompt != null || s.sitePermissionPrompt != null ||
             s.securityWarning != null || s.jsDialog != null || s.screenshot != null ||
             (s.update.visible && s.update.info != null)
@@ -756,7 +795,7 @@ fun MainScreen(s: BrowserState) {
             banner = activeAf,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .windowInsetsPadding(WindowInsets.ime.union(WindowInsets.navigationBars))
+                .comfortableNavOrImePadding()
                 .padding(
                     start = 12.dp,
                     end = 12.dp,
@@ -790,12 +829,12 @@ fun MainScreen(s: BrowserState) {
         }
 
         // Floating Read-Aloud (TTS) Mini-Bar — appears cleanly when Text-to-Speech is active
-        val ttsVisible = s.tts.active && !isPanelOpen && !menu && !editing && !mainImeOpen && !s.bare && s.fullscreen == null && !s.inlinePlayer
+        val ttsVisible = !isScrollCapturing && s.tts.active && !isPanelOpen && !menu && !editing && !mainImeOpen && !s.bare && s.fullscreen == null && !s.inlinePlayer
         AnimatedVisibility(
             visible = ttsVisible,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+                .comfortableNavBarsPadding()
                 .padding(
                     bottom = if (s.barTop || toolbarCurrentlyHidden) 14.dp else toolbarFootprint(s.toolbarRows, s.compactUi) + 14.dp,
                     start = 16.dp,
@@ -872,15 +911,19 @@ fun MainScreen(s: BrowserState) {
             }
         }
 
-        // Snackbar: drawn AFTER the full-screen panels so toasts (e.g. "Link copied") show on top of them
+        // Snackbar: drawn AFTER full-screen panels — dynamically clears Find Sheet, TTS bar, Autofill & Toolbar!
         AnimatedVisibility(
-            visible = s.snack != null && !s.bare,
+            visible = s.snack != null && !s.bare && !isScrollCapturing,
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+                .then(if (findOpen || mainImeOpen) Modifier.comfortableNavOrImePadding() else Modifier.comfortableNavBarsPadding())
                 .padding(
                     bottom = when {
                         panel != null -> 28.dp
+                        findOpen -> 82.dp
+                        activeAf != null -> if (mainImeOpen || s.barTop) 76.dp else toolbarFootprint(s.toolbarRows, s.compactUi) + 84.dp
+                        ttsVisible && s.barTop -> 86.dp
+                        ttsVisible -> toolbarFootprint(s.toolbarRows, s.compactUi) + 88.dp
                         audioPillShowing && s.barTop -> 88.dp
                         audioPillShowing -> toolbarFootprint(s.toolbarRows, s.compactUi) + 90.dp
                         s.barTop -> 16.dp
@@ -903,9 +946,34 @@ fun MainScreen(s: BrowserState) {
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val sn = s.snack
                 Box(Modifier.size(7.dp).background(LocalGlassStyle.current.accent, CircleShape))
                 Spacer(Modifier.width(9.dp))
-                Text(s.snack?.text.orEmpty(), color = TextPrimary, fontSize = 12.sp)
+                Text(
+                    sn?.text.orEmpty(),
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                val actLbl = sn?.actionLabel
+                val actFn = sn?.onAction
+                if (actLbl != null && actFn != null) {
+                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        Modifier
+                            .clip(Capsule)
+                            .background(LocalGlassStyle.current.accent.copy(alpha = 0.22f), Capsule)
+                            .clickableHaptic(kind = Hx.TAP) {
+                                s.snack = null
+                                actFn()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text(actLbl, color = LocalGlassStyle.current.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
             }
         }
 
@@ -949,18 +1017,31 @@ fun MainScreen(s: BrowserState) {
         if (!s.inlinePlayer) s.fullscreen?.let { v ->
             val landscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
                 android.content.res.Configuration.ORIENTATION_LANDSCAPE
-            val fsWindow = (LocalContext.current as? android.app.Activity)?.window
+            val fsAct = LocalContext.current as? android.app.Activity
+            val fsWindow = fsAct?.window
             androidx.compose.runtime.DisposableEffect(landscape, fsWindow) {
                 val c = fsWindow?.let { androidx.core.view.WindowCompat.getInsetsController(it, it.decorView) }
+                c?.systemBarsBehavior =
+                    androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 if (landscape) {
                     // landscape video: no status / navigation bar, the whole screen is the video
-                    c?.systemBarsBehavior =
-                        androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                     c?.hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
                 } else {
-                    c?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                    c?.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                    if (fsAct != null && SystemNavBarHelper.isGestureNavigation(fsAct)) {
+                        c?.hide(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+                    } else {
+                        c?.show(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+                    }
                 }
-                onDispose { c?.show(androidx.core.view.WindowInsetsCompat.Type.systemBars()) }
+                onDispose {
+                    c?.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                    if (fsAct != null && SystemNavBarHelper.isGestureNavigation(fsAct)) {
+                        c?.hide(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+                    } else {
+                        c?.show(androidx.core.view.WindowInsetsCompat.Type.navigationBars())
+                    }
+                }
             }
             AndroidView(
                 factory = { FrameLayout(it).apply { setBackgroundColor(android.graphics.Color.BLACK) } },
@@ -976,6 +1057,13 @@ fun MainScreen(s: BrowserState) {
                         fl.addView(v, ViewGroup.LayoutParams(-1, -1))
                     }
                 }
+            )
+        }
+
+        if (s.wallpaperEditorOpen) {
+            WallpaperEditorModal(
+                onDismiss = { s.wallpaperEditorOpen = false },
+                onSaved = { msg -> s.wallpaperEditorOpen = false; s.notify(msg) }
             )
         }
 
@@ -1068,6 +1156,7 @@ internal fun PageCard(
     page: Tab,
     isCurrent: Boolean,
     swiping: Boolean = false,
+    revealProgress: Float = 1f,
     liveBackdrop: GlassBackdrop? = null,
     inSplitPane: Boolean = false,
     panelCoversPage: Boolean = false,
@@ -1084,11 +1173,14 @@ internal fun PageCard(
                 val span = size.width + PageCardGap.toPx()
                 val f = (abs(d) / span).coerceIn(0f, 1f)
                 val dir = if (d > 0f) 1f else -1f
-                val sc = if (isCurrent) 1f - 0.05f * f else 0.95f + 0.05f * f
+                val rev = revealProgress.coerceIn(0f, 1f)
+                val revSc = if (d == 0f && rev < 0.999f) 0.982f + 0.018f * rev else 1f
+                val sc = (if (isCurrent) 1f - 0.05f * f else 0.95f + 0.05f * f) * revSc
                 translationX = if (isCurrent) d else d - dir * span
-                transformOrigin = TransformOrigin(if (dir > 0f) 0f else 1f, 0.5f)
+                transformOrigin = if (d != 0f) TransformOrigin(if (dir > 0f) 0f else 1f, 0.5f) else TransformOrigin.Center
                 scaleX = sc
                 scaleY = sc
+                alpha = if (d == 0f && rev < 0.999f) 0.86f + 0.14f * rev else 1f
                 // Corners only exist while a swipe is in progress.
                 clip = d != 0f
                 shape = RoundedCornerShape(PageCardRadius.toPx() * minOf(1f, f * 6f))
@@ -1133,8 +1225,9 @@ internal fun PageCard(
                     if (ignoreWebIme) {
                         translationY = 0f
                     } else {
-                        val navPx = navInsets.getBottom(this)
+                        val rawNavPx = navInsets.getBottom(this)
                         val dockedPx = dockedBottomDp.roundToPx()
+                        val navPx = if (dockedPx > 0) maxOf(rawNavPx, ComfortNavBottomMin.roundToPx()) else rawNavPx
                         val restBottomPx = navPx + dockedPx
                         val liveImePx = imeInsets.getBottom(this)
                         val targetImePx = imeTargetInsets.getBottom(this)
@@ -1168,8 +1261,9 @@ internal fun PageCard(
                     }
                 }
                 .layout { measurable, constraints ->
-                    val navPx = navInsets.getBottom(this)
+                    val rawNavPx = navInsets.getBottom(this)
                     val dockedPx = dockedBottomDp.roundToPx()
+                    val navPx = if (dockedPx > 0) maxOf(rawNavPx, ComfortNavBottomMin.roundToPx()) else rawNavPx
                     val bottomPx = (navPx + dockedPx)
                         .coerceIn(0, (constraints.maxHeight - 1).coerceAtLeast(0))
                     val childConstraints = constraints.copy(
@@ -1182,7 +1276,7 @@ internal fun PageCard(
                     }
                 }
         }
-        val ownedByMiniPip = page.id == s.miniPipTabId && (!isCurrent || panelCoversPage)
+        val ownedByMiniPip = (page.id == s.miniPipTabId && (!isCurrent || panelCoversPage)) || (OnlineVideoPip.ownsTab(page.id) && !s.inlinePlayer)
         if (!ownedByMiniPip) {
             WebHost(
                 tab = page,
@@ -1349,6 +1443,7 @@ private fun WebHost(
             liveBackdrop?.attachWebView(null)
         }
     }
+    RegisterWebViewForScrollCapture(tab.web, enabled = alpha > 0.5f && liveBackdrop != null)
     key(tab.id) {
         AndroidView(
             factory = { ctx ->
@@ -1363,20 +1458,29 @@ private fun WebHost(
                 if (w == null) { fl.removeAllViews(); return@AndroidView }
                 if (fl.getChildAt(0) !== w) {
                     val prevParent = w.parent as? ViewGroup
+                    val awRep = w as? AurexWebView
+                    val keepPlaying = !tab.videoPaused && (
+                        tab.videoPlaying || tab.audioPlaying ||
+                        awRep?.isMediaPlaying == true ||
+                        awRep?.backgroundMediaActive == true ||
+                        OnlineVideoPip.lastReclaimedWantPlay
+                    )
+                    if (keepPlaying) awRep?.armSeamlessReparent(3_500L)
                     fl.removeAllViews()
                     prevParent?.removeView(w)
                     fl.addView(w, ViewGroup.LayoutParams(-1, -1))
-                    val awRep = w as? AurexWebView
-                    val keepPlaying = prevParent != null && (tab.videoPlaying || tab.audioPlaying || awRep?.backgroundMediaActive == true)
                     if (keepPlaying) {
-                        runCatching {
-                            w.settings.mediaPlaybackRequiresUserGesture = false
-                            w.onResume()
-                            w.resumeTimers()
-                            val resumeJs = "(function(){try{var p=window.__lqPip;if(p&&p.resume)p.resume();}catch(e){}})()"
-                            w.evaluateJavascript(resumeJs, null)
-                            w.postDelayed({ runCatching { w.evaluateJavascript(resumeJs, null) } }, 180L)
-                            w.postDelayed({ runCatching { w.evaluateJavascript(resumeJs, null) } }, 480L)
+                        if (awRep != null) {
+                            awRep.ensureSeamlessPlayAfterAttach(wasPlaying = true)
+                        } else {
+                            runCatching {
+                                w.settings.mediaPlaybackRequiresUserGesture = false
+                                w.onResume()
+                                w.resumeTimers()
+                                val resumeJs = "(function(){try{var p=window.__lqPip;if(p&&p.resume)p.resume();}catch(e){}})()"
+                                w.evaluateJavascript(resumeJs, null)
+                                w.postDelayed({ runCatching { w.evaluateJavascript(resumeJs, null) } }, 160L)
+                            }
                         }
                     }
                 }
@@ -1659,6 +1763,13 @@ private fun BrowserChrome(
                 if (isEdit) {
                     val editCtx = LocalContext.current
                     var clipGoUrl by remember(tab.id) { mutableStateOf<String?>(null) }
+                    // True once the user has typed non-empty text; false initially (or if cleared back to empty).
+                    var hasTyped by remember(tab.id, editing) { mutableStateOf(false) }
+                    var fetchedWeb by remember(tab.id, editing) { mutableStateOf("" to emptyList<String>()) }
+                    var webFetching by remember(tab.id, editing) { mutableStateOf(false) }
+                    var displayedSuggestions by remember(tab.id, editing) { mutableStateOf<List<SearchSuggestion>>(emptyList()) }
+                    var renderSuggestions by remember(tab.id, editing) { mutableStateOf<List<SearchSuggestion>>(emptyList()) }
+
                     // Request focus on the exact first frame BasicTextField enters composition (0ms keyboard lag!)
                     LaunchedEffect(tab.id) {
                         runCatching { focus.requestFocus() }
@@ -1669,88 +1780,316 @@ private fun BrowserChrome(
                             (raw.startsWith("http://", true) || raw.startsWith("https://", true)) && raw != tab.url
                         ) raw else null
                     }
+
+                    // Active query: treat initial pre-selected current page URL as empty until the user actually types
+                    val activeQuery = if (!hasTyped && !tab.isHome && field.text == tab.url) "" else field.text.trim()
+                    val enginesList = remember(CustomSearchEngines.version) { CustomSearchEngines.all(editCtx) }
+                    val engName = enginesList.getOrNull(s.engine.coerceIn(0, enginesList.lastIndex))?.name ?: "Google"
+                    val suggestVer = SearchSuggestions.version
+                    val activeBookmarksSnap = if (tab.incognito) s.privateBookmarks.toList() else s.bookmarks.toList()
+                    val activeHistorySnap = if (tab.incognito) emptyList() else s.history.take(80)
+
+                    val localList = remember(activeQuery, suggestVer, tab.incognito, activeBookmarksSnap, activeHistorySnap) {
+                        SearchSuggestions.localSuggestions(
+                            ctx = editCtx,
+                            rawQuery = activeQuery,
+                            isPrivate = tab.incognito,
+                            bookmarks = activeBookmarksSnap,
+                            history = activeHistorySnap
+                        )
+                    }
+
+                    // 0ms synchronous cache hit + prefix carryover so typing/backspacing NEVER blinks empty!
+                    val instantWeb = remember(activeQuery, engName, tab.incognito) {
+                        if (activeQuery.isEmpty() || tab.incognito) emptyList()
+                        else SearchSuggestions.predictCachedWeb(activeQuery, engName)
+                    }
+
+                    // Fast debounced live autocomplete (0ms if already cached, 55ms debounce for fresh network queries)
+                    LaunchedEffect(activeQuery, engName, tab.incognito) {
+                        if (activeQuery.isEmpty() || tab.incognito) {
+                            webFetching = false
+                            fetchedWeb = "" to emptyList()
+                            return@LaunchedEffect
+                        }
+                        val exactCached = SearchSuggestions.peekWebSuggestions(activeQuery, engName)
+                        if (exactCached != null) {
+                            webFetching = false
+                            fetchedWeb = activeQuery to exactCached
+                            return@LaunchedEffect
+                        }
+                        if (!NetworkAdvisor.isOnline(editCtx)) {
+                            webFetching = false
+                            fetchedWeb = activeQuery to emptyList()
+                            return@LaunchedEffect
+                        }
+                        val debounceMs = if (s.networkAware && NetworkAdvisor.isSlowOrDataSaver(editCtx)) 220L else 55L
+                        webFetching = true
+                        delay(debounceMs)
+                        val fetched = withContext(Dispatchers.IO) {
+                            SearchSuggestions.fetchWebSuggestions(activeQuery, engName)
+                        }
+                        fetchedWeb = activeQuery to fetched
+                        webFetching = false
+                    }
+
+                    val effectiveWeb = remember(activeQuery, tab.incognito, fetchedWeb, instantWeb) {
+                        when {
+                            activeQuery.isEmpty() || tab.incognito -> emptyList()
+                            fetchedWeb.first.equals(activeQuery, ignoreCase = true) -> fetchedWeb.second
+                            instantWeb.isNotEmpty() -> instantWeb
+                            else -> emptyList()
+                        }
+                    }
+
+                    val rawMerged = remember(localList, effectiveWeb) {
+                        SearchSuggestions.merge(localList, effectiveWeb, maxItems = 6)
+                    }
+
+                    // Zero-blink state hold: while a live query fetch is in flight for non-empty text, keep the
+                    // current sheet contents stable instead of collapsing to 0 and popping back in 100ms later!
+                    val isFetchingFresh = activeQuery.isNotEmpty() && !tab.incognito &&
+                        !fetchedWeb.first.equals(activeQuery, ignoreCase = true) &&
+                        (webFetching || SearchSuggestions.peekWebSuggestions(activeQuery, engName) == null)
+                    val targetSuggestions = when {
+                        rawMerged.isNotEmpty() -> rawMerged
+                        activeQuery.isEmpty() -> emptyList()
+                        isFetchingFresh && displayedSuggestions.isNotEmpty() -> displayedSuggestions
+                        else -> emptyList()
+                    }
+                    if (targetSuggestions != displayedSuggestions) {
+                        displayedSuggestions = targetSuggestions
+                    }
+                    if (displayedSuggestions.isNotEmpty()) {
+                        renderSuggestions = displayedSuggestions
+                    }
+
+                    val suggestionsOpen = displayedSuggestions.isNotEmpty()
+                    // Only show "Link you copied" when nothing has been typed yet; hide immediately once typing starts!
+                    val showCopiedBanner = clipGoUrl != null && !hasTyped
+                    val lowMotion = PerfTier.low
+
                     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val cUrl = clipGoUrl
-                        if (cUrl != null && !s.barTop) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlass(Capsule, 1.08f, 0.03f, reactive = true)
-                                    .clickableHaptic(kind = Hx.TAP) {
-                                        s.load(tab, cUrl)
+                        if (!s.barTop) {
+                            AnimatedVisibility(
+                                visible = suggestionsOpen,
+                                enter = fadeIn(tween(if (lowMotion) 90 else 140, easing = AurexMotion.EaseApple)) +
+                                    expandVertically(
+                                        animationSpec = if (lowMotion) tween(100) else spring(dampingRatio = 0.88f, stiffness = 540f),
+                                        expandFrom = Alignment.Bottom
+                                    ),
+                                exit = fadeOut(tween(if (lowMotion) 70 else 105, easing = AurexMotion.EaseExit)) +
+                                    shrinkVertically(
+                                        animationSpec = tween(if (lowMotion) 80 else 130, easing = AurexMotion.EaseExit),
+                                        shrinkTowards = Alignment.Bottom
+                                    )
+                            ) {
+                                OmniboxSuggestionsCard(
+                                    items = renderSuggestions,
+                                    activeQuery = activeQuery,
+                                    barTop = false,
+                                    accent = style.accent,
+                                    onPick = { target ->
+                                        s.load(tab, target)
                                         onEditing(false)
                                         keyboard?.hide()
+                                    },
+                                    onFill = { fillText ->
+                                        field = TextFieldValue(fillText, selection = TextRange(fillText.length))
+                                        hasTyped = true
+                                    },
+                                    onRemovePast = { pastQ ->
+                                        SearchSuggestions.removeSearch(editCtx, pastQ)
+                                        s.notify("Removed from search history")
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(AppleIcons.ContentCopy, null, tint = style.accent, modifier = Modifier.size(15.dp))
-                                Text("Link you copied", color = style.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Text(cUrl, color = TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                )
                             }
-                        }
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .height(if (s.compactUi) 46.dp else 54.dp)
-                            .liquidGlassBar(Capsule)
-                            .padding(horizontal = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SafariButton(
-                            SafariGlyph.Close, "Cancel editing",
-                            onClick = { onEditing(false); keyboard?.hide() },
-                            size = 38.dp, glyphSize = 17.dp
-                        )
-                        BasicTextField(
-                            value = field,
-                            onValueChange = { field = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium),
-                            cursorBrush = SolidColor(style.accent),
-                            keyboardOptions = KeyboardOptions(
-                                imeAction = ImeAction.Go,
-                                keyboardType = KeyboardType.Uri
-                            ),
-                            keyboardActions = KeyboardActions(onGo = { submit() }),
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 9.dp)
-                                .focusRequester(focus),
-                            decorationBox = { inner ->
-                                Box {
-                                    if (field.text.isEmpty()) {
-                                        Text("Search or enter website", color = TextTertiary, fontSize = 15.sp)
-                                    }
-                                    inner()
+                            AnimatedVisibility(
+                                visible = showCopiedBanner,
+                                enter = fadeIn(tween(110)) + expandVertically(tween(120), expandFrom = Alignment.Bottom),
+                                exit = fadeOut(tween(80)) + shrinkVertically(tween(100), shrinkTowards = Alignment.Bottom)
+                            ) {
+                                clipGoUrl?.let { cUrl ->
+                                    OmniboxCopiedBanner(
+                                        urlToOpen = cUrl,
+                                        accent = style.accent,
+                                        onOpen = {
+                                            s.load(tab, cUrl)
+                                            onEditing(false)
+                                            keyboard?.hide()
+                                        }
+                                    )
                                 }
                             }
-                        )
-                        GlassIconButton(
-                            AppleIcons.Search, "Search",
-                            onClick = { submit() },
-                            size = 38.dp, iconSize = 19.dp, filled = false, accent = true
-                        )
-                        Spacer(Modifier.width(4.dp))
-                    }
-                        if (cUrl != null && s.barTop) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlass(Capsule, 1.08f, 0.03f, reactive = true)
-                                    .clickableHaptic(kind = Hx.TAP) {
-                                        s.load(tab, cUrl)
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(if (s.compactUi) 46.dp else 54.dp)
+                                .liquidGlassBar(Capsule)
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SafariButton(
+                                SafariGlyph.Close, "Cancel editing",
+                                onClick = { onEditing(false); keyboard?.hide() },
+                                size = 38.dp, glyphSize = 17.dp
+                            )
+                            var lpSelecting by remember(tab.id, editing) { mutableStateOf(false) }
+                            var lpDownAtMs by remember(tab.id, editing) { mutableLongStateOf(0L) }
+                            var lpUntilMs by remember(tab.id, editing) { mutableLongStateOf(0L) }
+                            var lpArmMs by remember(tab.id, editing) { mutableLongStateOf(320L) }
+                            BasicTextField(
+                                value = field,
+                                onValueChange = { next ->
+                                    if (next.text != field.text) {
+                                        hasTyped = next.text.isNotEmpty()
+                                        field = next
+                                    } else {
+                                        val nowUp = android.os.SystemClock.uptimeMillis()
+                                        val fromLongPress = lpSelecting ||
+                                            nowUp <= lpUntilMs ||
+                                            (lpDownAtMs > 0L && nowUp - lpDownAtMs >= lpArmMs)
+                                        if (fromLongPress && next.text.isNotEmpty() && !next.selection.collapsed) {
+                                            val expanded = expandOmniboxLinkSelection(next.text, next.selection)
+                                            field = next.copy(selection = expanded, composition = null)
+                                        } else {
+                                            field = next
+                                        }
+                                    }
+                                },
+                                singleLine = true,
+                                textStyle = TextStyle(color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium),
+                                cursorBrush = SolidColor(style.accent),
+                                keyboardOptions = KeyboardOptions(
+                                    imeAction = ImeAction.Go,
+                                    keyboardType = KeyboardType.Uri
+                                ),
+                                keyboardActions = KeyboardActions(onGo = { submit() }),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 9.dp)
+                                    .pointerInput(tab.id, editing) {
+                                        val slop = viewConfiguration.touchSlop * 1.35f
+                                        val armMs = (viewConfiguration.longPressTimeoutMillis - 80L).coerceAtLeast(180L)
+                                        lpArmMs = armMs
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                            val startPos = down.position
+                                            val downMs = android.os.SystemClock.uptimeMillis()
+                                            lpDownAtMs = downMs
+                                            lpSelecting = false
+                                            var moved = false
+                                            while (true) {
+                                                val elapsed = android.os.SystemClock.uptimeMillis() - downMs
+                                                val rem = (armMs - elapsed).coerceAtLeast(0L)
+                                                val ev = if (!moved && !lpSelecting && rem > 0L) {
+                                                    withTimeoutOrNull(rem) { awaitPointerEvent(PointerEventPass.Initial) }
+                                                } else {
+                                                    awaitPointerEvent(PointerEventPass.Initial)
+                                                }
+                                                if (ev == null) {
+                                                    lpSelecting = true
+                                                    lpUntilMs = android.os.SystemClock.uptimeMillis() + 600L
+                                                    continue
+                                                }
+                                                val ch = ev.changes.firstOrNull { it.id == down.id }
+                                                if (ch == null || !ch.pressed) {
+                                                    if (lpSelecting) {
+                                                        lpUntilMs = android.os.SystemClock.uptimeMillis() + 140L
+                                                    }
+                                                    lpSelecting = false
+                                                    lpDownAtMs = 0L
+                                                    break
+                                                }
+                                                if (!moved && (ch.position - startPos).getDistance() > slop) {
+                                                    moved = true
+                                                    if (!lpSelecting) lpDownAtMs = 0L
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .focusRequester(focus),
+                                decorationBox = { inner ->
+                                    Box {
+                                        if (field.text.isEmpty()) {
+                                            Text("Search or enter website", color = TextTertiary, fontSize = 15.sp)
+                                        }
+                                        inner()
+                                    }
+                                }
+                            )
+                            if (hasTyped && field.text.isNotEmpty()) {
+                                Box(
+                                    Modifier
+                                        .size(32.dp)
+                                        .clip(CircleShape)
+                                        .clickableHaptic(kind = Hx.TICK) {
+                                            field = TextFieldValue("")
+                                            hasTyped = false
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(AppleIcons.Close, "Clear text", tint = TextTertiary, modifier = Modifier.size(15.dp))
+                                }
+                            }
+                            GlassIconButton(
+                                AppleIcons.Search, "Search",
+                                onClick = { submit() },
+                                size = 38.dp, iconSize = 19.dp, filled = false, accent = true
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
+                        if (s.barTop) {
+                            AnimatedVisibility(
+                                visible = showCopiedBanner,
+                                enter = fadeIn(tween(110)) + expandVertically(tween(120), expandFrom = Alignment.Top),
+                                exit = fadeOut(tween(80)) + shrinkVertically(tween(100), shrinkTowards = Alignment.Top)
+                            ) {
+                                clipGoUrl?.let { cUrl ->
+                                    OmniboxCopiedBanner(
+                                        urlToOpen = cUrl,
+                                        accent = style.accent,
+                                        onOpen = {
+                                            s.load(tab, cUrl)
+                                            onEditing(false)
+                                            keyboard?.hide()
+                                        }
+                                    )
+                                }
+                            }
+                            AnimatedVisibility(
+                                visible = suggestionsOpen,
+                                enter = fadeIn(tween(if (lowMotion) 90 else 140, easing = AurexMotion.EaseApple)) +
+                                    expandVertically(
+                                        animationSpec = if (lowMotion) tween(100) else spring(dampingRatio = 0.88f, stiffness = 540f),
+                                        expandFrom = Alignment.Top
+                                    ),
+                                exit = fadeOut(tween(if (lowMotion) 70 else 105, easing = AurexMotion.EaseExit)) +
+                                    shrinkVertically(
+                                        animationSpec = tween(if (lowMotion) 80 else 130, easing = AurexMotion.EaseExit),
+                                        shrinkTowards = Alignment.Top
+                                    )
+                            ) {
+                                OmniboxSuggestionsCard(
+                                    items = renderSuggestions,
+                                    activeQuery = activeQuery,
+                                    barTop = true,
+                                    accent = style.accent,
+                                    onPick = { target ->
+                                        s.load(tab, target)
                                         onEditing(false)
                                         keyboard?.hide()
+                                    },
+                                    onFill = { fillText ->
+                                        field = TextFieldValue(fillText, selection = TextRange(fillText.length))
+                                        hasTyped = true
+                                    },
+                                    onRemovePast = { pastQ ->
+                                        SearchSuggestions.removeSearch(editCtx, pastQ)
+                                        s.notify("Removed from search history")
                                     }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(AppleIcons.ContentCopy, null, tint = style.accent, modifier = Modifier.size(15.dp))
-                                Text("Link you copied", color = style.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                                Text(cUrl, color = TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                )
                             }
                         }
                     }
@@ -1768,6 +2107,179 @@ private fun BrowserChrome(
             }
         }
     }
+    }
+}
+
+/**
+ * Expands BasicTextField's word-level long-press selection across the full URL/link token so
+ * long-pressing a link in the search bar selects the entire URL (not just a single punctuated fragment)
+ * and opens the native Copy / Cut / Paste / Share toolbar for the full link.
+ */
+private fun expandOmniboxLinkSelection(text: String, sel: TextRange): TextRange {
+    if (text.isEmpty()) return sel
+    if (text.none { it.isWhitespace() }) return TextRange(0, text.length)
+    var start = sel.min.coerceIn(0, text.length)
+    var end = sel.max.coerceIn(0, text.length)
+    while (start > 0 && !text[start - 1].isWhitespace()) start--
+    while (end < text.length && !text[end].isWhitespace()) end++
+    val token = text.substring(start, end)
+    val looksLikeLink = token.contains("://") || token.contains('/') ||
+        (token.contains('.') && token.length >= 4 && !token.startsWith('.') && !token.endsWith('.'))
+    return if (looksLikeLink) TextRange(start, end) else sel
+}
+
+@Composable
+private fun OmniboxCopiedBanner(
+    urlToOpen: String,
+    accent: Color,
+    onOpen: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .liquidGlass(Capsule, 1.12f, 0.05f, reactive = true)
+            .clickableHaptic(kind = Hx.TAP, onClick = onOpen)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(AppleIcons.ContentCopy, null, tint = accent, modifier = Modifier.size(15.dp))
+        Text("Link you copied", color = accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(urlToOpen, color = TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun OmniboxSuggestionsCard(
+    items: List<SearchSuggestion>,
+    activeQuery: String,
+    barTop: Boolean,
+    accent: Color,
+    onPick: (String) -> Unit,
+    onFill: (String) -> Unit,
+    onRemovePast: (String) -> Unit
+) {
+    val listScroll = rememberScrollState()
+    val displayItems = remember(items, barTop) { if (!barTop) items.asReversed() else items }
+    val labelPrimaryInk = TextPrimary
+    val labelSecondaryInk = TextSecondary
+    val labelTertiaryInk = TextTertiary
+    val sepColor = Separator
+    val lowMotion = PerfTier.low
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(max = 272.dp)
+            .then(
+                if (lowMotion) Modifier
+                else Modifier.animateContentSize(animationSpec = spring(dampingRatio = 0.88f, stiffness = 560f))
+            )
+            .liquidGlass(CardShape, 1.24f, 0.09f, reactive = false, blurProgress = { 1f })
+            .verticalScroll(listScroll)
+            .padding(vertical = 4.dp)
+    ) {
+        displayItems.forEachIndexed { idx, item ->
+            key(item.kind, item.text, item.url) {
+                val rowIcon = when (item.kind) {
+                    SuggestKind.PAST_SEARCH -> AppleIcons.History
+                    SuggestKind.BOOKMARK -> AppleIcons.Bookmark
+                    SuggestKind.HISTORY -> AppleIcons.Language
+                    SuggestKind.WEB -> AppleIcons.Search
+                }
+                val rowTint = when (item.kind) {
+                    SuggestKind.BOOKMARK -> accent
+                    SuggestKind.PAST_SEARCH -> labelSecondaryInk
+                    else -> labelTertiaryInk
+                }
+                val styledLabel = remember(item.text, activeQuery, labelPrimaryInk, labelSecondaryInk) {
+                    val t = item.text
+                    val qTrim = activeQuery.trim()
+                    val matchIdx = if (qTrim.isNotEmpty()) t.indexOf(qTrim, ignoreCase = true) else -1
+                    if (matchIdx == 0 && qTrim.length < t.length) {
+                        buildAnnotatedString {
+                            withStyle(SpanStyle(fontWeight = FontWeight.Normal, color = labelSecondaryInk)) {
+                                append(t.substring(0, qTrim.length))
+                            }
+                            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, color = labelPrimaryInk)) {
+                                append(t.substring(qTrim.length))
+                            }
+                        }
+                    } else {
+                        buildAnnotatedString {
+                            withStyle(SpanStyle(fontWeight = FontWeight.Medium, color = labelPrimaryInk)) {
+                                append(t)
+                            }
+                        }
+                    }
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .then(
+                            if (item.kind == SuggestKind.PAST_SEARCH) {
+                                Modifier.tapOrHold(
+                                    onTap = { onPick(item.url ?: item.text) },
+                                    onHold = { onRemovePast(item.text) },
+                                    tapKind = Hx.TAP
+                                )
+                            } else {
+                                Modifier.clickableHaptic(kind = Hx.TAP) {
+                                    onPick(item.url ?: item.text)
+                                }
+                            }
+                        )
+                        .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(rowIcon, null, tint = rowTint, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = styledLabel,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (item.subtitle.isNotEmpty()) {
+                            Text(
+                                text = item.subtitle,
+                                color = labelTertiaryInk,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickableHaptic(kind = Hx.TICK) { onFill(item.url ?: item.text) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            AppleIcons.ArrowUpLeft,
+                            "Fill suggestion",
+                            tint = labelTertiaryInk,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                if (idx < displayItems.lastIndex) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 40.dp, end = 14.dp)
+                            .height(0.5.dp)
+                            .background(sepColor)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1910,6 +2422,7 @@ internal fun ToolbarBar(
                     s = s,
                     tab = tab,
                     onEditing = onLinkTap,
+                    onOpenTabs = if (!preview && !editable) ({ onPanel(Panel.Tabs) }) else null,
                     modifier = Modifier
                         .weight(1f)
                         .onGloballyPositioned { coords ->
@@ -2395,14 +2908,16 @@ private fun isUsefulPlayingVideo(tab: Tab): Boolean {
     if (isPureAudioSite(tab.url)) return false
     val playing = tab.videoPlaying || (tab.videoActive && !tab.videoPaused && !tab.audioPlaying)
     if (!playing) return false
-    val dedicated = YtDlpEngine.isQualitySite(tab.url) || YtDlpEngine.isOkVideoPage(tab.url)
-    if (!dedicated && tab.videoDurationSec in 1..2) return false
-    if (!dedicated && tab.videoWidth > 0 && tab.videoHeight > 0 &&
-        (tab.videoWidth < 140 || tab.videoHeight < 140)
-    ) return false
-    // Audible videos always qualify; silent/no-audio-track real videos (screen recordings, muted demos)
-    // also qualify once accepted by BrowserState (substantial size or user-tapped) when no background audio is active.
-    return tab.videoAudible || dedicated || tab.videoPlaying || (tab.videoWidth >= 260 && tab.videoHeight >= 160)
+    val recentTouch = (android.os.SystemClock.uptimeMillis() - tab.lastUserTouchAt) <= 12_000L
+    return MediaHubStore.isRealPlayerVideo(
+        pageUrl = tab.url,
+        title = tab.title,
+        width = tab.videoWidth,
+        height = tab.videoHeight,
+        durSec = tab.videoDurationSec,
+        audible = tab.videoAudible,
+        recentTouch = recentTouch || tab.videoPlaying
+    )
 }
 
 private fun isUsefulPlayingAudio(s: BrowserState, tab: Tab): Boolean {
@@ -2488,6 +3003,7 @@ internal fun AddressPill(
     s: BrowserState,
     tab: Tab,
     onEditing: () -> Unit,
+    onOpenTabs: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val url = tab.url
@@ -2496,13 +3012,20 @@ internal fun AddressPill(
     val pageW = LocalConfiguration.current.screenWidthDp * density
     val scope = rememberCoroutineScope()
     val settle = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
+    val vSettle = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
     val velocity = remember { VelocityTracker() }
     var pillW by remember { mutableFloatStateOf(1f) }
     var dragPx by remember { mutableFloatStateOf(0f) }
+    var liftY by remember { mutableFloatStateOf(0f) }
     var dragging by remember { mutableStateOf(false) }
     var crossed by remember { mutableStateOf(false) }
     val modeTabCount = s.modeTabCount(tab.incognito)
     val canSwipe = s.swipeLinkTabSwitch && modeTabCount > 1
+    val canVerticalTabs = onOpenTabs != null && s.swipeLinkTabSwitch
+    val onOpenTabsNow by rememberUpdatedState(onOpenTabs)
+    // Bottom bar -> swipe UP (-1f) opens extended Tabs; Top bar -> swipe DOWN (+1f) opens extended Tabs.
+    val verticalSign = if (s.barTop) 1f else -1f
+    val maxLiftPx = (if (s.compactUi) 4.5f else 8f) * density
     val cardGapPx = 10f * density          // gap between link cards in the pill
     val pageGapPx = PageCardGap.value * density   // gap between page cards (matches PageCard)
 
@@ -2568,6 +3091,25 @@ internal fun AddressPill(
         }
     }
 
+    fun finishVerticalTabs(rawY: Float, vy: Float, allowCommit: Boolean) {
+        val prog = rawY * verticalSign
+        val commitDist = 24f * density
+        val flick = vy * verticalSign > 220f * density && prog > 10f * density
+        val commit = allowCommit && (prog >= commitDist || flick)
+        if (commit) {
+            Haptics.fire(view, Hx.WINDOW_OPEN)
+            onOpenTabsNow?.invoke()
+        }
+        val fromY = liftY
+        vSettle[0]?.cancel()
+        vSettle[0] = scope.launch {
+            animate(
+                fromY, 0f,
+                animationSpec = spring(dampingRatio = 0.74f, stiffness = 520f)
+            ) { y, _ -> liftY = y }
+        }
+    }
+
     // Only the sign matters for composition; the offset itself is read in draw lambdas.
     val dragSign by remember { derivedStateOf { if (dragPx > 0f) 1 else if (dragPx < 0f) -1 else 0 } }
     val neighbor = if (dragSign != 0)
@@ -2578,52 +3120,87 @@ internal fun AddressPill(
         modifier
             .height(40.dp)
             .onSizeChanged { pillW = it.width.toFloat().coerceAtLeast(1f) }
+            .graphicsLayer {
+                if (liftY != 0f) {
+                    translationY = liftY
+                    val frac = (abs(liftY) / maxLiftPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    val sc = 1f + 0.028f * frac
+                    scaleX = sc
+                    scaleY = sc
+                }
+            }
     ) {
         Box(
             Modifier
                 .fillMaxSize()
                 .clip(Capsule)
-                .pointerInput(canSwipe, modeTabCount, tab.incognito) {
-                    if (!canSwipe) return@pointerInput
-                    // Own gesture loop with a small slop (6dp instead of the default 8dp+)
-                    // so the card starts following the finger almost immediately.
-                    val slop = viewConfiguration.touchSlop * 1.15f
+                .pointerInput(canSwipe, canVerticalTabs, verticalSign, modeTabCount, tab.incognito, maxLiftPx) {
+                    if (!canSwipe && !canVerticalTabs) return@pointerInput
+                    val slop = viewConfiguration.touchSlop * 1.10f
+                    val longPressMs = viewConfiguration.longPressTimeoutMillis
+                    val vCommitDist = 24f * density
                     awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val downTime = down.uptimeMillis
                         velocity.resetTracking()
-                        velocity.addPosition(down.uptimeMillis, down.position)
-                        var started = false
+                        velocity.addPosition(downTime, down.position)
+                        // mode: 0 = undecided, 1 = horizontal tab switch, 2 = vertical open extended tabs
+                        var mode = 0
                         var accX = 0f
                         var accY = 0f
+                        var vArmed = false
                         while (true) {
-                            val event = awaitPointerEvent()
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
                             val ch = event.changes.firstOrNull { it.id == down.id }
                             if (ch == null) {
-                                if (started) finishDrag(0f, false)
+                                if (mode == 1) finishDrag(0f, false)
+                                else if (mode == 2) finishVerticalTabs(0f, 0f, false)
                                 return@awaitEachGesture
                             }
                             if (ch.changedToUpIgnoreConsumed()) {
-                                if (started) finishDrag(velocity.calculateVelocity().x, true)
+                                if (mode != 0) ch.consume()
+                                val vel = velocity.calculateVelocity()
+                                if (mode == 1) finishDrag(vel.x, true)
+                                else if (mode == 2) finishVerticalTabs(accY, vel.y, true)
                                 return@awaitEachGesture
                             }
                             velocity.addPosition(ch.uptimeMillis, ch.position)
                             val dx = ch.position.x - ch.previousPosition.x
                             val dy = ch.position.y - ch.previousPosition.y
-                            if (!started) {
+                            if (mode == 0) {
                                 if (ch.isConsumed) return@awaitEachGesture
+                                if (ch.uptimeMillis - downTime >= longPressMs) return@awaitEachGesture
                                 accX += dx
                                 accY += dy
-                                if (abs(accX) > slop && abs(accX) > abs(accY) * 1.2f) {
-                                    started = true
+                                if (canSwipe && abs(accX) > slop && abs(accX) > abs(accY) * 1.2f) {
+                                    mode = 1
                                     startDrag()
                                     dragBy(accX)
                                     ch.consume()
-                                } else if (abs(accY) > slop * 1.6f) {
+                                } else if (canVerticalTabs && accY * verticalSign > slop && abs(accY) > abs(accX) * 1.15f) {
+                                    mode = 2
+                                    vSettle[0]?.cancel()
+                                    Haptics.fire(view, Hx.PRESS)
+                                    val prog = (accY * verticalSign).coerceAtLeast(0f)
+                                    liftY = verticalSign * (maxLiftPx * (prog / (prog + 36f * density)))
+                                    vArmed = prog >= vCommitDist
+                                    if (vArmed) Haptics.fire(view, Hx.THRESHOLD)
+                                    ch.consume()
+                                } else if (abs(accY) > slop * 1.8f && accY * verticalSign <= 0f) {
                                     return@awaitEachGesture
                                 }
-                            } else {
+                            } else if (mode == 1) {
                                 ch.consume()
                                 dragBy(dx)
+                            } else {
+                                ch.consume()
+                                accY += dy
+                                val prog = (accY * verticalSign).coerceAtLeast(0f)
+                                liftY = verticalSign * (maxLiftPx * (prog / (prog + 36f * density)))
+                                val nowArmed = prog >= vCommitDist
+                                if (nowArmed && !vArmed) Haptics.fire(view, Hx.THRESHOLD)
+                                else if (!nowArmed && vArmed) Haptics.fire(view, Hx.TICK)
+                                vArmed = nowArmed
                             }
                         }
                     }
@@ -2636,7 +3213,10 @@ internal fun AddressPill(
                             onEditing()
                         },
                         onLongPress = {
-                            if (url.isNotBlank()) { performHold(view); s.copy(url) }
+                            if (url.isNotBlank()) {
+                                Haptics.fire(view, Hx.SUCCESS)
+                                s.copy(url, silentHaptic = true)
+                            }
                         }
                     )
                 },
@@ -2686,7 +3266,7 @@ private fun AddressDownloadFill(s: BrowserState) {
         }
     }
     if (dlProgress < 0f) return
-    val animP by animateFloatAsState(
+    val animPState = animateFloatAsState(
         targetValue = dlProgress,
         animationSpec = tween(durationMillis = 220),
         label = "addrDlFill"
@@ -2698,7 +3278,7 @@ private fun AddressDownloadFill(s: BrowserState) {
             .fillMaxSize()
             .clip(Capsule)
             .drawBehind {
-                val fw = (size.width * animP.coerceIn(0f, 1f)).coerceAtLeast(0f)
+                val fw = (size.width * animPState.value.coerceIn(0f, 1f)).coerceAtLeast(0f)
                 if (fw > 1f) {
                     drawRect(
                         brush = Brush.horizontalGradient(
@@ -2724,8 +3304,19 @@ private fun AddressDownloadFill(s: BrowserState) {
 @Composable
 private fun AddressPageProgressLine(tab: Tab, modifier: Modifier = Modifier) {
     val p = tab.progress.coerceIn(0f, 1f)
-    if (!tab.isHome && p < 0.999f) {
-        GlassProgressBar(p, modifier, height = 1.5.dp)
+    val active = !tab.isHome && p < 0.999f
+    val alphaState = animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = tween(durationMillis = if (active) 90 else 220),
+        label = "addrProgAlpha"
+    )
+    val visible by remember { derivedStateOf { alphaState.value > 0.01f } }
+    if (visible) {
+        GlassProgressBar(
+            progress = if (active) p else 1f,
+            modifier = modifier.graphicsLayer { alpha = alphaState.value.coerceIn(0f, 1f) },
+            height = 1.5.dp
+        )
     }
 }
 
@@ -2889,7 +3480,7 @@ private fun BrowserMenu(
                             icon = menuActionIcon(action),
                             label = actionLabel(s, tab, action),
                             subtitle = null,
-                            value = actionValue(s, action),
+                            value = actionValue(s, tab, action),
                             active = actionActive(s, tab, action),
                             accent = true,
                             onClick = { if (visible) performMenuAction(s, tab, action, dismiss, onPanel, onFind) }
@@ -2992,23 +3583,23 @@ private fun MenuRow(
 @Composable
 private fun actionLabel(s: BrowserState, tab: Tab, action: MenuAction): String = when (action) {
     MenuAction.BOOKMARK -> if (s.isBookmarked(tab.url, tab.incognito)) "Remove bookmark" else "Add bookmark"
-    MenuAction.DARKSITE -> if (s.darkOnFor(tab.url)) "Dark mode · on" else "Dark mode · off"
     MenuAction.TTS -> if (s.tts.active) "Stop reading" else "Read aloud"
     else -> action.label
 }
 
-private fun actionValue(s: BrowserState, action: MenuAction): String? = when (action) {
+private fun actionValue(s: BrowserState, tab: Tab, action: MenuAction): String? = when (action) {
     MenuAction.DOWNLOADS -> s.downloads.items.count { it.status == DlStatus.RUNNING }
         .takeIf { it > 0 }?.toString()
-    MenuAction.TABS -> s.modeTabCount(s.tabs.getOrNull(s.current)?.incognito == true).coerceAtLeast(1).toString()
-    MenuAction.DESKTOP -> if (s.desktopOnFor(s.tabs.getOrNull(s.current)?.url)) "On" else "Off"
+    MenuAction.TABS -> s.modeTabCount(tab.incognito).coerceAtLeast(1).toString()
+    MenuAction.DESKTOP -> if (s.desktopOnFor(tab.url, tab)) "On" else "Off"
+    MenuAction.DARKSITE -> if (s.darkOnFor(tab.url, tab)) "On" else "Off"
     MenuAction.SPLIT -> if (s.splitActive) "On" else null
     else -> null
 }
 
 private fun actionActive(s: BrowserState, tab: Tab, action: MenuAction): Boolean = when (action) {
-    MenuAction.DESKTOP -> s.desktopOnFor(tab.url)
-    MenuAction.DARKSITE -> s.darkOnFor(tab.url)
+    MenuAction.DESKTOP -> s.desktopOnFor(tab.url, tab)
+    MenuAction.DARKSITE -> s.darkOnFor(tab.url, tab)
     MenuAction.BOOKMARK -> s.isBookmarked(tab.url, tab.incognito)
     MenuAction.TTS -> s.tts.active
     MenuAction.SPLIT -> s.splitActive
@@ -3062,88 +3653,27 @@ private fun FindBar(
     onQuery: (String) -> Unit,
     onClose: () -> Unit
 ) {
-    val fbView = LocalView.current
-    androidx.compose.runtime.DisposableEffect(Unit) {
-        Haptics.fire(fbView, Hx.WINDOW_OPEN)
-        onDispose { Haptics.fire(fbView, Hx.WINDOW_CLOSE) }
-    }
+    @Suppress("UNUSED_EXPRESSION")
+    s
     GlassLiveWindowLease(active = true)
-    // Spring entrance: the find bar glass pill slides down from above.
-    val enter = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        enter.animateTo(1f, spring(dampingRatio = 0.80f, stiffness = 460f))
-    }
     Box(
         Modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(top = if (s.barTop) toolbarFootprint(s.toolbarRows, s.compactUi) + 16.dp else 6.dp, start = 12.dp, end = 12.dp)
-            .graphicsLayer {
-                alpha = enter.value.coerceIn(0f, 1f)
-                translationY = -16.dp.toPx() * (1f - enter.value)
-                val sc = 0.97f + 0.03f * enter.value
-                scaleX = sc; scaleY = sc
-                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
-            },
-        contentAlignment = Alignment.TopCenter
+            .fillMaxSize()
+            .comfortableNavOrImePadding()
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        contentAlignment = Alignment.BottomCenter
     ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .liquidWindowDrag(
-                    maxPullDp = 40.dp,
-                    dismissDir = LiquidDismissDir.UP,
-                    dismissThresholdDp = 54.dp,
-                    onDismiss = onClose
-                )
-                .liquidGlass(Capsule, 1.14f, reactive = false, blurProgress = { 1f })
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(AppleIcons.Search, null, tint = TextSecondary, modifier = Modifier.padding(start = 8.dp).size(17.dp))
-            BasicTextField(
-                value = query,
-                onValueChange = onQuery,
-                singleLine = true,
-                textStyle = TextStyle(color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
-                cursorBrush = SolidColor(LocalGlassStyle.current.accent),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { s.findNext(tab, true) }),
-                modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
-                decorationBox = { inner ->
-                    Box {
-                        if (query.isEmpty()) Text("Find in page", color = TextTertiary, fontSize = 14.5.sp)
-                        inner()
-                    }
-                }
-            )
-            if (tab.findTotal > 0) {
-                Box(
-                    Modifier
-                        .clip(Capsule)
-                        .background(LocalGlassStyle.current.accent.copy(alpha = 0.16f), Capsule)
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                ) {
-                    Text(
-                        "${tab.findCurrent}/${tab.findTotal}",
-                        color = LocalGlassStyle.current.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-            Spacer(Modifier.width(6.dp))
-            SafariButton(
-                SafariGlyph.Back, "Previous match",
-                { s.findNext(tab, false) }, size = 30.dp, glyphSize = 14.dp
-            )
-            SafariButton(
-                SafariGlyph.Forward, "Next match",
-                { s.findNext(tab, true) }, size = 30.dp, glyphSize = 14.dp
-            )
-            SafariButton(
-                SafariGlyph.Close, "Close find",
-                onClose, size = 30.dp, glyphSize = 14.dp
-            )
-        }
+        UnifiedFindBar(
+            query = query,
+            onQueryChange = onQuery,
+            current = tab.findCurrent,
+            total = tab.findTotal,
+            onPrev = { s.findNext(tab, false) },
+            onNext = { s.findNext(tab, true) },
+            onClose = onClose,
+            placeholder = "Find in page…",
+            swipeDownToDismiss = true
+        )
     }
 }
 
@@ -3169,6 +3699,129 @@ private val SEARCH_ENGINE_HOSTS: Set<String> by lazy {
 }
 
 /** Excludes search engines from Frequently Visited while still allowing web apps like docs.google.com or play.google.com. */
+private val STRIP_SUBDOMAINS = setOf("www", "m", "mobile", "touch", "amp", "old", "new", "web", "wap", "lite", "beta", "app")
+private val MULTI_PART_TLDS = setOf("co.in", "co.uk", "com.au", "com.br", "co.jp", "co.kr", "com.mx", "com.tr", "com.sg", "org.in", "org.uk", "ac.in", "ac.uk", "edu.in", "gov.in", "net.in")
+private val KEEP_PRODUCT_SUBDOMAINS = setOf(
+    "music.youtube.com", "studio.youtube.com",
+    "play.google.com", "mail.google.com", "docs.google.com", "drive.google.com",
+    "maps.google.com", "translate.google.com", "scholar.google.com", "photos.google.com",
+    "gemini.google.com", "classroom.google.com", "calendar.google.com",
+    "gist.github.com", "news.ycombinator.com"
+)
+private val BRAND_SITE_NAMES = mapOf(
+    "youtube.com" to "YouTube",
+    "youtu.be" to "YouTube",
+    "music.youtube.com" to "YT Music",
+    "studio.youtube.com" to "YT Studio",
+    "github.com" to "GitHub",
+    "gist.github.com" to "GitHub Gist",
+    "gitlab.com" to "GitLab",
+    "chatgpt.com" to "ChatGPT",
+    "openai.com" to "OpenAI",
+    "claude.ai" to "Claude",
+    "gemini.google.com" to "Gemini",
+    "play.google.com" to "Play Store",
+    "mail.google.com" to "Gmail",
+    "docs.google.com" to "Google Docs",
+    "drive.google.com" to "Google Drive",
+    "maps.google.com" to "Google Maps",
+    "translate.google.com" to "Translate",
+    "scholar.google.com" to "Scholar",
+    "photos.google.com" to "Photos",
+    "wikipedia.org" to "Wikipedia",
+    "reddit.com" to "Reddit",
+    "instagram.com" to "Instagram",
+    "facebook.com" to "Facebook",
+    "threads.net" to "Threads",
+    "threads.com" to "Threads",
+    "messenger.com" to "Messenger",
+    "whatsapp.com" to "WhatsApp",
+    "x.com" to "X",
+    "twitter.com" to "X",
+    "tiktok.com" to "TikTok",
+    "snapchat.com" to "Snapchat",
+    "linkedin.com" to "LinkedIn",
+    "discord.com" to "Discord",
+    "telegram.org" to "Telegram",
+    "spotify.com" to "Spotify",
+    "netflix.com" to "Netflix",
+    "primevideo.com" to "Prime Video",
+    "hotstar.com" to "Hotstar",
+    "jiocinema.com" to "JioCinema",
+    "twitch.tv" to "Twitch",
+    "vimeo.com" to "Vimeo",
+    "dailymotion.com" to "Dailymotion",
+    "stackoverflow.com" to "Stack Overflow",
+    "leetcode.com" to "LeetCode",
+    "codeforces.com" to "Codeforces",
+    "codechef.com" to "CodeChef",
+    "geeksforgeeks.org" to "GeeksforGeeks",
+    "hackerrank.com" to "HackerRank",
+    "flipkart.com" to "Flipkart",
+    "myntra.com" to "Myntra",
+    "zomato.com" to "Zomato",
+    "swiggy.com" to "Swiggy",
+    "quora.com" to "Quora",
+    "pinterest.com" to "Pinterest",
+    "imdb.com" to "IMDb",
+    "notion.so" to "Notion",
+    "figma.com" to "Figma",
+    "canva.com" to "Canva",
+    "pornhub.com" to "Pornhub",
+    "xvideos.com" to "XVideos",
+    "xhamster.com" to "xHamster",
+    "xnxx.com" to "XNXX",
+    "spankbang.com" to "SpankBang",
+    "eporner.com" to "Eporner",
+    "redtube.com" to "RedTube",
+    "youporn.com" to "YouPorn",
+    "news.ycombinator.com" to "Hacker News"
+)
+
+/** Normalizes hosts so `m.youtube.com`, `www.youtube.com`, `en.m.wikipedia.org`, `in.pornhub.com` merge cleanly! */
+internal fun canonicalFrequentHost(rawHost: String): String {
+    var h = rawHost.trim().lowercase(java.util.Locale.US).substringBefore(':').trim('.')
+    if (h.isEmpty()) return ""
+    if (h.startsWith("www.")) h = h.removePrefix("www.")
+    if (h in KEEP_PRODUCT_SUBDOMAINS) return h
+    val parts = h.split('.').toMutableList()
+    // Strip leading mobile/www/2-letter-region prefixes while keeping at least the registrable domain
+    while (parts.size > 2) {
+        val lastTwo = "${parts[parts.size - 2]}.${parts[parts.size - 1]}"
+        val minParts = if (lastTwo in MULTI_PART_TLDS) 3 else 2
+        if (parts.size <= minParts) break
+        val first = parts[0]
+        val isRegionOrLang = first.length == 2 && first.all { it in 'a'..'z' }
+        val isIndexedMirror = (first.startsWith("www") && first.drop(3).all { it.isDigit() })
+        if (first in STRIP_SUBDOMAINS || isRegionOrLang || isIndexedMirror) {
+            parts.removeAt(0)
+        } else {
+            break
+        }
+    }
+    return parts.joinToString(".")
+}
+
+/** Returns a crisp human-readable brand or registrable domain name (never "M", "En", or "Mobile"!). */
+internal fun friendlySiteName(rawHost: String): String {
+    val h = canonicalFrequentHost(rawHost)
+    if (h.isEmpty()) return rawHost
+    BRAND_SITE_NAMES[h]?.let { return it }
+    if (h.startsWith("amazon.")) return "Amazon"
+    if (h.startsWith("xhamster") && h.contains('.')) return "xHamster"
+    if (h.startsWith("xvideos") && h.contains('.')) return "XVideos"
+    if (h.startsWith("xnxx") && h.contains('.')) return "XNXX"
+    val parts = h.split('.')
+    val core = when {
+        parts.size >= 3 && "${parts[parts.size - 2]}.${parts[parts.size - 1]}" in MULTI_PART_TLDS ->
+            parts[parts.size - 3]
+        parts.size >= 2 -> parts[parts.size - 2]
+        else -> parts.firstOrNull().orEmpty()
+    }
+    if (core.isBlank()) return h
+    return core.replaceFirstChar { it.uppercaseChar() }
+}
+
 private fun isSearchEngineFrequentHost(host: String): Boolean {
     val h = host.lowercase().removePrefix("www.").removePrefix("m.").trim('.')
     if (h.isEmpty()) return true
@@ -3424,7 +4077,7 @@ private fun HomePage(
     val primaryInk = if (hasWallpaper) Color.White else TextPrimary
     val secondaryInk = if (hasWallpaper) Color.White.copy(alpha = 0.78f) else TextSecondary
 
-    val frequentSites by remember(isPriv, isWideScreen) {
+    val frequentSites by remember(isPriv) {
         derivedStateOf {
             if (isPriv || !s.showHomeFrequent || s.history.isEmpty()) emptyList()
             else {
@@ -3435,7 +4088,7 @@ private fun HomePage(
                     if (entry.time < weekCutoffMs) continue
                     val u = entry.url
                     if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) continue
-                    val h = hostOf(u).lowercase().removePrefix("www.")
+                    val h = canonicalFrequentHost(hostOf(u))
                     if (h.isBlank() || isSearchEngineFrequentHost(h)) continue
                     counts[h] = (counts[h] ?: 0) + 1
                     val prev = latestByHost[h]
@@ -3447,7 +4100,7 @@ private fun HomePage(
                         compareByDescending<Map.Entry<String, Int>> { it.value }
                             .thenByDescending { latestByHost[it.key]?.time ?: 0L }
                     )
-                    .take(if (isWideScreen) 6 else 4)
+                    .take(8)
                     .mapNotNull { (h, cnt) ->
                         val latest = latestByHost[h] ?: return@mapNotNull null
                         FrequentSite(
@@ -3475,18 +4128,14 @@ private fun HomePage(
         (!isPriv && s.showHomeFrequent && frequentSites.isNotEmpty()) ||
         (!isPriv && s.showRecent && s.history.isNotEmpty())
 
-    LaunchedEffect(activeBookmarks.toList(), s.showHomeSites, hasAnyStartItem) {
+    LaunchedEffect(activeBookmarks.toList(), s.showHomeSites) {
         val liveUrls = activeBookmarks.map { it.url }.toHashSet()
         bmSlotRects.keys.retainAll(liveUrls)
         if (!s.showHomeSites) bmSlotRects.clear()
-        if (jiggleMode && !hasAnyStartItem) {
-            jiggleMode = false
-            draggingUrl = null
-        }
     }
     LaunchedEffect(s.showHomeSites, s.showHomeFrequent, s.showRecent, frequentSites, s.history.size, isPriv, jiggleMode) {
         val validNonEmpty = HashSet<String>()
-        if (s.showHomeSites && !jiggleMode) validNonEmpty.add("add_tile")
+        if (s.showHomeSites && !jiggleMode) { validNonEmpty.add("add_tile"); validNonEmpty.add("bm_dock") }
         if (!isPriv && s.showHomeFrequent) {
             frequentSites.forEach { validNonEmpty.add("freq_${it.host}") }
         }
@@ -3496,10 +4145,17 @@ private fun HomePage(
 
     var editBookmarkTarget by remember(tab.id) { mutableStateOf<Bookmark?>(null) }
     var addingBookmark by remember(tab.id) { mutableStateOf(false) }
-    var holdFrequent by remember(tab.id) { mutableStateOf<FrequentSite?>(null) }
-    var holdHistory by remember(tab.id) { mutableStateOf<HistoryEntry?>(null) }
+    var copiedItemKey by remember(tab.id) { mutableStateOf<String?>(null) }
+    var copiedSeq by remember(tab.id) { mutableIntStateOf(0) }
+    LaunchedEffect(copiedItemKey, copiedSeq) {
+        if (copiedItemKey != null) {
+            delay(1_150L)
+            copiedItemKey = null
+        }
+    }
     var bmShowAll by remember(tab.id, isPriv) { mutableStateOf(false) }
     var rcShowAll by remember(tab.id, isPriv) { mutableStateOf(false) }
+    var bmDockHeightPx by remember { mutableIntStateOf(0) }
 
     // Shared iOS-style jiggle wave — allocated ONLY while rearranging so normal browsing has 0 animation cost!
     val jiggleWave = if (jiggleMode && !PerfTier.low) {
@@ -3514,12 +4170,11 @@ private fun HomePage(
         )
     } else null
 
-    BackHandler(enabled = jiggleMode || editBookmarkTarget != null || addingBookmark || holdFrequent != null || holdHistory != null) {
+    BackHandler(enabled = jiggleMode || bmShowAll || editBookmarkTarget != null || addingBookmark) {
         when {
             editBookmarkTarget != null -> editBookmarkTarget = null
             addingBookmark -> addingBookmark = false
-            holdFrequent != null -> holdFrequent = null
-            holdHistory != null -> holdHistory = null
+            bmShowAll -> bmShowAll = false
             jiggleMode -> { jiggleMode = false; draggingUrl = null }
         }
     }
@@ -3528,8 +4183,8 @@ private fun HomePage(
         Modifier
             .fillMaxSize()
             .onGloballyPositioned { homeRootOrigin = it.positionInRoot() }
-            .pointerInput(tab.id, isPriv, hasAnyStartItem, jiggleMode) {
-                // Tap & hold on any empty space on Home Screen -> starts iOS-style shake & customize mode!
+            .pointerInput(tab.id, isPriv, jiggleMode) {
+                // Press & hold blank space on Start Page -> iOS-style shake & customize mode with top Wallpaper option!
                 detectTapGestures(
                     onTap = {
                         if (jiggleMode) {
@@ -3539,8 +4194,8 @@ private fun HomePage(
                         }
                     },
                     onLongPress = { localOffset ->
-                        if (jiggleMode || !hasAnyStartItem) return@detectTapGestures
-                        if (editBookmarkTarget != null || addingBookmark || holdFrequent != null || holdHistory != null) return@detectTapGestures
+                        if (jiggleMode || s.wallpaperEditorOpen) return@detectTapGestures
+                        if (editBookmarkTarget != null || addingBookmark || bmShowAll || rcShowAll) return@detectTapGestures
                         val pressRoot = homeRootOrigin + localOffset
                         val onBookmarkTile = bmSlotRects.values.any { r ->
                             pressRoot.x in r.left..r.right && pressRoot.y in r.top..r.bottom
@@ -3558,6 +4213,276 @@ private fun HomePage(
         contentAlignment = Alignment.TopCenter
     ) {
         StartWallpaperBackground()
+        val bottomBarClearance = when {
+            s.barTop -> 18.dp
+            s.toolbarRows == 1 -> toolbarFootprint(1, s.compactUi) + 26.dp
+            else -> toolbarFootprint(0, s.compactUi) + 26.dp
+        }
+        val useFloatingBmDock = s.showHomeSites && !jiggleMode && !s.barTop
+        val bmDockHeightDp = if (bmDockHeightPx > 0) with(LocalDensity.current) { bmDockHeightPx.toDp() } else 168.dp
+        val scrollBottomPad = if (useFloatingBmDock) bottomBarClearance + bmDockHeightDp + 16.dp
+            else when {
+                s.barTop -> 32.dp
+                s.toolbarRows == 1 -> 158.dp
+                else -> 108.dp
+            }
+        val allBm = activeBookmarks.toList()
+        val pagedBmEntries: List<Bookmark?> = allBm + listOf(null)
+        val bmPages: List<List<Bookmark?>> = remember(allBm, bmCols) {
+            pagedBmEntries.chunked(bmCols)
+        }
+        val squircle = RoundedCornerShape(17.dp)
+        val tileIconSize = if (compact) 52.dp else 56.dp
+        val latestBookmarks by rememberUpdatedState(allBm)
+        val deleteBadgeHitPx = with(LocalDensity.current) { 26.dp.toPx() }
+        val bmScope = rememberCoroutineScope()
+
+        @Composable
+        fun BookmarkTileCell(
+            bm: Bookmark?,
+            flatIdx: Int,
+            trackBounds: Boolean,
+            inSheet: Boolean,
+            rowScope: androidx.compose.foundation.layout.RowScope
+        ) {
+            val labelInk = if (inSheet || useFloatingBmDock) TextPrimary else primaryInk
+            val addInk = if (inSheet || useFloatingBmDock) TextSecondary else secondaryInk
+            with(rowScope) {
+                if (bm != null) {
+                    val label = bm.title.ifBlank { hostOf(bm.url).removePrefix("www.") }
+                    val isBeingDragged = draggingUrl == bm.url
+                    val phaseDir = if (flatIdx % 2 == 0) 1f else -1f
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .onGloballyPositioned { c ->
+                                if (trackBounds && c.isAttached) {
+                                    val p = c.positionInRoot()
+                                    bmSlotRects[bm.url] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                                }
+                            }
+                            .graphicsLayer {
+                                if (isBeingDragged) {
+                                    alpha = 0.20f
+                                    scaleX = 0.92f
+                                    scaleY = 0.92f
+                                } else if (jiggleMode) {
+                                    val w = jiggleWave?.value ?: 0f
+                                    rotationZ = w * phaseDir * (2.35f + (flatIdx % 3) * 0.25f)
+                                    translationY = -abs(w) * 1.1.dp.toPx()
+                                }
+                            }
+                    ) {
+                        if (jiggleMode) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(Modifier.size(tileIconSize + 6.dp), contentAlignment = Alignment.Center) {
+                                    Box(
+                                        Modifier
+                                            .size(tileIconSize)
+                                            .border(1.0.dp, style.accent.copy(alpha = 0.50f), RoundedCornerShape(tileIconSize * 0.26f)),
+                                        contentAlignment = Alignment.Center
+                                    ) { SiteBadge(hostOf(bm.url), tileIconSize, label) }
+                                    if (!isBeingDragged) {
+                                        JiggleMinusBadge(
+                                            contentDesc = "Remove bookmark",
+                                            onClick = {
+                                                bmSlotRects.remove(bm.url)
+                                                s.removeBookmark(bm, isPriv)
+                                                s.notify("Bookmark removed")
+                                            },
+                                            modifier = Modifier.align(Alignment.TopEnd)
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(5.dp))
+                                Text(
+                                    label, color = primaryInk, fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else {
+                            GlowPress(
+                                onClick = {
+                                    if (inSheet) bmShowAll = false
+                                    s.load(tab, bm.url)
+                                },
+                                onLongClick = { editBookmarkTarget = bm },
+                                shape = TileShape,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    SiteBadge(hostOf(bm.url), tileIconSize, label)
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        label, color = labelInk, fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    GlowPress(
+                        onClick = { addingBookmark = true },
+                        shape = TileShape,
+                        modifier = Modifier
+                            .weight(1f)
+                            .onGloballyPositioned { c ->
+                                if (trackBounds && c.isAttached) {
+                                    val p = c.positionInRoot()
+                                    nonEmptyRects["add_tile"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                                }
+                            }
+                    ) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(tileIconSize)
+                                    .groupedSurface(squircle, reactive = false),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(AppleIcons.Add, "Add bookmark", tint = style.accent, modifier = Modifier.size(23.dp))
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                "Add", color = addInk, fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        @Composable
+        fun OneHandBookmarksCard(floating: Boolean, modifier: Modifier = Modifier) {
+            val dockShape = CardShape
+            val cardSurfaceMod = if (floating) {
+                Modifier.liquidGlass(dockShape, 1.18f, 0.04f, reactive = false, blurProgress = { 1f })
+            } else {
+                Modifier.groupedSurface(dockShape, reactive = false)
+            }
+            val pagerState = rememberPagerState(initialPage = 0, pageCount = { bmPages.size.coerceAtLeast(1) })
+            var lastPageIdx by remember { mutableIntStateOf(0) }
+            LaunchedEffect(pagerState.currentPage) {
+                val curP = pagerState.currentPage
+                if (curP != lastPageIdx) {
+                    lastPageIdx = curP
+                    Haptics.fire(homeView, Hx.TICK)
+                }
+            }
+            LaunchedEffect(pagerState.settledPage) {
+                bmSlotRects.clear()
+                nonEmptyRects.remove("add_tile")
+            }
+            Column(
+                modifier
+                    .fillMaxWidth()
+                    .then(cardSurfaceMod)
+                    .pointerInput(allBm.size) {
+                        var dragY = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { dragY = 0f },
+                            onVerticalDrag = { _, dragAmount -> dragY += dragAmount },
+                            onDragEnd = {
+                                if (dragY < -28.dp.toPx() && allBm.isNotEmpty()) {
+                                    Haptics.fire(homeView, Hx.WINDOW_OPEN)
+                                    bmShowAll = true
+                                }
+                                dragY = 0f
+                            }
+                        )
+                    }
+                    .padding(start = 14.dp, end = 14.dp, top = 11.dp, bottom = if (bmPages.size > 1) 10.dp else 12.dp)
+            ) {
+                AurexSectionHeader(
+                    title = if (isPriv) "Private bookmarks" else "Bookmarks",
+                    compact = true,
+                    actionLabel = if (allBm.isNotEmpty()) "Show all" else "Manage",
+                    actionChevron = true,
+                    onAction = {
+                        if (allBm.isNotEmpty()) bmShowAll = true
+                        else onPanel(Panel.Bookmarks)
+                    },
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                HorizontalPager(
+                    state = pagerState,
+                    pageSpacing = 10.dp,
+                    beyondViewportPageCount = 1,
+                    verticalAlignment = Alignment.Top,
+                    modifier = Modifier.fillMaxWidth()
+                ) { pageIdx ->
+                    val row = bmPages.getOrNull(pageIdx).orEmpty()
+                    val isActivePage = pageIdx == pagerState.currentPage
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        row.forEachIndexed { colIdx, bm ->
+                            BookmarkTileCell(
+                                bm = bm,
+                                flatIdx = pageIdx * bmCols + colIdx,
+                                trackBounds = isActivePage,
+                                inSheet = false,
+                                rowScope = this
+                            )
+                        }
+                        repeat(bmCols - row.size) { Spacer(Modifier.weight(1f)) }
+                    }
+                }
+                if (bmPages.size > 1) {
+                    Spacer(Modifier.height(8.dp))
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val activeDot = pagerState.currentPage.coerceIn(0, (bmPages.size - 1).coerceAtLeast(0))
+                            for (dotIdx in bmPages.indices) {
+                                val isCurrentDot = dotIdx == activeDot
+                                val dotW by animateDpAsState(
+                                    targetValue = if (isCurrentDot) 18.dp else 5.5.dp,
+                                    animationSpec = if (PerfTier.low) tween(90) else spring(dampingRatio = 0.72f, stiffness = 520f),
+                                    label = "bmDockDotW"
+                                )
+                                Box(
+                                    Modifier
+                                        .height(5.5.dp)
+                                        .width(dotW)
+                                        .clip(Capsule)
+                                        .background(
+                                            if (isCurrentDot) style.accent else TextPrimary.copy(alpha = 0.24f),
+                                            Capsule
+                                        )
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null
+                                        ) {
+                                            if (dotIdx != pagerState.currentPage) {
+                                                Haptics.fire(homeView, Hx.TICK)
+                                                bmScope.launch { pagerState.animateScrollToPage(dotIdx) }
+                                            }
+                                        }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        RegisterScrollStateForScrollCapture(scroll)
         Column(
             Modifier
                 .widthIn(max = 680.dp)
@@ -3579,38 +4504,56 @@ private fun HomePage(
                 .padding(horizontal = 18.dp)
                 .padding(
                     top = if (s.barTop) toolbarFootprint(s.toolbarRows, s.compactUi) + 18.dp else 14.dp,
-                    bottom = when {
-                        s.barTop -> 32.dp
-                        s.toolbarRows == 1 -> 158.dp
-                        else -> 108.dp
-                    }
+                    bottom = scrollBottomPad
                 )
         ) {
             if (jiggleMode) {
-                Row(
-                    Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                Column(
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        "Tap − to remove · drag bookmarks to reorder",
-                        color = secondaryInk,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        Modifier
-                            .clip(Capsule)
-                            .background(style.accent, Capsule)
-                            .clickableHaptic(kind = Hx.TOGGLE_ON) {
-                                jiggleMode = false
-                                draggingUrl = null
-                            }
-                            .padding(horizontal = 13.dp, vertical = 5.dp)
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text("Done", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            Modifier
+                                .liquidGlass(Capsule, 1.08f, 0.03f, reactive = false)
+                                .clickableHaptic(kind = Hx.WINDOW_OPEN) {
+                                    jiggleMode = false
+                                    draggingUrl = null
+                                    s.wallpaperEditorOpen = true
+                                }
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(AppleIcons.Image, null, tint = style.accent, modifier = Modifier.size(16.dp))
+                            Text("Wallpaper", color = primaryInk, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Box(
+                            Modifier
+                                .clip(Capsule)
+                                .background(style.accent, Capsule)
+                                .clickableHaptic(kind = Hx.TOGGLE_ON) {
+                                    jiggleMode = false
+                                    draggingUrl = null
+                                }
+                                .padding(horizontal = 15.dp, vertical = 7.dp)
+                        ) {
+                            Text("Done", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (hasAnyStartItem) {
+                        Text(
+                            "Tap − to remove · drag bookmarks to reorder",
+                            color = secondaryInk,
+                            fontSize = 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 2.dp)
+                        )
                     }
                 }
             } else if (isPriv) {
@@ -3655,66 +4598,372 @@ private fun HomePage(
                 )
             }
 
-            // ── Unified Customizable Bookmarks Grid (4-up squircles + See All + Hold Empty Space to Shake & Rearrange!) ──
-            if (s.showHomeSites) {
-                val bmLimit = if (isWideScreen) 12 else 8
-                val allBm = activeBookmarks.toList()
-                val showBmToggle = !jiggleMode && allBm.size > bmLimit
-                val visibleBm = if (jiggleMode || bmShowAll || allBm.size <= bmLimit) allBm else allBm.take(bmLimit)
-                Spacer(Modifier.height(if (s.showHomeDate || s.showHomeClock) 16.dp else 6.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (isPriv) "Private bookmarks" else "Bookmarks",
-                        color = primaryInk,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.25).sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (jiggleMode) {
+            // ── Frequently Visited (Unified 4×2 Frosted Glass Card · Max 8 Sites · Clean Icons & Labels · Hold to Copy) ──
+            if (!isPriv && s.showHomeFrequent && frequentSites.isNotEmpty()) {
+                val freqCols = 4
+                val freqTileShape = RoundedCornerShape(14.dp)
+                val freqIconSize = if (compact) 42.dp else 46.dp
+                Spacer(Modifier.height(16.dp))
+                AurexSectionHeader(
+                    title = "Frequently visited",
+                    titleColor = primaryInk,
+                    trailing = if (jiggleMode) ({
                         JiggleMinusBadge(
-                            contentDesc = "Hide Bookmarks",
+                            contentDesc = "Hide Frequently visited",
                             onClick = {
-                                s.showHomeSites = false
+                                s.showHomeFrequent = false
                                 s.save()
-                                s.notify("Bookmarks hidden · Re-enable in Settings → Appearance")
+                                s.notify("Frequently visited hidden · Re-enable in Settings → Appearance")
                             }
                         )
-                    } else {
-                        if (showBmToggle) {
-                            Text(
-                                if (bmShowAll) "Show Less" else "See All",
-                                color = style.accent, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                                modifier = Modifier.clip(Capsule).clickableHaptic(kind = Hx.TICK) {
-                                    bmShowAll = !bmShowAll
-                                }.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        } else {
-                            Text(
-                                "Manage",
-                                color = style.accent, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                                modifier = Modifier.clip(Capsule).clickableHaptic {
-                                    onPanel(Panel.Bookmarks)
-                                }.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-                }
-
+                    }) else null
+                )
                 Spacer(Modifier.height(10.dp))
-
-                val squircle = RoundedCornerShape(17.dp)
-                val gridEntries: List<Bookmark?> = if (jiggleMode) visibleBm else (visibleBm + listOf(null))
-                val latestBookmarks by rememberUpdatedState(allBm)
-                val deleteBadgeHitPx = with(LocalDensity.current) { 26.dp.toPx() }
-
-                // Grid-owned pointerInput while shaking so dragging across rows NEVER disposes or cancels the gesture!
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .onGloballyPositioned { bmGridOrigin = it.positionInRoot() }
-                        .then(
-                            if (jiggleMode) Modifier.pointerInput(isPriv, tab.id) {
+                        .groupedSurface(CardShape, reactive = false)
+                        .padding(horizontal = 10.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    frequentSites.take(8).chunked(freqCols).forEachIndexed { fRowIdx, row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            row.forEachIndexed { fColIdx, site ->
+                                key(site.host) {
+                                    val cleanLabel = friendlySiteName(site.host)
+                                    val fPhase = if ((fRowIdx * freqCols + fColIdx) % 2 == 0) 1f else -1f
+                                    val copyKey = "freq_${site.host}"
+                                    val isCopied = copiedItemKey == copyKey
+                                    val copyPop = remember { Animatable(1f) }
+                                    val copyFlash = remember { Animatable(0f) }
+                                    LaunchedEffect(isCopied, copiedSeq) {
+                                        if (isCopied) {
+                                            if (!PerfTier.low) {
+                                                copyPop.snapTo(1.06f)
+                                                copyFlash.snapTo(1f)
+                                                launch { copyPop.animateTo(1f, spring(dampingRatio = 0.50f, stiffness = 460f)) }
+                                                launch { copyFlash.animateTo(0f, tween(760, easing = FastOutSlowInEasing)) }
+                                            } else {
+                                                copyFlash.snapTo(0.85f)
+                                                copyFlash.animateTo(0f, tween(280))
+                                            }
+                                        } else {
+                                            copyPop.snapTo(1f)
+                                            copyFlash.snapTo(0f)
+                                        }
+                                    }
+                                    val flashA = copyFlash.value
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .onGloballyPositioned { c ->
+                                                if (c.isAttached) {
+                                                    val p = c.positionInRoot()
+                                                    nonEmptyRects["freq_${site.host}"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                                                }
+                                            }
+                                            .graphicsLayer {
+                                                val sc = copyPop.value
+                                                if (sc != 1f) { scaleX = sc; scaleY = sc }
+                                                if (jiggleMode) {
+                                                    val w = jiggleWave?.value ?: 0f
+                                                    rotationZ = w * fPhase * 2.1f
+                                                }
+                                            }
+                                    ) {
+                                        GlowPress(
+                                            onClick = { if (!jiggleMode) s.load(tab, site.url) },
+                                            onLongClick = if (jiggleMode) null else ({
+                                                s.copy(site.url, silentHaptic = true)
+                                                copiedItemKey = copyKey
+                                                copiedSeq++
+                                            }),
+                                            longPressHaptic = Hx.SUCCESS,
+                                            shape = freqTileShape,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .then(
+                                                    if (flashA > 0.01f) Modifier
+                                                        .background(style.accent.copy(alpha = 0.20f * flashA), freqTileShape)
+                                                        .border(1.0.dp, style.accent.copy(alpha = 0.65f * flashA), freqTileShape)
+                                                    else Modifier
+                                                )
+                                        ) {
+                                            Column(
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally
+                                            ) {
+                                                SiteBadge(site.host, freqIconSize, cleanLabel)
+                                                Spacer(Modifier.height(6.dp))
+                                                AnimatedContent(
+                                                    targetState = isCopied,
+                                                    transitionSpec = {
+                                                        (fadeIn(tween(150)) + scaleIn(initialScale = 0.90f, animationSpec = tween(150))) togetherWith
+                                                            fadeOut(tween(120))
+                                                    },
+                                                    label = "freqCopyLbl"
+                                                ) { copied ->
+                                                    if (copied) {
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                                        ) {
+                                                            Icon(AppleIcons.Check, null, tint = style.accent, modifier = Modifier.size(11.dp))
+                                                            Text(
+                                                                "Copied",
+                                                                color = style.accent,
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                maxLines = 1
+                                                            )
+                                                        }
+                                                    } else {
+                                                        Text(
+                                                            cleanLabel,
+                                                            color = TextPrimary,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            textAlign = TextAlign.Center
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (jiggleMode) {
+                                            JiggleMinusBadge(
+                                                contentDesc = "Remove site",
+                                                onClick = {
+                                                    s.deleteHistoryForHost(site.host)
+                                                    s.notify("Removed $cleanLabel")
+                                                },
+                                                modifier = Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            repeat(freqCols - row.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                }
+            }
+
+
+            // ── Recently Visited (Daybreak Grouped Frosted Glass List · See All · Swipe to Delete / Share · Hold to Copy Link) ──
+            if (!isPriv && s.showRecent && s.history.isNotEmpty()) {
+                val rcAllItems = s.history.take(12)
+                val defaultRcLimit = if (useFloatingBmDock && s.showHomeFrequent && frequentSites.isNotEmpty()) 2 else 4
+                val rcShown = if (rcShowAll) rcAllItems else rcAllItems.take(defaultRcLimit)
+                Spacer(Modifier.height(18.dp))
+                AurexSectionHeader(
+                    title = "Recently visited",
+                    titleColor = primaryInk,
+                    actionLabel = when {
+                        jiggleMode -> null
+                        rcAllItems.size > defaultRcLimit -> if (rcShowAll) "Show less" else "Show all"
+                        else -> "History"
+                    },
+                    actionChevron = !rcShowAll,
+                    onAction = when {
+                        jiggleMode -> null
+                        rcAllItems.size > defaultRcLimit -> ({ rcShowAll = !rcShowAll })
+                        else -> ({ onPanel(Panel.History) })
+                    },
+                    trailing = if (jiggleMode) ({
+                        JiggleMinusBadge(
+                            contentDesc = "Hide Recently visited",
+                            onClick = {
+                                s.showRecent = false
+                                s.save()
+                                s.notify("Recently visited hidden · Re-enable in Settings → Appearance")
+                            }
+                        )
+                    }) else null
+                )
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .onGloballyPositioned { c ->
+                            if (c.isAttached) {
+                                val p = c.positionInRoot()
+                                nonEmptyRects["recent_strip"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                            }
+                        },
+                    verticalArrangement = Arrangement.spacedBy(VerticalCardGap)
+                ) {
+                    rcShown.forEach { h ->
+                        key(h.id) {
+                            val hHost = hostOf(h.url).removePrefix("www.")
+                            val hTitle = h.title.ifBlank { hHost }
+                            val rowShape = VerticalCardShape
+                            val copyKey = "rec_${h.id}"
+                            val isCopied = copiedItemKey == copyKey
+                            val copyPop = remember { Animatable(1f) }
+                            val copyFlash = remember { Animatable(0f) }
+                            LaunchedEffect(isCopied, copiedSeq) {
+                                if (isCopied) {
+                                    if (!PerfTier.low) {
+                                        copyPop.snapTo(1.024f)
+                                        copyFlash.snapTo(1f)
+                                        launch { copyPop.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = 480f)) }
+                                        launch { copyFlash.animateTo(0f, tween(760, easing = FastOutSlowInEasing)) }
+                                    } else {
+                                        copyFlash.snapTo(0.85f)
+                                        copyFlash.animateTo(0f, tween(280))
+                                    }
+                                } else {
+                                    copyPop.snapTo(1f)
+                                    copyFlash.snapTo(0f)
+                                }
+                            }
+                            SwipeActionRow(
+                                enabled = (s.swipeDlRightDelete || s.swipeDlLeftShare) && !jiggleMode,
+                                deleteOn = s.swipeDlRightDelete,
+                                shareOn = s.swipeDlLeftShare,
+                                canShare = h.url.isNotBlank(),
+                                onDelete = {
+                                    s.deleteHistory(h)
+                                    s.notify("Removed from history")
+                                },
+                                onShare = { s.share(h.url) },
+                                onShareBlocked = {},
+                                cornerDp = VerticalCardRadius,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .graphicsLayer {
+                                        val sc = copyPop.value
+                                        if (sc != 1f) { scaleX = sc; scaleY = sc }
+                                    }
+                            ) {
+                                val flashA = copyFlash.value
+                                GlowPress(
+                                    onClick = { if (!jiggleMode) s.load(tab, h.url) },
+                                    onLongClick = if (jiggleMode) null else ({
+                                        s.copy(h.url, silentHaptic = true)
+                                        copiedItemKey = copyKey
+                                        copiedSeq++
+                                    }),
+                                    longPressHaptic = Hx.SUCCESS,
+                                    shape = rowShape,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .groupedSurface(rowShape, reactive = false)
+                                        .then(
+                                            if (flashA > 0.01f) Modifier
+                                                .background(style.accent.copy(alpha = 0.22f * flashA), rowShape)
+                                                .border(1.2.dp, style.accent.copy(alpha = 0.72f * flashA), rowShape)
+                                            else Modifier
+                                        )
+                                ) {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        SiteBadge(hHost, 38.dp, hTitle)
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                hTitle,
+                                                color = TextPrimary,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                hHost,
+                                                color = TextSecondary,
+                                                fontSize = 12.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        if (jiggleMode) {
+                                            JiggleMinusBadge(
+                                                contentDesc = "Remove history item",
+                                                onClick = {
+                                                    s.deleteHistory(h)
+                                                    s.notify("Removed from history")
+                                                }
+                                            )
+                                        } else {
+                                            AnimatedContent(
+                                                targetState = isCopied,
+                                                transitionSpec = {
+                                                    (fadeIn(tween(150)) + scaleIn(initialScale = 0.88f, animationSpec = tween(150))) togetherWith
+                                                        fadeOut(tween(120))
+                                                },
+                                                label = "recCopyPill"
+                                            ) { copied ->
+                                                if (copied) {
+                                                    Row(
+                                                        Modifier
+                                                            .clip(Capsule)
+                                                            .background(style.accent.copy(alpha = 0.18f), Capsule)
+                                                            .border(0.75.dp, style.accent.copy(alpha = 0.55f), Capsule)
+                                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                                    ) {
+                                                        Icon(AppleIcons.Check, null, tint = style.accent, modifier = Modifier.size(12.dp))
+                                                        Text(
+                                                            "Copied",
+                                                            color = style.accent,
+                                                            fontSize = 11.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                } else {
+                                                    Text(
+                                                        timeAgo(h.time),
+                                                        color = TextTertiary,
+                                                        fontSize = 12.sp,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Bookmarks (inline ONLY in Shake/Customize mode or Top-Bar mode; Bottom-Bar mode anchors dock at bottom thumb zone!) ──
+            if (s.showHomeSites && (jiggleMode || s.barTop)) {
+                Spacer(Modifier.height(18.dp))
+                if (jiggleMode) {
+                    AurexSectionHeader(
+                        title = if (isPriv) "Private bookmarks" else "Bookmarks",
+                        titleColor = primaryInk,
+                        trailing = {
+                            JiggleMinusBadge(
+                                contentDesc = "Hide Bookmarks",
+                                onClick = {
+                                    s.showHomeSites = false
+                                    s.save()
+                                    s.notify("Bookmarks hidden · Re-enable in Settings → Appearance")
+                                }
+                            )
+                        }
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .onGloballyPositioned { bmGridOrigin = it.positionInRoot() }
+                            .pointerInput(isPriv, tab.id) {
                                 val slop = viewConfiguration.touchSlop * 0.55f
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -3733,11 +4982,9 @@ private fun HomePage(
                                     if (downRoot.x >= startRect.right - deleteBadgeHitPx && downRoot.y <= startRect.top + deleteBadgeHitPx) {
                                         return@awaitEachGesture
                                     }
-
                                     var dragging = false
                                     var lastSwapAt = 0L
                                     val startCenter = startRect.center
-
                                     while (true) {
                                         val ev = awaitPointerEvent()
                                         val ch = ev.changes.firstOrNull { it.id == down.id }
@@ -3792,408 +5039,26 @@ private fun HomePage(
                                         }
                                     }
                                 }
-                            } else Modifier
-                        )
-                ) {
-                    val tileIconSize = if (compact) 52.dp else 58.dp
-                    gridEntries.chunked(bmCols).forEachIndexed { rowIdx, row ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            row.forEachIndexed { colIdx, bm ->
-                                if (bm != null) {
-                                    val flatIdx = rowIdx * bmCols + colIdx
-                                    val label = bm.title.ifBlank { hostOf(bm.url).removePrefix("www.") }
-                                    val isBeingDragged = draggingUrl == bm.url
-                                    val phaseDir = if (flatIdx % 2 == 0) 1f else -1f
-                                    Box(
-                                        Modifier
-                                            .weight(1f)
-                                            .onGloballyPositioned { c ->
-                                                if (c.isAttached) {
-                                                    val p = c.positionInRoot()
-                                                    bmSlotRects[bm.url] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
-                                                }
-                                            }
-                                            .graphicsLayer {
-                                                if (isBeingDragged) {
-                                                    alpha = 0.20f
-                                                    scaleX = 0.92f
-                                                    scaleY = 0.92f
-                                                } else if (jiggleMode) {
-                                                    val w = jiggleWave?.value ?: 0f
-                                                    rotationZ = w * phaseDir * (2.35f + (flatIdx % 3) * 0.25f)
-                                                    translationY = -abs(w) * 1.1.dp.toPx()
-                                                }
-                                            }
-                                    ) {
-                                        if (jiggleMode) {
-                                            Column(
-                                                Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                                                horizontalAlignment = Alignment.CenterHorizontally
-                                            ) {
-                                                Box(Modifier.size(tileIconSize + 6.dp), contentAlignment = Alignment.Center) {
-                                                    Box(
-                                                        Modifier
-                                                            .size(tileIconSize)
-                                                            .border(1.0.dp, style.accent.copy(alpha = 0.50f), RoundedCornerShape(tileIconSize * 0.26f)),
-                                                        contentAlignment = Alignment.Center
-                                                    ) { SiteBadge(hostOf(bm.url), tileIconSize, label) }
-                                                    if (!isBeingDragged) {
-                                                        JiggleMinusBadge(
-                                                            contentDesc = "Remove bookmark",
-                                                            onClick = {
-                                                                bmSlotRects.remove(bm.url)
-                                                                s.removeBookmark(bm, isPriv)
-                                                                s.notify("Bookmark removed")
-                                                            },
-                                                            modifier = Modifier.align(Alignment.TopEnd)
-                                                        )
-                                                    }
-                                                }
-                                                Spacer(Modifier.height(5.dp))
-                                                Text(
-                                                    label, color = primaryInk, fontSize = 12.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        } else {
-                                            GlowPress(
-                                                onClick = { s.load(tab, bm.url) },
-                                                onLongClick = { editBookmarkTarget = bm },
-                                                shape = TileShape,
-                                                modifier = Modifier.fillMaxWidth()
-                                            ) {
-                                                Column(
-                                                    Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                                                    horizontalAlignment = Alignment.CenterHorizontally
-                                                ) {
-                                                    SiteBadge(hostOf(bm.url), tileIconSize, label)
-                                                    Spacer(Modifier.height(7.dp))
-                                                    Text(
-                                                        label, color = primaryInk, fontSize = 12.sp,
-                                                        fontWeight = FontWeight.Medium,
-                                                        maxLines = 1, overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    GlowPress(
-                                        onClick = { addingBookmark = true },
-                                        shape = TileShape,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .onGloballyPositioned { c ->
-                                                if (c.isAttached) {
-                                                    val p = c.positionInRoot()
-                                                    nonEmptyRects["add_tile"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
-                                                }
-                                            }
-                                    ) {
-                                        Column(
-                                            Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally
-                                        ) {
-                                            Box(
-                                                Modifier
-                                                    .size(tileIconSize)
-                                                    .groupedSurface(squircle, reactive = false),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(AppleIcons.Add, "Add bookmark", tint = style.accent, modifier = Modifier.size(24.dp))
-                                            }
-                                            Spacer(Modifier.height(7.dp))
-                                            Text(
-                                                "Add", color = secondaryInk, fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
+                            }
+                    ) {
+                        allBm.chunked(bmCols).forEachIndexed { rowIdx, row ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                row.forEachIndexed { colIdx, bm ->
+                                    BookmarkTileCell(
+                                        bm = bm,
+                                        flatIdx = rowIdx * bmCols + colIdx,
+                                        trackBounds = true,
+                                        inSheet = false,
+                                        rowScope = this
+                                    )
                                 }
+                                repeat(bmCols - row.size) { Spacer(Modifier.weight(1f)) }
                             }
-                            repeat(bmCols - row.size) { Spacer(Modifier.weight(1f)) }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                    }
-                }
-            }
-
-            // ── Frequently Visited (Daybreak 2-up Frosted Glass Cards · Hold to Edit / Bookmark / Delete) ──
-            if (!isPriv && s.showHomeFrequent && frequentSites.isNotEmpty()) {
-                val freqCols = if (isWideScreen) 3 else 2
-                Spacer(Modifier.height(18.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Frequently visited",
-                        color = primaryInk,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.25).sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (jiggleMode) {
-                        JiggleMinusBadge(
-                            contentDesc = "Hide Frequently visited",
-                            onClick = {
-                                s.showHomeFrequent = false
-                                s.save()
-                                s.notify("Frequently visited hidden · Re-enable in Settings → Appearance")
-                            }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                val cardShape = RoundedCornerShape(20.dp)
-                frequentSites.chunked(freqCols).forEachIndexed { fRowIdx, row ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        row.forEachIndexed { fColIdx, site ->
-                            key(site.host) {
-                                val cleanLabel = site.host.substringBefore('.').replaceFirstChar { it.uppercaseChar() }.ifBlank { site.host }
-                                val visitText = "${site.visits} ${if (site.visits == 1) "visit" else "visits"}"
-                                val fPhase = if ((fRowIdx * freqCols + fColIdx) % 2 == 0) 1f else -1f
-                                Box(
-                                    Modifier
-                                        .weight(1f)
-                                        .onGloballyPositioned { c ->
-                                            if (c.isAttached) {
-                                                val p = c.positionInRoot()
-                                                nonEmptyRects["freq_${site.host}"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
-                                            }
-                                        }
-                                        .graphicsLayer {
-                                            if (jiggleMode) {
-                                                val w = jiggleWave?.value ?: 0f
-                                                rotationZ = w * fPhase * 1.15f
-                                            }
-                                        }
-                                ) {
-                                    SwipeActionRow(
-                                        enabled = (s.swipeDlRightDelete || s.swipeDlLeftShare) && !jiggleMode,
-                                        deleteOn = s.swipeDlRightDelete,
-                                        shareOn = s.swipeDlLeftShare,
-                                        canShare = site.url.isNotBlank(),
-                                        onDelete = {
-                                            s.deleteHistoryForHost(site.host)
-                                            s.notify("Removed $cleanLabel")
-                                        },
-                                        onShare = { s.share(site.url) },
-                                        onShareBlocked = {},
-                                        cornerDp = 20.dp,
-                                        iconPaddingDp = 16.dp,
-                                        iconSizeDp = 20.dp,
-                                        modifier = Modifier.fillMaxWidth().clip(cardShape)
-                                    ) {
-                                        GlowPress(
-                                            onClick = { if (!jiggleMode) s.load(tab, site.url) },
-                                            onLongClick = if (jiggleMode) null else ({ holdFrequent = site }),
-                                            shape = cardShape,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .groupedSurface(cardShape, reactive = false)
-                                        ) {
-                                            Row(
-                                                Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(horizontal = 11.dp, vertical = 11.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                SiteBadge(site.host, 40.dp, cleanLabel)
-                                                Spacer(Modifier.width(10.dp))
-                                                Column(Modifier.weight(1f)) {
-                                                    Text(
-                                                        cleanLabel,
-                                                        color = TextPrimary,
-                                                        fontSize = 14.5.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Text(
-                                                        visitText,
-                                                        color = TextSecondary,
-                                                        fontSize = 12.sp,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (jiggleMode) {
-                                        JiggleMinusBadge(
-                                            contentDesc = "Remove site",
-                                            onClick = {
-                                                s.deleteHistoryForHost(site.host)
-                                                s.notify("Removed $cleanLabel")
-                                            },
-                                            modifier = Modifier.align(Alignment.TopEnd).offset(x = 4.dp, y = (-4).dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        repeat(freqCols - row.size) { Spacer(Modifier.weight(1f)) }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                }
-            }
-
-            // ── Recently Visited (Daybreak Grouped Frosted Glass List · See All · Hold for Options) ──
-            if (!isPriv && s.showRecent && s.history.isNotEmpty()) {
-                val rcAllItems = s.history.take(12)
-                val rcShown = if (rcShowAll) rcAllItems else rcAllItems.take(5)
-                Spacer(Modifier.height(18.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        "Recently visited",
-                        color = primaryInk,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = (-0.25).sp,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (jiggleMode) {
-                        JiggleMinusBadge(
-                            contentDesc = "Hide Recently visited",
-                            onClick = {
-                                s.showRecent = false
-                                s.save()
-                                s.notify("Recently visited hidden · Re-enable in Settings → Appearance")
-                            }
-                        )
-                    } else if (rcAllItems.size > 5) {
-                        Text(
-                            if (rcShowAll) "Show Less" else "See All",
-                            color = style.accent,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .clip(Capsule)
-                                .clickableHaptic(kind = Hx.TICK) { rcShowAll = !rcShowAll }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    } else {
-                        Text(
-                            "History",
-                            color = style.accent,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .clip(Capsule)
-                                .clickableHaptic { onPanel(Panel.History) }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                val listShape = RoundedCornerShape(22.dp)
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .onGloballyPositioned { c ->
-                            if (c.isAttached) {
-                                val p = c.positionInRoot()
-                                nonEmptyRects["recent_strip"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
-                            }
-                        }
-                        .clip(listShape)
-                ) {
-                    rcShown.forEachIndexed { rIdx, h ->
-                        key(h.id) {
-                            val hHost = hostOf(h.url).removePrefix("www.")
-                            val hTitle = h.title.ifBlank { hHost }
-                            val isFirst = rIdx == 0
-                            val isLast = rIdx == rcShown.lastIndex
-                            val rowShape = RoundedCornerShape(
-                                topStart = if (isFirst) 22.dp else 0.dp,
-                                topEnd = if (isFirst) 22.dp else 0.dp,
-                                bottomStart = if (isLast) 22.dp else 0.dp,
-                                bottomEnd = if (isLast) 22.dp else 0.dp
-                            )
-                            SwipeActionRow(
-                                enabled = (s.swipeDlRightDelete || s.swipeDlLeftShare) && !jiggleMode,
-                                deleteOn = s.swipeDlRightDelete,
-                                shareOn = s.swipeDlLeftShare,
-                                canShare = h.url.isNotBlank(),
-                                onDelete = {
-                                    s.deleteHistory(h)
-                                    s.notify("Removed from history")
-                                },
-                                onShare = { s.share(h.url) },
-                                onShareBlocked = {},
-                                cornerDp = if (isFirst && isLast) 22.dp else 0.dp,
-                                modifier = Modifier.fillMaxWidth().clip(rowShape)
-                            ) {
-                                Column(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .groupedSurface(rowShape, reactive = false)
-                                ) {
-                                    GlowPress(
-                                        onClick = { if (!jiggleMode) s.load(tab, h.url) },
-                                        onLongClick = if (jiggleMode) null else ({ holdHistory = h }),
-                                        shape = rowShape,
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 10.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            SiteBadge(hHost, 36.dp, hTitle)
-                                            Spacer(Modifier.width(12.dp))
-                                            Column(Modifier.weight(1f)) {
-                                                Text(
-                                                    hTitle,
-                                                    color = TextPrimary,
-                                                    fontSize = 15.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                Text(
-                                                    hHost,
-                                                    color = TextSecondary,
-                                                    fontSize = 12.5.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            Spacer(Modifier.width(8.dp))
-                                            if (jiggleMode) {
-                                                JiggleMinusBadge(
-                                                    contentDesc = "Remove history item",
-                                                    onClick = {
-                                                        s.deleteHistory(h)
-                                                        s.notify("Removed from history")
-                                                    }
-                                                )
-                                            } else {
-                                                Text(
-                                                    timeAgo(h.time),
-                                                    color = TextTertiary,
-                                                    fontSize = 12.sp,
-                                                    maxLines = 1
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (!isLast) {
-                                        Box(
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .padding(start = 62.dp)
-                                                .height(0.6.dp)
-                                                .background(Separator)
-                                        )
-                                    }
-                                }
-                            }
+                            Spacer(Modifier.height(10.dp))
                         }
                     }
+                } else {
+                    OneHandBookmarksCard(floating = false)
                 }
             }
         }
@@ -4205,6 +5070,118 @@ private fun HomePage(
             strength = 0.82f,
             modifier = Modifier.align(Alignment.TopCenter)
         )
+
+        // ── One-Handed Bottom Thumb-Zone Bookmarks Dock (1-Row Horizontal Swipe + Dots + Show All) ──
+        AnimatedVisibility(
+            visible = useFloatingBmDock && !bmShowAll,
+            enter = fadeIn(tween(150)) + slideInVertically(spring(dampingRatio = 0.84f, stiffness = 480f)) { it / 3 },
+            exit = fadeOut(tween(110)) + slideOutVertically(tween(110)) { it / 4 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .widthIn(max = 680.dp)
+                .fillMaxWidth()
+                .comfortableNavBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, bottom = bottomBarClearance)
+                .zIndex(6f)
+        ) {
+            OneHandBookmarksCard(
+                floating = true,
+                modifier = Modifier
+                    .onSizeChanged { bmDockHeightPx = it.height }
+                    .onGloballyPositioned { c ->
+                        if (c.isAttached) {
+                            val p = c.positionInRoot()
+                            nonEmptyRects["bm_dock"] = Rect(p.x, p.y, p.x + c.size.width, p.y + c.size.height)
+                        }
+                    }
+            )
+        }
+
+        // ── Expanded One-Handed Bookmarks Glass Sheet (Show All -> Full 4-col Scrollable Grid + Done + Swipe Down to Close) ──
+        AnimatedVisibility(
+            visible = bmShowAll && s.showHomeSites && !jiggleMode,
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(120)),
+            modifier = Modifier.fillMaxSize().zIndex(12f)
+        ) {
+            val sheetScroll = rememberScrollState()
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(scrim(0.48f))
+                    .clickable(remember { MutableInteractionSource() }, null) {
+                        Haptics.fire(homeView, Hx.WINDOW_CLOSE)
+                        bmShowAll = false
+                    },
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Column(
+                    Modifier
+                        .widthIn(max = 680.dp)
+                        .fillMaxWidth()
+                        .comfortableNavBarsPadding()
+                        .padding(
+                            start = 14.dp,
+                            end = 14.dp,
+                            bottom = if (s.barTop) 18.dp else bottomBarClearance
+                        )
+                        .liquidWindowDrag(
+                            maxPullDp = 42.dp,
+                            dismissDir = LiquidDismissDir.DOWN,
+                            dismissThresholdDp = 64.dp,
+                            onDismiss = {
+                                Haptics.fire(homeView, Hx.WINDOW_CLOSE)
+                                bmShowAll = false
+                            }
+                        )
+                        .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
+                        .clickable(remember { MutableInteractionSource() }, null) {}
+                        .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 14.dp)
+                ) {
+                    // Top drag handle pill
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Box(
+                            Modifier
+                                .width(38.dp)
+                                .height(4.dp)
+                                .clip(Capsule)
+                                .background(TextTertiary.copy(alpha = 0.52f), Capsule)
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    AurexSectionHeader(
+                        title = if (isPriv) "Private bookmarks" else "Bookmarks",
+                        actionLabel = "Done",
+                        actionChevron = false,
+                        onAction = { bmShowAll = false },
+                        modifier = Modifier.padding(horizontal = 2.dp)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 396.dp)
+                            .verticalScroll(sheetScroll),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        pagedBmEntries.chunked(bmCols).forEachIndexed { rowIdx, row ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                row.forEachIndexed { colIdx, bm ->
+                                    BookmarkTileCell(
+                                        bm = bm,
+                                        flatIdx = rowIdx * bmCols + colIdx,
+                                        trackBounds = false,
+                                        inSheet = true,
+                                        rowScope = this
+                                    )
+                                }
+                                repeat(bmCols - row.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // ── Floating Lifted Ghost of the Bookmark Icon Currently Being Repositioned ──
         val draggedBm = draggingUrl?.let { u -> activeBookmarks.firstOrNull { it.url == u } }
@@ -4252,155 +5229,15 @@ private fun HomePage(
             }
         }
 
-        // ── Hold Frequently Visited Tile Menu (Open in new tab | Add to bookmarks | Remove from history) ──
-        holdFrequent?.let { site ->
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(scrim(0.48f))
-                    .clickable(remember { MutableInteractionSource() }, null) { holdFrequent = null },
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    Modifier
-                        .padding(horizontal = 24.dp)
-                        .widthIn(max = 336.dp)
-                        .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
-                        .clickable(remember { MutableInteractionSource() }, null) {}
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SiteBadge(site.host, 34.dp, site.title)
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                site.title.ifBlank { site.host },
-                                color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                "${site.host} · ${site.visits} ${if (site.visits == 1) "visit" else "visits"}",
-                                color = TextSecondary, fontSize = 11.5.sp,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(0.5.dp).background(Separator))
-                    MenuRow(AppleIcons.Add, "Open in new tab", accent = true) {
-                        holdFrequent = null
-                        s.newTab(site.url, incognito = false, defer = false, select = true)
-                    }
-                    MenuRow(AppleIcons.Bookmark, "Add to bookmarks", accent = true) {
-                        holdFrequent = null
-                        s.addCustomBookmark(site.url, site.title, privateMode = false)
-                    }
-                    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(0.5.dp).background(Separator))
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickableHaptic(kind = Hx.WARN) {
-                                s.deleteHistoryForHost(site.host)
-                                holdFrequent = null
-                            }
-                            .padding(horizontal = 7.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            Modifier.size(32.dp).background(Bad.copy(alpha = 0.18f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(AppleIcons.Delete, null, tint = BadText, modifier = Modifier.size(17.dp))
-                        }
-                        Spacer(Modifier.width(11.dp))
-                        Text("Remove from history", color = BadText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        }
-
-        // ── Hold Recent History Chip Menu (Open in new tab | Add to bookmarks | Delete) ──
-        holdHistory?.let { entry ->
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(scrim(0.48f))
-                    .clickable(remember { MutableInteractionSource() }, null) { holdHistory = null },
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    Modifier
-                        .padding(horizontal = 24.dp)
-                        .widthIn(max = 336.dp)
-                        .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
-                        .clickable(remember { MutableInteractionSource() }, null) {}
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SiteBadge(hostOf(entry.url), 34.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                entry.title.ifBlank { hostOf(entry.url) },
-                                color = TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                prettyUrl(entry.url),
-                                color = TextSecondary, fontSize = 11.5.sp,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(0.5.dp).background(Separator))
-                    MenuRow(AppleIcons.Add, "Open in new tab", accent = true) {
-                        holdHistory = null
-                        s.newTab(entry.url, incognito = false, defer = false, select = true)
-                    }
-                    MenuRow(AppleIcons.Bookmark, "Add to bookmarks", accent = true) {
-                        holdHistory = null
-                        s.addCustomBookmark(entry.url, entry.title, privateMode = false)
-                    }
-                    Box(Modifier.fillMaxWidth().padding(vertical = 3.dp).height(0.5.dp).background(Separator))
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickableHaptic(kind = Hx.WARN) {
-                                s.deleteHistory(entry)
-                                holdHistory = null
-                                s.notify("Removed from history")
-                            }
-                            .padding(horizontal = 7.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            Modifier.size(32.dp).background(Bad.copy(alpha = 0.18f), CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(AppleIcons.Delete, null, tint = BadText, modifier = Modifier.size(17.dp))
-                        }
-                        Spacer(Modifier.width(11.dp))
-                        Text("Delete from history", color = BadText, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-        }
-
         // ── Edit Bookmark / Add Custom Bookmark Dialog ──
         if (addingBookmark || editBookmarkTarget != null) {
             val editingBm = editBookmarkTarget
             BookmarkEditDialog(
                 existing = editingBm,
                 privateMode = isPriv,
+                availableFolders = s.bookmarkFoldersFor(isPriv).toList(),
+                initialFolder = editingBm?.folder.orEmpty(),
+                onCreateFolder = { name -> s.createBookmarkFolder(name, isPriv) },
                 onDismiss = {
                     addingBookmark = false
                     editBookmarkTarget = null
@@ -4413,11 +5250,11 @@ private fun HomePage(
                         s.notify("Bookmark removed")
                     }
                 },
-                onSave = { title, url ->
+                onSave = { title, url, folder ->
                     val ok = if (editingBm != null) {
-                        s.updateBookmark(editingBm, title, url, isPriv)
+                        s.updateBookmark(editingBm, title, url, isPriv, folder)
                     } else {
-                        s.addCustomBookmark(url, title, isPriv)
+                        s.addCustomBookmark(url, title, isPriv, folder)
                     }
                     if (ok) {
                         addingBookmark = false
@@ -4434,13 +5271,20 @@ private fun HomePage(
 internal fun BookmarkEditDialog(
     existing: Bookmark?,
     privateMode: Boolean,
+    availableFolders: List<String> = emptyList(),
+    initialFolder: String = existing?.folder.orEmpty(),
+    onCreateFolder: ((String) -> String?)? = null,
     onDismiss: () -> Unit,
     onDelete: (() -> Unit)? = null,
-    onSave: (title: String, url: String) -> Unit
+    onSave: (title: String, url: String, folder: String) -> Unit
 ) {
     var typedTitle by remember(existing) { mutableStateOf(existing?.title.orEmpty()) }
     var typedUrl by remember(existing) { mutableStateOf(existing?.url.orEmpty()) }
-    val accent = LocalGlassStyle.current.accent
+    var chosenFolder by remember(existing, initialFolder) { mutableStateOf(initialFolder) }
+    var creatingFolder by remember { mutableStateOf(false) }
+    var newFolderDraft by remember { mutableStateOf("") }
+    var localFolders by remember(availableFolders) { mutableStateOf(availableFolders) }
+    val accent = if (privateMode) Color(0xFFBF5AF2) else LocalGlassStyle.current.accent
 
     Box(
         Modifier
@@ -4452,7 +5296,7 @@ internal fun BookmarkEditDialog(
         Column(
             Modifier
                 .statusBarsPadding()
-                .navigationBarsPadding()
+                .comfortableNavOrImePadding()
                 .padding(horizontal = 20.dp)
                 .widthIn(max = 368.dp)
                 .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
@@ -4466,12 +5310,9 @@ internal fun BookmarkEditDialog(
                     privateMode -> "Add private bookmark"
                     else -> "Add bookmark"
                 },
-                color = TextPrimary,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.Bold
+                color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold
             )
 
-            // Name field
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text("Name", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Box(Modifier.fillMaxWidth().glassTile(RoundedCornerShape(12.dp), 0.13f).padding(horizontal = 12.dp, vertical = 9.dp)) {
@@ -4487,7 +5328,6 @@ internal fun BookmarkEditDialog(
                 }
             }
 
-            // URL field
             Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text("Website link", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Box(Modifier.fillMaxWidth().glassTile(RoundedCornerShape(12.dp), 0.13f).padding(horizontal = 12.dp, vertical = 9.dp)) {
@@ -4503,29 +5343,91 @@ internal fun BookmarkEditDialog(
                 }
             }
 
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Folder", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val rootSel = chosenFolder.isEmpty()
+                    Row(
+                        Modifier
+                            .clip(Capsule)
+                            .background(if (rootSel) accent else TextPrimary.copy(alpha = 0.09f), Capsule)
+                            .clickableHaptic(kind = Hx.TICK) { chosenFolder = "" }
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Main", color = if (rootSel) Color.White else TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    localFolders.forEach { fname ->
+                        val sel = chosenFolder.equals(fname, ignoreCase = true)
+                        Row(
+                            Modifier
+                                .clip(Capsule)
+                                .background(if (sel) accent else TextPrimary.copy(alpha = 0.09f), Capsule)
+                                .clickableHaptic(kind = Hx.TICK) { chosenFolder = fname }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Icon(AppleIcons.FolderZip, null, tint = if (sel) Color.White else accent, modifier = Modifier.size(13.dp))
+                            Text(fname, color = if (sel) Color.White else TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        }
+                    }
+                    if (onCreateFolder != null && !creatingFolder) {
+                        Row(
+                            Modifier
+                                .clip(Capsule)
+                                .background(accent.copy(alpha = 0.14f), Capsule)
+                                .clickableHaptic(kind = Hx.TAP) { creatingFolder = true; newFolderDraft = "" }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(AppleIcons.Add, null, tint = accent, modifier = Modifier.size(13.dp))
+                            Text("New", color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+                if (creatingFolder && onCreateFolder != null) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(Modifier.weight(1f).glassTile(RoundedCornerShape(11.dp), 0.13f).padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            if (newFolderDraft.isEmpty()) Text("Folder name", color = TextTertiary, fontSize = 13.sp)
+                            BasicTextField(
+                                value = newFolderDraft,
+                                onValueChange = { if (it.length <= 40) newFolderDraft = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium),
+                                cursorBrush = SolidColor(accent),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        GlassPillButton("Add", onClick = {
+                            val created = onCreateFolder(newFolderDraft)
+                            if (created != null) {
+                                if (localFolders.none { it.equals(created, true) }) localFolders = localFolders + created
+                                chosenFolder = created
+                                creatingFolder = false
+                                newFolderDraft = ""
+                            }
+                        }, accent = true)
+                    }
+                }
+            }
+
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (existing != null && onDelete != null) {
-                    GlassIconButton(
-                        AppleIcons.Delete,
-                        "Delete bookmark",
-                        onClick = onDelete,
-                        size = 40.dp,
-                        iconSize = 18.dp,
-                        tint = BadText,
-                        filled = true
-                    )
+                    GlassIconButton(AppleIcons.Delete, "Delete bookmark", onClick = onDelete, size = 40.dp, iconSize = 18.dp, tint = BadText, filled = true)
                 }
                 Spacer(Modifier.weight(1f))
                 GlassPillButton("Cancel", onClick = onDismiss)
-                GlassPillButton(
-                    "Save",
-                    onClick = { onSave(typedTitle, typedUrl) },
-                    accent = true
-                )
+                GlassPillButton("Save", onClick = { onSave(typedTitle, typedUrl, chosenFolder) }, accent = true)
             }
         }
     }
@@ -5262,7 +6164,7 @@ private fun MiniPipOverlay(
         Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .comfortableNavBarsPadding()
     ) {
         val padH = 12.dp
         val padV = 12.dp
@@ -6557,7 +7459,7 @@ internal fun LocalVideoPipOverlay(
         Modifier
             .fillMaxSize()
             .statusBarsPadding()
-            .navigationBarsPadding()
+            .comfortableNavBarsPadding()
             .onGloballyPositioned { coords ->
                 runCatching { view.getLocationOnScreen(rootScreenLoc) }
                 val rootPos = coords.positionInRoot()
@@ -6707,7 +7609,7 @@ internal fun LocalVideoPipOverlay(
         val stashedNow by rememberUpdatedState(stashedSide)
         val dockedRightNow by rememberUpdatedState(dockedRight)
 
-        val liftScale by animateFloatAsState(
+        val liftScaleState = animateFloatAsState(
             when {
                 isDragging -> 1.032f
                 isResizing -> 1.015f
@@ -6716,7 +7618,7 @@ internal fun LocalVideoPipOverlay(
             AurexMotion.SpringSnappy,
             label = "localPipLift"
         )
-        val borderAlpha by animateFloatAsState(
+        val borderAlphaState = animateFloatAsState(
             if (isResizing) 0.92f else 0.28f,
             tween(120),
             label = "localPipBorderAlpha"
@@ -6775,7 +7677,7 @@ internal fun LocalVideoPipOverlay(
                     val p = enterAnim.value.coerceIn(0f, 1.04f)
                     val curX = if (settlingAnim) xAnim.value else liveX
                     val curY = if (settlingAnim) yAnim.value else liveY
-                    val sc = (0.88f + 0.12f * p) * liftScale
+                    val sc = (0.88f + 0.12f * p) * liftScaleState.value
                     xform.drawnX = curX
                     xform.drawnY = curY
                     xform.drawnScale = sc
@@ -6795,7 +7697,7 @@ internal fun LocalVideoPipOverlay(
                     val sw = (if (isResizing) 2.dp else 1.dp).toPx()
                     val cr = CornerRadius(20.dp.toPx())
                     drawRoundRect(
-                        color = if (isResizing) style.accent.copy(alpha = borderAlpha) else Color.White.copy(alpha = borderAlpha),
+                        color = if (isResizing) style.accent.copy(alpha = borderAlphaState.value) else Color.White.copy(alpha = borderAlphaState.value),
                         cornerRadius = cr,
                         style = androidx.compose.ui.graphics.drawscope.Stroke(sw)
                     )
@@ -7313,6 +8215,818 @@ internal fun LocalVideoPipOverlay(
     }
 }
 
+
+@Composable
+internal fun OnlineVideoPipOverlay(
+    bottomClearDp: Dp = 92.dp
+) {
+    val ctx = LocalContext.current
+    val view = LocalView.current
+    val style = LocalGlassStyle.current
+    val scope = rememberCoroutineScope()
+    val pipWeb = OnlineVideoPip.webView ?: return
+    val isPlaying = OnlineVideoPip.isPlaying
+    val isBuffering = OnlineVideoPip.isBuffering
+    val hasNext = OnlineVideoPip.hasNext
+    val aspect by animateFloatAsState(
+        OnlineVideoPip.aspectRatio.coerceIn(0.55f, 2.25f),
+        AurexMotion.SpringFluid,
+        label = "onlinePipAspect"
+    )
+    val isPortraitVideo = aspect < 0.92f
+
+    // Consume silent adoption ONCE on mount: External -> Internal PiP mounts seamlessly in-place!
+    val silentAdopt = remember { OnlineVideoPip.consumeSilentAdopt() }
+    var showControls by remember { mutableStateOf(!silentAdopt) }
+    var interactionTick by remember { mutableIntStateOf(0) }
+    var isDragging by remember { mutableStateOf(false) }
+    var isResizing by remember { mutableStateOf(false) }
+    var settlingAnim by remember { mutableStateOf(false) }
+    var activeResizeX by remember { mutableIntStateOf(0) }
+    var activeResizeY by remember { mutableIntStateOf(0) }
+    var resizeBadgeText by remember { mutableStateOf("") }
+    var dockedRight by remember { mutableStateOf(OnlineVideoPip.savedDockedRight) }
+    var stashedSide by remember { mutableIntStateOf(if (silentAdopt) 0 else OnlineVideoPip.savedStashedSide) }
+
+    LaunchedEffect(showControls, interactionTick, isPlaying, isDragging, isResizing) {
+        if (showControls && isPlaying && !isDragging && !isResizing) {
+            delay(2_800L)
+            showControls = false
+        }
+    }
+
+    val density = LocalDensity.current
+    val statusTopPx = WindowInsets.statusBars.getTop(density)
+    val rootScreenLoc = remember { IntArray(2) }
+    runCatching { view.getLocationOnScreen(rootScreenLoc) }
+    var containerScreenX by remember { mutableFloatStateOf(rootScreenLoc[0].toFloat()) }
+    var containerScreenY by remember { mutableFloatStateOf((rootScreenLoc[1] + statusTopPx).toFloat()) }
+
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .comfortableNavBarsPadding()
+            .onGloballyPositioned { coords ->
+                runCatching { view.getLocationOnScreen(rootScreenLoc) }
+                val rootPos = coords.positionInRoot()
+                containerScreenX = rootScreenLoc[0] + rootPos.x
+                containerScreenY = rootScreenLoc[1] + rootPos.y
+            }
+    ) {
+        val padH = 12.dp
+        val padV = 12.dp
+        val padHPx = with(density) { padH.toPx() }
+        val padVPx = with(density) { padV.toPx() }
+        val stashPeekPx = with(density) { 28.dp.toPx() }
+        val fullWPx = constraints.maxWidth.toFloat()
+        val fullHPx = constraints.maxHeight.toFloat()
+        val availW = (maxWidth - padH * 2).coerceAtLeast(160.dp)
+        val availH = (maxHeight - padV * 2).coerceAtLeast(160.dp)
+        val bottomGuardPx = with(density) { bottomClearDp.toPx() }
+
+        // Aspect-locked size bounds (exact same tier math as MiniPipOverlay!)
+        val minHFloor = if (isPortraitVideo) 136.dp else 96.dp
+        val minWFloor = if (isPortraitVideo) 124.dp else 168.dp
+        val maxAllowedH = (availH - bottomClearDp - 20.dp).coerceAtLeast(minHFloor)
+        val rawMaxW = if (isPortraitVideo) minOf(232.dp, availW * 0.68f) else minOf(364.dp, availW)
+        val effectiveMaxW = minOf(rawMaxW, maxAllowedH * aspect).coerceAtLeast(minWFloor)
+        val minW = maxOf(minWFloor, minHFloor * aspect).coerceAtMost(effectiveMaxW)
+        val compactW = (if (isPortraitVideo) 142.dp else 210.dp).coerceIn(minW, effectiveMaxW)
+        val largeW = (if (isPortraitVideo) minOf(216.dp, effectiveMaxW) else minOf(336.dp, effectiveMaxW)).coerceIn(compactW, effectiveMaxW)
+        val mediumW = ((compactW + largeW) / 2f).coerceIn(minW, effectiveMaxW)
+
+        val preservedRect = remember { OnlineVideoPip.savedScreenRect }
+        val initWDp = remember {
+            val fromRect = preservedRect?.let { r ->
+                if (r.width() > 40) (r.width() / density.density) else 0f
+            } ?: 0f
+            val base = when {
+                fromRect > 0f -> fromRect
+                OnlineVideoPip.savedWidthDp > 0f -> OnlineVideoPip.savedWidthDp
+                else -> compactW.value
+            }
+            base.coerceIn(minW.value, effectiveMaxW.value)
+        }
+
+        val initWPx = with(density) { initWDp.dp.toPx() }
+        val initHPx = initWPx / aspect
+        val initMaxXPx = (fullWPx - padHPx - initWPx).coerceAtLeast(padHPx)
+        val initMaxYPx = (fullHPx - bottomGuardPx - initHPx).coerceAtLeast(padVPx)
+
+        // Frame-0 exact screen-space coordinate mapping: External PiP stays at the EXACT same pixel!
+        val initPos = remember {
+            val r = preservedRect
+            if (r != null && r.width() > 40 && r.height() > 40) {
+                val rawX = (r.left - containerScreenX).coerceIn(padHPx, initMaxXPx)
+                val rawY = (r.top - containerScreenY).coerceIn(padVPx, (fullHPx - initHPx).coerceAtLeast(padVPx))
+                val rightSide = ((r.left + r.right) * 0.5f) >= (containerScreenX + fullWPx * 0.5f)
+                dockedRight = rightSide
+                rawX to rawY
+            } else {
+                val tx = if (dockedRight) initMaxXPx else padHPx
+                tx to initMaxYPx
+            }
+        }
+
+        var liveW by remember { mutableFloatStateOf(initWDp) }
+        var liveX by remember { mutableFloatStateOf(initPos.first) }
+        var liveY by remember { mutableFloatStateOf(initPos.second) }
+        val wAnim = remember { Animatable(initWDp) }
+        val xAnim = remember { Animatable(initPos.first) }
+        val yAnim = remember { Animatable(initPos.second) }
+        val xform = remember { PipTransformBox() }
+
+        val drawnWDp = (if (settlingAnim) wAnim.value else liveW)
+            .coerceIn(minW.value * 0.85f, effectiveMaxW.value * 1.12f)
+        val drawnHDp = (drawnWDp / aspect).coerceAtLeast(48f)
+        val cardWPx = with(density) { drawnWDp.dp.toPx() }
+        val cardHPx = with(density) { drawnHDp.dp.toPx() }
+        val webBaseW = if (isPortraitVideo) 260.dp else 440.dp
+        val webBaseH = (webBaseW / aspect.coerceAtLeast(0.45f)).coerceAtLeast(180.dp)
+        val maxXPx = (fullWPx - padHPx - cardWPx).coerceAtLeast(padHPx)
+        val maxYPx = (fullHPx - bottomGuardPx - cardHPx).coerceAtLeast(padVPx)
+
+        val enterAnim = remember { Animatable(if (silentAdopt) 1f else 0f) }
+
+        fun syncPersistedBounds(cx: Float, cy: Float, wDpVal: Float) {
+            val cwPx = with(density) { wDpVal.dp.toPx() }
+            val chPx = cwPx / aspect.coerceAtLeast(0.45f)
+            val sl = (containerScreenX + cx).roundToInt()
+            val st = (containerScreenY + cy).roundToInt()
+            OnlineVideoPip.recordScreenBounds(
+                rect = android.graphics.Rect(sl, st, sl + cwPx.roundToInt(), st + chPx.roundToInt()),
+                widthDp = wDpVal,
+                dockedRight = dockedRight,
+                stashedSide = stashedSide
+            )
+        }
+
+        LaunchedEffect(Unit) {
+            if (!silentAdopt) {
+                Haptics.fire(view, Hx.WINDOW_OPEN)
+                enterAnim.animateTo(1f, AurexMotion.SpringBloom)
+            }
+            if (liveY > maxYPx + 2f) {
+                settlingAnim = true
+                yAnim.snapTo(liveY)
+                yAnim.animateTo(maxYPx, AurexMotion.SpringFluid)
+                liveY = maxYPx
+                settlingAnim = false
+                syncPersistedBounds(liveX, liveY, liveW)
+            }
+        }
+
+        // Reconcile smoothly on rotation / toolbar height / stash changes (never jumps during silent adopt!)
+        var firstReconcile by remember { mutableStateOf(true) }
+        LaunchedEffect(fullWPx, fullHPx, bottomClearDp, isPortraitVideo, stashedSide) {
+            if (firstReconcile) {
+                firstReconcile = false
+                syncPersistedBounds(liveX, liveY, liveW)
+                return@LaunchedEffect
+            }
+            if (!isDragging && !isResizing && !settlingAnim) {
+                val safeW = liveW.coerceIn(minW.value, effectiveMaxW.value)
+                val wPx = with(density) { safeW.dp.toPx() }
+                val hPx = wPx / aspect.coerceAtLeast(0.45f)
+                val mx = (fullWPx - padHPx - wPx).coerceAtLeast(padHPx)
+                val my = (fullHPx - bottomGuardPx - hPx).coerceAtLeast(padVPx)
+                val tx = when (stashedSide) {
+                    -1 -> -wPx + stashPeekPx
+                    1 -> fullWPx - stashPeekPx
+                    else -> if (dockedRight) mx else padHPx
+                }
+                val ty = liveY.coerceIn(padVPx, my)
+                liveW = safeW; liveX = tx; liveY = ty
+                wAnim.snapTo(safeW); xAnim.snapTo(tx); yAnim.snapTo(ty)
+                syncPersistedBounds(tx, ty, safeW)
+            }
+        }
+
+        val fullWPxNow by rememberUpdatedState(fullWPx)
+        val fullHPxNow by rememberUpdatedState(fullHPx)
+        val padHPxNow by rememberUpdatedState(padHPx)
+        val minXPxNow by rememberUpdatedState(padHPx)
+        val minYPxNow by rememberUpdatedState(padVPx)
+        val bottomClearPxNow by rememberUpdatedState(bottomGuardPx)
+        val minWDpNow by rememberUpdatedState(minW.value)
+        val maxWDpNow by rememberUpdatedState(effectiveMaxW.value)
+        val compactWDpNow by rememberUpdatedState(compactW.value)
+        val mediumWDpNow by rememberUpdatedState(mediumW.value)
+        val largeWDpNow by rememberUpdatedState(largeW.value)
+        val aspectNow by rememberUpdatedState(aspect)
+        val stashedNow by rememberUpdatedState(stashedSide)
+        val dockedRightNow by rememberUpdatedState(dockedRight)
+
+        val liftScaleState = animateFloatAsState(
+            when {
+                isDragging -> 1.032f
+                isResizing -> 1.015f
+                else -> 1f
+            },
+            AurexMotion.SpringSnappy,
+            label = "onlinePipLift"
+        )
+        val borderAlphaState = animateFloatAsState(
+            if (isResizing) 0.92f else 0.28f,
+            tween(120),
+            label = "onlinePipBorderAlpha"
+        )
+
+        val cardShape = RoundedCornerShape(20.dp)
+        val glassFill = remember {
+            Brush.verticalGradient(listOf(Color(0xB8181A22), Color(0xCC0D0E14)))
+        }
+        val glassRim = remember {
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.36f), Color.White.copy(alpha = 0.14f)))
+        }
+        val blueFill = remember {
+            Brush.verticalGradient(listOf(Color(0xFF2898FF), Color(0xFF0A84FF)))
+        }
+        val blueRim = remember {
+            Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.45f), Color.White.copy(alpha = 0.14f)))
+        }
+
+        fun animateCloseOut(openFull: Boolean) {
+            Haptics.fire(view, if (openFull) Hx.WINDOW_OPEN else Hx.WINDOW_CLOSE)
+            if (openFull) {
+                OnlineVideoPip.openFullPlayer(ctx)
+                return
+            }
+            scope.launch {
+                enterAnim.animateTo(0f, tween(95, easing = AurexMotion.EaseExit))
+                OnlineVideoPip.close()
+            }
+        }
+
+        fun settleToBounds(targetW: Float, targetX: Float, targetY: Float, saveW: Float = targetW) {
+            val startW = liveW
+            val startX = liveX
+            val startY = liveY
+            scope.launch {
+                wAnim.snapTo(startW)
+                xAnim.snapTo(startX)
+                yAnim.snapTo(startY)
+                settlingAnim = true
+                val jw = launch { wAnim.animateTo(targetW, AurexMotion.SpringFluid) }
+                val jx = launch { xAnim.animateTo(targetX, AurexMotion.SpringFluid) }
+                val jy = launch { yAnim.animateTo(targetY, AurexMotion.SpringFluid) }
+                jw.join(); jx.join(); jy.join()
+                liveW = targetW
+                liveX = targetX
+                liveY = targetY
+                settlingAnim = false
+                syncPersistedBounds(targetX, targetY, saveW)
+            }
+        }
+
+        Box(
+            Modifier
+                .graphicsLayer {
+                    val p = enterAnim.value.coerceIn(0f, 1.04f)
+                    val curX = if (settlingAnim) xAnim.value else liveX
+                    val curY = if (settlingAnim) yAnim.value else liveY
+                    val sc = (0.88f + 0.12f * p) * liftScaleState.value
+                    xform.drawnX = curX
+                    xform.drawnY = curY
+                    xform.drawnScale = sc
+                    translationX = curX
+                    translationY = curY
+                    scaleX = sc
+                    scaleY = sc
+                    alpha = p.coerceIn(0f, 1f)
+                    shadowElevation = (if (isDragging || isResizing) 22.dp else 14.dp).toPx()
+                    shape = cardShape
+                    clip = true
+                }
+                .size(drawnWDp.dp, drawnHDp.dp)
+                .background(Color.Black, cardShape)
+                .drawWithContent {
+                    drawContent()
+                    val sw = (if (isResizing) 2.dp else 1.dp).toPx()
+                    val cr = CornerRadius(20.dp.toPx())
+                    drawRoundRect(
+                        color = if (isResizing) style.accent.copy(alpha = borderAlphaState.value) else Color.White.copy(alpha = borderAlphaState.value),
+                        cornerRadius = cr,
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(sw)
+                    )
+                }
+        ) {
+            // 1. Fixed-Layout High-Res AurexWebView + Pure-GPU Supersampled Scaling (0 WebView relayouts -> 0 resize blink!)
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .clipToBounds(),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    Modifier
+                        .requiredSize(webBaseW, webBaseH)
+                        .graphicsLayer {
+                            val sc = (drawnWDp / webBaseW.value.coerceAtLeast(1f)).coerceAtLeast(0.2f)
+                            scaleX = sc
+                            scaleY = sc
+                        }
+                ) {
+                    key(OnlineVideoPip.tabId) {
+                        AndroidView(
+                            factory = { c ->
+                                FrameLayout(c).apply { setBackgroundColor(android.graphics.Color.BLACK) }
+                            },
+                            update = { fl ->
+                                if (fl.getChildAt(0) !== pipWeb) {
+                                    val wantPlay = OnlineVideoPip.wantPlaying || OnlineVideoPip.isPlaying
+                                    if (wantPlay) pipWeb.armSeamlessReparent(3_800L)
+                                    fl.removeAllViews()
+                                    (pipWeb.parent as? ViewGroup)?.removeView(pipWeb)
+                                    fl.addView(pipWeb, ViewGroup.LayoutParams(-1, -1))
+                                    pipWeb.ensureSeamlessPlayAfterAttach(wasPlaying = wantPlay)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+
+            // 2. Unified Gesture Surface (under controls): 1-Finger 4-Corner Resize + 2-Finger Pinch + Body Drag/Stash + Tap/DoubleTap
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                        val minSpanPx = with(density) { 36.dp.toPx() }
+                        val cornerZoneMaxPx = with(density) { 40.dp.toPx() }
+                        val slop = viewConfiguration.touchSlop
+                        val cornerHoldMs = 110L
+                        var lastTapAtMs = 0L
+
+                        fun toContainer(local: Offset): Offset = Offset(
+                            xform.drawnX + local.x * xform.drawnScale,
+                            xform.drawnY + local.y * xform.drawnScale
+                        )
+
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (settlingAnim) {
+                                liveW = wAnim.value
+                                liveX = xAnim.value
+                                liveY = yAnim.value
+                                settlingAnim = false
+                                scope.launch { wAnim.stop(); xAnim.stop(); yAnim.stop() }
+                            }
+                            val startDownC = toContainer(down.position)
+                            var lastFingerC = startDownC
+                            val dragStartLiveX = liveX
+                            val dragStartLiveY = liveY
+                            tracker.resetTracking()
+                            tracker.addPosition(down.uptimeMillis, startDownC)
+
+                            val curW0Px = with(density) { liveW.dp.toPx() }.coerceAtLeast(1f)
+                            val curH0Px = (curW0Px / aspectNow.coerceAtLeast(0.45f)).coerceAtLeast(1f)
+                            val vx0 = (down.position.x * xform.drawnScale).coerceIn(0f, curW0Px)
+                            val vy0 = (down.position.y * xform.drawnScale).coerceIn(0f, curH0Px)
+
+                            val cBandX = minOf(cornerZoneMaxPx, curW0Px * 0.30f)
+                            val cBandY = minOf(cornerZoneMaxPx, curH0Px * 0.34f)
+                            val inCornerL = vx0 <= cBandX
+                            val inCornerR = vx0 >= curW0Px - cBandX
+                            val inCornerT = vy0 <= cBandY
+                            val inCornerB = vy0 >= curH0Px - cBandY
+                            val isCornerHit = stashedNow == 0 && (inCornerL || inCornerR) && (inCornerT || inCornerB)
+                            val cornerDirX = if (inCornerL) -1 else 1
+                            val cornerDirY = if (inCornerT) -1 else 1
+                            val downAtWall = android.os.SystemClock.uptimeMillis()
+
+                            var moved = false
+                            var pinching = false
+                            var cornerResizing = false
+                            var hitBound = false
+                            var stashArmed = false
+                            var lastTier = -1
+                            var upTimeMs = down.uptimeMillis
+
+                            var pStartSpan = 1f
+                            var pStartW = 200f
+                            var pRelX = 0.5f
+                            var pRelY = 0.5f
+
+                            var cAnchorX = 0f
+                            var cAnchorY = 0f
+                            var cStartFinger = Offset.Zero
+                            var cStartW = 200f
+
+                            fun beginCornerResize(fingerC: Offset, fromHold: Boolean) {
+                                cornerResizing = true
+                                moved = true
+                                isDragging = false
+                                isResizing = true
+                                showControls = false
+                                Haptics.fire(view, if (fromHold) Hx.HOLD else Hx.DRAG_START)
+
+                                val curW = liveW
+                                val curWPx = with(density) { curW.dp.toPx() }
+                                val curHPx = curWPx / aspectNow.coerceAtLeast(0.45f)
+                                cStartW = curW
+                                cStartFinger = fingerC
+                                activeResizeX = cornerDirX
+                                activeResizeY = cornerDirY
+                                cAnchorX = if (cornerDirX < 0) liveX + curWPx else liveX
+                                cAnchorY = if (cornerDirY < 0) liveY + curHPx else liveY
+                                lastTier = pipSizeTier(curW, compactWDpNow, mediumWDpNow, largeWDpNow)
+                                resizeBadgeText = when (lastTier) { 0 -> "Small"; 1 -> "Medium"; else -> "Large" }
+                            }
+
+                            while (true) {
+                                val ev = if (isCornerHit && !moved && !pinching && !cornerResizing) {
+                                    val rem = (cornerHoldMs - (android.os.SystemClock.uptimeMillis() - downAtWall)).coerceAtLeast(1L)
+                                    val timed = withTimeoutOrNull(rem) { awaitPointerEvent() }
+                                    if (timed == null) {
+                                        beginCornerResize(lastFingerC, fromHold = true)
+                                        continue
+                                    }
+                                    timed
+                                } else {
+                                    awaitPointerEvent()
+                                }
+
+                                val pressed = ev.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) {
+                                    upTimeMs = ev.changes.firstOrNull()?.uptimeMillis ?: android.os.SystemClock.uptimeMillis()
+                                    break
+                                }
+
+                                if (pressed.size >= 2) {
+                                    val c0 = toContainer(pressed[0].position)
+                                    val c1 = toContainer(pressed[1].position)
+                                    val span = (c0 - c1).getDistance().coerceAtLeast(minSpanPx)
+                                    val centroid = (c0 + c1) * 0.5f
+                                    ev.changes.forEach { it.consume() }
+
+                                    if (!pinching) {
+                                        pinching = true
+                                        cornerResizing = false
+                                        activeResizeX = 0
+                                        activeResizeY = 0
+                                        moved = true
+                                        isDragging = false
+                                        isResizing = true
+                                        showControls = false
+                                        Haptics.fire(view, Hx.DRAG_START)
+                                        if (stashedNow != 0) stashedSide = 0
+                                        val curW = liveW
+                                        val curWPx = with(density) { curW.dp.toPx() }
+                                        val curHPx = curWPx / aspectNow.coerceAtLeast(0.45f)
+                                        pStartSpan = span
+                                        pStartW = curW
+                                        pRelX = ((centroid.x - liveX) / curWPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                        pRelY = ((centroid.y - liveY) / curHPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                        lastTier = pipSizeTier(curW, compactWDpNow, mediumWDpNow, largeWDpNow)
+                                    } else {
+                                        val rawW = pStartW * (span / pStartSpan)
+                                        val elasticW = pipElasticWidth(rawW, minWDpNow, maxWDpNow)
+                                        val atBound = rawW <= minWDpNow || rawW >= maxWDpNow
+                                        if (atBound && !hitBound) {
+                                            hitBound = true
+                                            Haptics.fire(view, Hx.THRESHOLD)
+                                        } else if (!atBound) {
+                                            hitBound = false
+                                        }
+                                        val tier = pipSizeTier(elasticW, compactWDpNow, mediumWDpNow, largeWDpNow)
+                                        if (tier != lastTier) {
+                                            lastTier = tier
+                                            Haptics.fire(view, Hx.TICK)
+                                        }
+                                        resizeBadgeText = when (tier) { 0 -> "Small"; 1 -> "Medium"; else -> "Large" }
+                                        val nextWPx = with(density) { elasticW.dp.toPx() }
+                                        val nextHPx = nextWPx / aspectNow.coerceAtLeast(0.45f)
+                                        val maxXAllow = (fullWPxNow - padHPxNow * 0.5f - nextWPx).coerceAtLeast(minXPxNow * 0.5f)
+                                        val maxYAllow = (fullHPxNow - bottomClearPxNow * 0.6f - nextHPx).coerceAtLeast(minYPxNow)
+                                        liveW = elasticW
+                                        liveX = (centroid.x - pRelX * nextWPx).coerceIn(minXPxNow * 0.5f, maxXAllow)
+                                        liveY = (centroid.y - pRelY * nextHPx).coerceIn(minYPxNow, maxYAllow)
+                                    }
+                                } else if (cornerResizing) {
+                                    val ch = pressed.first()
+                                    ch.consume()
+                                    val curC = toContainer(ch.position)
+                                    val a = aspectNow.coerceAtLeast(0.45f)
+                                    val u = (curC.x - cStartFinger.x) * cornerDirX
+                                    val v = (curC.y - cStartFinger.y) * cornerDirY * a
+                                    val denom = abs(u) + abs(v)
+                                    val deltaWPx = if (denom > 0.001f) (u * abs(u) + v * abs(v)) / denom else 0f
+                                    val deltaWDp = with(density) { deltaWPx.toDp().value }
+                                    val rawW = cStartW + deltaWDp
+                                    val elasticW = pipElasticWidth(rawW, minWDpNow, maxWDpNow)
+                                    val atBound = rawW <= minWDpNow || rawW >= maxWDpNow
+                                    if (atBound && !hitBound) {
+                                        hitBound = true
+                                        Haptics.fire(view, Hx.THRESHOLD)
+                                    } else if (!atBound) {
+                                        hitBound = false
+                                    }
+                                    val tier = pipSizeTier(elasticW, compactWDpNow, mediumWDpNow, largeWDpNow)
+                                    if (tier != lastTier) {
+                                        lastTier = tier
+                                        Haptics.fire(view, Hx.TICK)
+                                    }
+                                    resizeBadgeText = when (tier) { 0 -> "Small"; 1 -> "Medium"; else -> "Large" }
+                                    val nextWPx = with(density) { elasticW.dp.toPx() }
+                                    val nextHPx = nextWPx / a
+                                    val maxXAllow = (fullWPxNow - padHPxNow * 0.5f - nextWPx).coerceAtLeast(minXPxNow * 0.5f)
+                                    val maxYAllow = (fullHPxNow - bottomClearPxNow * 0.6f - nextHPx).coerceAtLeast(minYPxNow)
+                                    val rawX = if (cornerDirX < 0) cAnchorX - nextWPx else cAnchorX
+                                    val rawY = if (cornerDirY < 0) cAnchorY - nextHPx else cAnchorY
+                                    liveW = elasticW
+                                    liveX = rawX.coerceIn(minXPxNow * 0.5f, maxXAllow)
+                                    liveY = rawY.coerceIn(minYPxNow, maxYAllow)
+                                } else if (!pinching) {
+                                    val ch = pressed.first()
+                                    val curC = toContainer(ch.position)
+                                    lastFingerC = curC
+                                    val totalDelta = curC - startDownC
+                                    if (!moved && totalDelta.getDistance() > slop) {
+                                        if (isCornerHit) {
+                                            ch.consume()
+                                            beginCornerResize(startDownC, fromHold = false)
+                                            continue
+                                        }
+                                        moved = true
+                                        isDragging = true
+                                        showControls = false
+                                        Haptics.fire(view, Hx.DRAG_START)
+                                        if (stashedNow != 0) stashedSide = 0
+                                    }
+                                    if (moved) {
+                                        ch.consume()
+                                        tracker.addPosition(ch.uptimeMillis, curC)
+                                        val curWPx = with(density) { liveW.dp.toPx() }
+                                        val curHPx = curWPx / aspectNow.coerceAtLeast(0.45f)
+                                        val allowLeft = -curWPx * 0.58f
+                                        val allowRight = fullWPxNow - curWPx * 0.42f
+                                        val maxYDrag = (fullHPxNow - bottomClearPxNow - curHPx).coerceAtLeast(minYPxNow)
+                                        liveX = (dragStartLiveX + totalDelta.x).coerceIn(allowLeft, allowRight)
+                                        liveY = (dragStartLiveY + totalDelta.y).coerceIn(minYPxNow, maxYDrag)
+                                        val nearStash = liveX < -curWPx * 0.22f || liveX > (fullWPxNow - padHPxNow - curWPx) + curWPx * 0.22f
+                                        if (nearStash && !stashArmed) {
+                                            Haptics.fire(view, Hx.THRESHOLD)
+                                            stashArmed = true
+                                        } else if (!nearStash) {
+                                            stashArmed = false
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!moved && !pinching && !cornerResizing) {
+                                if (stashedNow != 0) {
+                                    val pullRight = stashedNow > 0
+                                    stashedSide = 0
+                                    dockedRight = pullRight
+                                    Haptics.fire(view, Hx.TICK)
+                                    val wPx = with(density) { liveW.dp.toPx() }
+                                    val hPx = wPx / aspectNow.coerceAtLeast(0.45f)
+                                    val mx = (fullWPxNow - padHPxNow - wPx).coerceAtLeast(minXPxNow)
+                                    val my = (fullHPxNow - bottomClearPxNow - hPx).coerceAtLeast(minYPxNow)
+                                    settleToBounds(liveW, if (pullRight) mx else minXPxNow, liveY.coerceIn(minYPxNow, my))
+                                    showControls = true
+                                    interactionTick++
+                                } else if (upTimeMs - lastTapAtMs in 40L..290L) {
+                                    lastTapAtMs = 0L
+                                    animateCloseOut(openFull = true)
+                                } else {
+                                    lastTapAtMs = upTimeMs
+                                    Haptics.fire(view, Hx.TAP)
+                                    showControls = !showControls
+                                    interactionTick++
+                                }
+                            } else if (pinching || cornerResizing) {
+                                isResizing = false
+                                activeResizeX = 0
+                                activeResizeY = 0
+                                resizeBadgeText = ""
+                                val finalW = liveW.coerceIn(minWDpNow, maxWDpNow)
+                                val wPx = with(density) { finalW.dp.toPx() }
+                                val hPx = wPx / aspectNow.coerceAtLeast(0.45f)
+                                val mx = (fullWPxNow - padHPxNow - wPx).coerceAtLeast(minXPxNow)
+                                val my = (fullHPxNow - bottomClearPxNow - hPx).coerceAtLeast(minYPxNow)
+                                val snapRight = (liveX + wPx * 0.5f) >= (fullWPxNow * 0.5f)
+                                dockedRight = snapRight
+                                Haptics.fire(view, Hx.DRAG_END)
+                                settleToBounds(finalW, if (snapRight) mx else minXPxNow, liveY.coerceIn(minYPxNow, my), finalW)
+                            } else {
+                                isDragging = false
+                                val vel = tracker.calculateVelocity()
+                                val wPx = with(density) { liveW.dp.toPx() }
+                                val hPx = wPx / aspectNow.coerceAtLeast(0.45f)
+                                val mx = (fullWPxNow - padHPxNow - wPx).coerceAtLeast(minXPxNow)
+                                val my = (fullHPxNow - bottomClearPxNow - hPx).coerceAtLeast(minYPxNow)
+                                val projX = liveX + vel.x * 0.14f
+                                val projY = (liveY + vel.y * 0.14f).coerceIn(minYPxNow, my)
+                                val stashLeft = liveX < -wPx * 0.22f || (liveX < minXPxNow * 2f && vel.x < -1100f)
+                                val stashRight = liveX > mx + wPx * 0.22f || (liveX > mx - padHPxNow * 2f && vel.x > 1100f)
+                                val nextStash = when {
+                                    stashLeft -> -1
+                                    stashRight -> 1
+                                    else -> 0
+                                }
+                                stashedSide = nextStash
+                                if (nextStash == 0) {
+                                    dockedRight = (projX + wPx * 0.5f) >= (fullWPxNow * 0.5f)
+                                }
+                                val targetX = when (nextStash) {
+                                    -1 -> -wPx + stashPeekPx
+                                    1 -> fullWPxNow - stashPeekPx
+                                    else -> if (dockedRightNow || dockedRight) mx else minXPxNow
+                                }
+                                val finalX = if (nextStash == 0) (if (dockedRight) mx else minXPxNow) else targetX
+                                Haptics.fire(view, if (nextStash != 0) Hx.THRESHOLD else Hx.TICK)
+                                settleToBounds(liveW, finalX, projY)
+                            }
+                        }
+                    }
+            )
+
+            // 3. Active Corner Glow Arc (appears ONLY during 1-finger corner resize!)
+            if (isResizing && activeResizeX != 0 && activeResizeY != 0 && stashedSide == 0) {
+                val cornerAlign = when {
+                    activeResizeX < 0 && activeResizeY < 0 -> Alignment.TopStart
+                    activeResizeX > 0 && activeResizeY < 0 -> Alignment.TopEnd
+                    activeResizeX < 0 && activeResizeY > 0 -> Alignment.BottomStart
+                    else -> Alignment.BottomEnd
+                }
+                val arcShape = when {
+                    activeResizeX < 0 && activeResizeY < 0 -> RoundedCornerShape(topStart = 14.dp)
+                    activeResizeX > 0 && activeResizeY < 0 -> RoundedCornerShape(topEnd = 14.dp)
+                    activeResizeX < 0 && activeResizeY > 0 -> RoundedCornerShape(bottomStart = 14.dp)
+                    else -> RoundedCornerShape(bottomEnd = 14.dp)
+                }
+                Box(
+                    Modifier
+                        .align(cornerAlign)
+                        .padding(3.dp)
+                        .size(20.dp)
+                        .border(2.5.dp, style.accent, arcShape)
+                )
+            }
+
+            // 4. Live Size Tier Pill (shown ONLY while actively resizing!)
+            AnimatedVisibility(
+                visible = isResizing && resizeBadgeText.isNotEmpty() && stashedSide == 0,
+                enter = fadeIn(tween(90)) + scaleIn(initialScale = 0.85f),
+                exit = fadeOut(tween(120)),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 7.dp)
+            ) {
+                Text(
+                    resizeBadgeText,
+                    color = Color.White,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(Capsule)
+                        .background(Color.Black.copy(alpha = 0.64f), Capsule)
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
+
+            // 5. Floating Controls Overlay (exact parity with MiniPipOverlay!)
+            AnimatedVisibility(
+                visible = showControls && stashedSide == 0 && !isDragging && !isResizing,
+                enter = fadeIn(tween(105, easing = AurexMotion.EaseApple)),
+                exit = fadeOut(tween(120, easing = AurexMotion.EaseExit)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(Modifier.fillMaxSize()) {
+                    // Top-Left: Expand back to Aurex Player full screen
+                    PipActionButton(
+                        contentDescription = "Open in Aurex Player",
+                        size = 30.dp,
+                        hitWidth = 38.dp,
+                        hitHeight = 38.dp,
+                        hapticKind = Hx.WINDOW_OPEN,
+                        backgroundBrush = glassFill,
+                        borderBrush = glassRim,
+                        modifier = Modifier.align(Alignment.TopStart).padding(start = 7.dp, top = 7.dp),
+                        onClick = { animateCloseOut(openFull = true) }
+                    ) {
+                        Icon(AppleIcons.Fullscreen, null, tint = Color.White, modifier = Modifier.size(15.dp))
+                    }
+
+                    // Top-Right: Close PiP
+                    PipActionButton(
+                        contentDescription = "Close PiP",
+                        size = 30.dp,
+                        hitWidth = 38.dp,
+                        hitHeight = 38.dp,
+                        hapticKind = Hx.WINDOW_CLOSE,
+                        backgroundBrush = glassFill,
+                        borderBrush = glassRim,
+                        modifier = Modifier.align(Alignment.TopEnd).padding(end = 7.dp, top = 7.dp),
+                        onClick = { animateCloseOut(openFull = false) }
+                    ) {
+                        Icon(AppleIcons.Close, null, tint = Color.White, modifier = Modifier.size(15.dp))
+                    }
+
+                    // Bottom-Center: Identical 3-Button Frosted Glass Capsule [Audio | Apple Blue Play/Pause | Next]
+                    Row(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(start = 6.dp, end = 6.dp, bottom = 7.dp)
+                            .height(38.dp)
+                            .shadow(10.dp, Capsule, clip = false)
+                            .clip(Capsule)
+                            .background(glassFill, Capsule)
+                            .border(0.95.dp, glassRim, Capsule)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PipActionButton(
+                            contentDescription = "Audio only",
+                            size = 32.dp,
+                            hitWidth = 38.dp,
+                            hitHeight = 38.dp,
+                            hapticKind = Hx.TOGGLE_ON,
+                            background = Color.Transparent,
+                            onClick = {
+                                showControls = false
+                                OnlineVideoPip.enterAudioOnly()
+                            }
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_pip_audio),
+                                contentDescription = null,
+                                colorFilter = ColorFilter.tint(Color.White),
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+
+                        PipActionButton(
+                            contentDescription = if (isPlaying) "Pause" else "Play",
+                            size = 32.dp,
+                            hitWidth = 40.dp,
+                            hitHeight = 38.dp,
+                            hapticKind = if (isPlaying) Hx.TOGGLE_OFF else Hx.TOGGLE_ON,
+                            backgroundBrush = blueFill,
+                            borderBrush = blueRim,
+                            onClick = {
+                                interactionTick++
+                                OnlineVideoPip.togglePlay()
+                            }
+                        ) {
+                            AnimatedContent(
+                                targetState = if (isBuffering) 2 else if (isPlaying) 1 else 0,
+                                transitionSpec = {
+                                    (fadeIn(tween(80)) + scaleIn(AurexMotion.SpringBloom, initialScale = 0.78f)) togetherWith
+                                        (fadeOut(tween(55)) + scaleOut(tween(55), targetScale = 0.78f))
+                                },
+                                label = "onlinePipPlayIcon"
+                            ) { btnState ->
+                                if (btnState == 2) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        color = Color.White,
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Image(
+                                        painter = painterResource(if (btnState == 1) R.drawable.ic_pip_pause else R.drawable.ic_pip_play),
+                                        contentDescription = null,
+                                        colorFilter = ColorFilter.tint(Color.White),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        PipActionButton(
+                            contentDescription = "Next video",
+                            size = 32.dp,
+                            hitWidth = 38.dp,
+                            hitHeight = 38.dp,
+                            enabled = hasNext,
+                            hapticKind = Hx.TICK,
+                            background = Color.Transparent,
+                            onClick = {
+                                interactionTick++
+                                OnlineVideoPip.playNext()
+                            }
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_pip_next),
+                                contentDescription = null,
+                                colorFilter = ColorFilter.tint(Color.White.copy(alpha = if (hasNext) 1f else 0.36f)),
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /**
  * Unified Ambient-Tinted Audio Pill for Aurex Player (both Audio-Only Video & Music),
  * matching Aurex Browser's YouTube Audio Pill 1:1 (same height, ambient gradient, rim,
@@ -7372,7 +9086,7 @@ private fun BoxScope.AurexUnifiedAudioPill(
     Box(
         Modifier
             .align(Alignment.BottomCenter)
-            .navigationBarsPadding()
+            .comfortableNavBarsPadding()
             .padding(start = 12.dp, end = audioEndPad, bottom = audioBottom)
             .widthIn(min = 240.dp, max = 388.dp)
             .fillMaxWidth()

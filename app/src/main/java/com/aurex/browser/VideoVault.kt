@@ -60,6 +60,7 @@ internal sealed class VaultHideResult {
  *    fallback PIN only on phones that have no OS screen lock configured.
  */
 internal object VideoVault {
+    private val VAULT_BAD_CHARS_RE = Regex("[\\\\/:*?\"<>|]")
     private const val DIR_NAME = "video_vault"
     private const val INDEX_FILE = "vault_index.json"
     private const val PREFS = "liquid"
@@ -74,13 +75,20 @@ internal object VideoVault {
 
     private fun bumpVersion() {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-            bumpVersion()
+            version++
         } else {
             mainHandler.post { version++ }
         }
     }
-    private val thumbCache = object : LruCache<String, Bitmap>(10 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    private val thumbCache: LruCache<String, Bitmap> by lazy {
+        val cap = when (PerfTier.tier) {
+            PerfTier.TIER_LOW -> 4 * 1024 * 1024
+            PerfTier.TIER_BALANCED -> 8 * 1024 * 1024
+            else -> 10 * 1024 * 1024
+        }
+        object : LruCache<String, Bitmap>(cap) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+        }
     }
 
     /** Staged vault copies waiting for Android 11+ MediaStore delete consent to finish. */
@@ -257,7 +265,7 @@ internal object VideoVault {
         val cleanTitle = title.ifBlank { "Hidden video" }.trim()
         val ext = safeExtFrom(originalName, mime)
         val safeOrig = (originalName?.takeIf { it.isNotBlank() } ?: "$cleanTitle.$ext")
-            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .replace(VAULT_BAD_CHARS_RE, "_")
         val (fDur, fW, fH) = probeVideoMeta(file, durMs, w, h)
         return VaultVideoItem(
             id = id,
@@ -586,6 +594,14 @@ internal object VideoVault {
         runCatching { thumbCache.evictAll() }
     }
 
+    /** Trims in-memory vault thumbnail cache cleanly under Android memory pressure. */
+    fun trim(aggressive: Boolean) {
+        runCatching {
+            if (aggressive) thumbCache.evictAll()
+            else thumbCache.trimToSize(2 * 1024 * 1024)
+        }
+    }
+
     /** Deletes temporary share copies from app cache so zero hidden video residue remains. */
     fun clearShareCache(ctx: Context) {
         runCatching {
@@ -614,7 +630,7 @@ internal object VideoVault {
             val srcFile = fileOf(app, item)
             if (!srcFile.isFile || srcFile.length() <= 0L) continue
             val rawName = item.originalName.ifBlank { "${item.title}.mp4" }
-                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .replace(VAULT_BAD_CHARS_RE, "_")
             val base = rawName.substringBeforeLast('.', rawName)
             val ext = safeExtFrom(rawName, item.mime)
             var candidate = "$base.$ext"
@@ -690,11 +706,14 @@ internal object VideoVault {
         val primary = items[safeIdx]
         val primaryUri = Uri.fromFile(fileOf(ctx, primary)).toString()
         MediaCoordinator.claim(MediaOwner.PLAYER_VIDEO, ctx.applicationContext, suppressCard = true)
+        val wantLand = PlayerPrefs.autoLandscape(ctx) &&
+            (primary.width <= 0 || primary.height <= 0 || primary.width >= primary.height)
         val i = Intent(ctx, PlayerActivity::class.java).apply {
             putExtra(PlayerActivity.EXTRA_VAULT_MODE, true)
             putExtra("url", primaryUri)
             putExtra("title", primary.title)
             putExtra("local", true)
+            putExtra("landscape", wantLand)
             if (primary.durationMs > 0L) putExtra("durMs", primary.durationMs)
             if (items.size > 1) {
                 val uris = ArrayList<String>(items.size)
@@ -711,7 +730,7 @@ internal object VideoVault {
                 putExtra("queueStart", safeIdx)
             }
         }
-        val opts = android.app.ActivityOptions.makeCustomAnimation(ctx, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit).toBundle()
+        val opts = MediaHubStore.playerOpenAnimBundle(ctx, wantLand)
         runCatching { ctx.startActivity(i, opts) }.onFailure { runCatching { ctx.startActivity(i) } }
     }
 

@@ -42,6 +42,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -182,6 +183,7 @@ internal fun PasswordsSettings(
 
     val liquidScroll = rememberGlassScrollState()
     val scroll = rememberScrollState()
+    RegisterScrollStateForScrollCapture(scroll)
     val scrolled = scroll.value > 0
 
     Box(Modifier.fillMaxSize()) {
@@ -242,26 +244,47 @@ internal fun PasswordsSettings(
                 }
             } else {
                 Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .groupedSurface(CardShape, reactive = true)
+                    Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(VerticalCardGap)
                 ) {
-                    filtered.forEachIndexed { idx, cred ->
-                        CredentialRow(
-                            cred = cred,
-                            isDuplicate = cred.id in dupIds,
-                            breachCount = breachMap[cred.id] ?: 0,
-                            onCopyUser = { s.copy(cred.username) },
-                            onCopyPass = { s.copySecret(cred.password, "Password") },
-                            onOpen = { onOpenSite(cred.url) },
-                            onEdit = { editingCred = cred },
-                            onDelete = {
-                                PasswordVault.delete(ctx, cred.id)
-                                s.notify("Login removed")
+                    filtered.forEach { cred ->
+                        key(cred.id) {
+                            SwipeActionRow(
+                                enabled = s.swipeDlRightDelete || s.swipeDlLeftShare,
+                                deleteOn = s.swipeDlRightDelete,
+                                shareOn = s.swipeDlLeftShare,
+                                canShare = cred.password.isNotBlank(),
+                                onDelete = {
+                                    PasswordVault.delete(ctx, cred.id)
+                                    s.notify("Login removed")
+                                },
+                                onShare = { s.copySecret(cred.password, "Password") },
+                                onShareBlocked = {},
+                                cornerDp = VerticalCardRadius,
+                                leftIcon = AppleIcons.ContentCopy,
+                                leftDesc = "Copy password",
+                                leftHaptic = Hx.SUCCESS
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .groupedSurface(VerticalCardShape, reactive = false)
+                                ) {
+                                    CredentialRow(
+                                        cred = cred,
+                                        isDuplicate = cred.id in dupIds,
+                                        breachCount = breachMap[cred.id] ?: 0,
+                                        onCopyUser = { s.copy(cred.username) },
+                                        onCopyPass = { s.copySecret(cred.password, "Password") },
+                                        onOpen = { onOpenSite(cred.url) },
+                                        onEdit = { editingCred = cred },
+                                        onDelete = {
+                                            PasswordVault.delete(ctx, cred.id)
+                                            s.notify("Login removed")
+                                        }
+                                    )
+                                }
                             }
-                        )
-                        if (idx < filtered.lastIndex) {
-                            Box(Modifier.padding(start = 56.dp).fillMaxWidth().height(0.5.dp).background(Separator))
                         }
                     }
                 }

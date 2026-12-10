@@ -25,11 +25,14 @@ class PopupGuard {
         @Volatile var clickHref = ""
         @Volatile var clickHost = ""
         @Volatile var clickAt = 0L
+        @Volatile var interactiveAt = 0L
     }
 
     private val trails = ConcurrentHashMap<Int, Trail>()
     /** Session memory of registrable domains already caught as popup/redirect offenders. */
     private val sessionOffenders = ConcurrentHashMap.newKeySet<String>()
+    /** Session memory of domains explicitly allowed by the user via the one-tap Open button. */
+    private val sessionAllowed = ConcurrentHashMap.newKeySet<String>()
     private fun trail(tab: Int): Trail = trails.getOrPut(tab) { Trail() }
 
     /** The tab just started loading a page on [host]: remember its site (a later jump BACK to it is a round-trip). */
@@ -70,9 +73,32 @@ class PopupGuard {
     /** A real tap landed on a link: remembered for a few seconds so the navigation it causes is recognised as intended. */
     fun click(tab: Int, href: String) {
         val t = trail(tab)
+        val now = System.currentTimeMillis()
         t.clickHref = norm(href)
         t.clickHost = registrable(hostOf(href))
-        t.clickAt = System.currentTimeMillis()
+        t.clickAt = now
+        t.interactiveAt = now
+    }
+
+    /** A real tap landed on a visible button/control (not an invisible overlay). */
+    fun interactiveTap(tab: Int) {
+        trail(tab).interactiveAt = System.currentTimeMillis()
+    }
+
+    fun hasRecentInteractiveTap(tab: Int): Boolean {
+        val t = trails[tab] ?: return false
+        return (System.currentTimeMillis() - t.interactiveAt) <= 4_500L
+    }
+
+    /** Allows a domain for the current session after the user taps "Open" on a blocked toast. */
+    fun allowForSession(urlOrHost: String) {
+        val h = if (urlOrHost.contains("://")) hostOf(urlOrHost) else urlOrHost
+        val r = registrable(h)
+        if (r.isNotEmpty()) {
+            sessionOffenders.remove(r)
+            if (sessionAllowed.size >= 128) sessionAllowed.clear()
+            sessionAllowed.add(r)
+        }
     }
 
     /** Returns the link URL most recently tapped in [tab] within the last 4 s (used by onCreateWindow). */
@@ -139,7 +165,10 @@ class PopupGuard {
     ): Verdict {
         val host = hostOf(url)
         if (host.isEmpty()) return ALLOW
+        val targetReg = registrable(host)
+        if (targetReg.isNotEmpty() && targetReg in sessionAllowed) return ALLOW
         val matches = clickMatches(tab, url)
+        val interactive = hasRecentInteractiveTap(tab)
         // Known pop-under networks are NEVER legitimate navigation targets, even after a hijacked click.
         if (knownPopNetwork(url) && !isUserTrusted(host)) {
             noteOffender(host)
@@ -170,29 +199,34 @@ class PopupGuard {
         val why = StringBuilder()
         fun add(n: Int, w: String) { s += n; why.append(w).append(' ') }
 
+        val effGesture = gesture || interactive
         if (kind == Kind.NAVIGATION) {
             when {
                 matches -> add(-40, "tapped-link")
                 page.isEmpty() -> add(0, "no-source")
-                redirect && !gesture -> add(25, "redirect")
+                interactive && redirect -> add(-18, "button-redirect")
+                interactive -> add(-22, "button-tap")
+                redirect && !effGesture -> add(30, "redirect")
                 redirect -> add(5, "redirect-after-tap")
-                !gesture -> add(50, "no-tap")
-                else -> add(25, "tap-mismatch")
+                !effGesture -> add(50, "no-tap")
+                else -> add(18, "tap-mismatch")
             }
         } else {
             when {
                 matches -> add(-40, "tapped-link")
-                redirect -> add(20, "redirect-in-window")
+                interactive && !redirect -> add(-18, "button-window")
+                interactive && redirect -> add(-10, "button-window-redir")
+                redirect -> add(25, "redirect-in-window")
                 else -> add(35, "script-window")
             }
         }
 
         // Rapid cross-domain bounce chain (A -> B -> C in <3.5s) = ad rotator!
         val hops = recordHop(tab, target)
-        if (hops >= 3 && !matches) add(35, "redirect-chain($hops)")
-        else if (hops == 2 && redirect && !matches) add(15, "double-hop")
+        if (hops >= 3 && !matches) add(45, "redirect-chain($hops)")
+        else if (hops == 2 && redirect && !matches && !interactive) add(15, "double-hop")
 
-        // Repeat offender domain already caught during this session
+        // Repeat offender domain already caught as a hard ad/scam during this session
         if (target in sessionOffenders && !matches) add(45, "repeat-offender")
 
         val sig = signals(host, url, why)
@@ -201,10 +235,10 @@ class PopupGuard {
         if (adult) add(55, "adult-target")
         if (kind == Kind.NAVIGATION && pageHost.isNotEmpty() && TRUST_WORDS.any { it in host }) add(-20, "auth-pay-name")
         // Clean-looking address (no ad signal at all) right after a tap = a normal link, give it the benefit of the doubt.
-        if (kind == Kind.NAVIGATION && gesture && !redirect && sig == 0 && hops < 3) add(-15, "clean-after-tap")
+        if (kind == Kind.NAVIGATION && effGesture && !redirect && sig == 0 && hops < 3) add(-15, "clean-after-tap")
         val limit = if (strict) 20 else 45
         val blocked = s >= limit
-        if (blocked) noteOffender(host)
+        if (blocked && (s >= 60 || !effGesture || adult)) noteOffender(host)
         return Verdict(blocked, s, why.toString().trim())
     }
 
@@ -222,6 +256,8 @@ class PopupGuard {
     /** window.open() / script-made link click, asked BEFORE it happens. Returns block = true to stop it. */
     fun assessOpen(url: String, pageHost: String, flags: Int, listHit: Boolean, strict: Boolean, adult: Boolean = false): Verdict {
         val host = hostOf(url)
+        val targetReg = registrable(host)
+        if (targetReg.isNotEmpty() && targetReg in sessionAllowed) return ALLOW
         val overlay = flags and F_OVERLAY != 0
         val anchor = flags and F_ANCHOR != 0
         if (knownPopNetwork(url)) {
@@ -292,14 +328,14 @@ class PopupGuard {
         var s = 0
         if (isIp(host)) { s += 25; why.append("ip ") }
         val tld = tldOf(host)
-        if (tld in HIGH_RISK_TLD) { s += 25; why.append("risk-tld ") }
+        if (tld in HIGH_RISK_TLD) { s += 20; why.append("risk-tld ") }
         else if (tld in MEDIUM_RISK_TLD) { s += 10; why.append("mid-tld ") }
         if (looksRandom(host)) { s += 18; why.append("random-name ") }
         val tail = url.substringAfter(host, "").lowercase()
-        if (STRONG_PATH.containsMatchIn(tail)) { s += 28; why.append("ad-params ") }
-        else if (WEAK_PATH.containsMatchIn(tail)) { s += 12; why.append("redirect-path ") }
-        if (CLOAKED_REDIR.containsMatchIn(tail)) { s += 22; why.append("cloaked-redir ") }
-        if (SCAM_URL.containsMatchIn(url.lowercase())) { s += 35; why.append("scam-url ") }
+        if (STRONG_PATH.containsMatchIn(tail)) { s += 48; why.append("ad-params ") }
+        else if (WEAK_PATH.containsMatchIn(tail)) { s += 15; why.append("redirect-path ") }
+        if (CLOAKED_REDIR.containsMatchIn(tail)) { s += 32; why.append("cloaked-redir ") }
+        if (SCAM_URL.containsMatchIn(url.lowercase())) { s += 55; why.append("scam-url ") }
         return s
     }
 

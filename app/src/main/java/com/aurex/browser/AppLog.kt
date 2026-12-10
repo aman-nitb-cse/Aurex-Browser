@@ -160,7 +160,7 @@ object AppLog {
         try {
             val libDir = File(app.applicationInfo.nativeLibraryDir)
             line("Native lib dir", libDir.absolutePath)
-            val libs = libDir.listFiles { f -> f.name.startsWith("libpython") || f.name.startsWith("libffmpeg") || f.name.startsWith("libaria") }
+            val libs = libDir.listFiles { f -> f.name.startsWith("libpython") || f.name.startsWith("libffmpeg") || f.name.startsWith("libqjs") || f.name.startsWith("libaria") }
             line("Engine executables", libs?.sortedBy { it.name }?.joinToString(", ") { "${it.name}=${it.length()}" } ?: "none")
         } catch (_: Throwable) {
         }

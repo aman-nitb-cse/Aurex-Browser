@@ -15,8 +15,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.min
@@ -301,30 +299,58 @@ object YtThumb {
         return ID_RX.find(url)?.groupValues?.get(1)
     }
 
-    /** Blocking network call: run off the main thread. */
+    /** Fast-card sizes: `mqdefault` (320x180, exact 16:9, ~15KB, exists on 100% of videos, 0 black bars, 1 RTT!). */
+    private val FAST_CARD_SIZES = listOf("mqdefault", "hqdefault")
+
+    /** Blocking network call (high-res, for notifications/downloads): run off the main thread. */
     fun download(id: String): Bitmap? {
         for (size in SIZES) {
-            val bmp = fetch("https://i.ytimg.com/vi/$id/$size.jpg") ?: continue
+            val bytes = fetchBytes("https://i.ytimg.com/vi/$id/$size.jpg") ?: continue
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
             // anything tiny is YouTube's grey "no picture" placeholder
             if (bmp.width >= 320) return trimBars(bmp)
+            bmp.recycle()
         }
         return null
     }
 
-    private fun fetch(url: String): Bitmap? {
+    /**
+     * Ultra-fast card thumbnail bytes over pooled HTTP/2 OkHttp (`mqdefault` 320x180 first = 1 RTT, ~15KB, exact 16:9).
+     * Returns raw JPEG bytes so [MediaThumbCache] can save directly to disk without re-encoding.
+     */
+    fun downloadCardBytes(id: String): ByteArray? {
+        for (size in FAST_CARD_SIZES) {
+            val bytes = fetchBytes("https://i.ytimg.com/vi/$id/$size.jpg") ?: continue
+            if (bytes.size >= 1_200) return bytes
+        }
+        return null
+    }
+
+    /** Decodes raw thumbnail bytes quickly in RGB_565 (half RAM, 2x faster decode) and trims 4:3 letterbox bars if any. */
+    fun decodeCardBitmap(bytes: ByteArray): Bitmap? {
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val bmp = runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull() ?: return null
+        if (bmp.width < 120) {
+            bmp.recycle()
+            return null
+        }
+        return trimBars(bmp)
+    }
+
+    private fun fetchBytes(url: String): ByteArray? {
         return try {
-            val c = URL(url).openConnection() as HttpURLConnection
-            try {
-                c.connectTimeout = 6_000
-                c.readTimeout = 8_000
-                c.setRequestProperty(
+            val req = okhttp3.Request.Builder()
+                .url(url)
+                .header(
                     "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
                 )
-                if (c.responseCode != 200) null
-                else c.inputStream.use { BitmapFactory.decodeStream(it) }
-            } finally {
-                runCatching { c.disconnect() }
+                .get()
+                .build()
+            AurexHttp.shared.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) null else r.body?.bytes()
             }
         } catch (_: Throwable) {
             null

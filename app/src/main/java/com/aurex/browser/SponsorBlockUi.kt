@@ -107,6 +107,7 @@ internal fun SponsorBlockSettings(s: BrowserState) {
 
     val liquidScroll = rememberGlassScrollState()
     val scroll = rememberScrollState()
+    RegisterScrollStateForScrollCapture(scroll)
     val scrolled = scroll.value > 0
 
     Box(Modifier.fillMaxSize()) {

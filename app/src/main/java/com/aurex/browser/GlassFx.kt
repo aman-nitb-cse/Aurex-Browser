@@ -232,6 +232,9 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
 
     /** False while the floating toolbar is hidden and no popover is open -> skips GPU PixelCopy during scroll! */
     @Volatile var allowScrollSnapshots: Boolean = true
+    /** Pixel exclusion zones so PixelCopy never self-captures the floating search bar (eliminates ghosting feedback!). */
+    @Volatile var excludeTopPx: Int = 0
+    @Volatile var excludeBottomPx: Int = 0
     @Volatile private var lastScrollEvtMs: Long = 0L
     private var settleCheckPosted: Boolean = false
 
@@ -488,19 +491,22 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
             val decor = win?.decorView
             if (win != null && decor != null && decor.width > 16 && decor.height > 16) {
                 val left = wx.coerceIn(0, decor.width - 1)
-                val top = wy.coerceIn(0, decor.height - 1)
+                val rawTop = wy.coerceIn(0, decor.height - 1)
                 val right = (wx + vw).coerceIn(left + 1, decor.width)
-                val bottom = (wy + vh).coerceIn(top + 1, decor.height)
-                if (right - left >= 16 && bottom - top >= 16) {
+                val rawBottom = (wy + vh).coerceIn(rawTop + 1, decor.height)
+                val cropTop = (rawTop + excludeTopPx).coerceIn(rawTop, (rawBottom - 16).coerceAtLeast(rawTop))
+                val cropBottom = (rawBottom - excludeBottomPx).coerceIn((cropTop + 16).coerceAtMost(rawBottom), rawBottom)
+                if (right - left >= 16 && cropBottom - cropTop >= 16) {
                     val dst = pixelCopyScratch?.takeIf { !it.isRecycled && it.width == bw && it.height == bh }
                         ?: runCatching { Bitmap.createBitmap(bw, bh, Bitmap.Config.RGB_565) }.getOrNull()?.also { pixelCopyScratch = it }
                         ?: return
                     pixelCopyInFlight = true
                     lastWebSnapMs = SystemClock.uptimeMillis()
+                    val capBounds = Rect(left.toFloat(), cropTop.toFloat(), right.toFloat(), cropBottom.toFloat())
                     runCatching {
                         android.view.PixelCopy.request(
                             win,
-                            android.graphics.Rect(left, top, right, bottom),
+                            android.graphics.Rect(left, cropTop, right, cropBottom),
                             dst,
                             { result ->
                                 pixelCopyInFlight = false
@@ -508,6 +514,7 @@ class GlassBackdrop(val parent: GlassBackdrop? = null) {
                                     // Double-buffer swap so HWUI never reads the bitmap while PixelCopy writes it
                                     val prev = webBitmap
                                     webBitmap = dst
+                                    webBounds = capBounds
                                     pixelCopyScratch = prev
                                     tick++
                                 }
@@ -754,7 +761,8 @@ fun GlassBackdropHost(
     enabled: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.low) {
+    val scrollCapturing = LocalViewerScrollBridge.current?.capturingScrollShot == true
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.lightGpu || scrollCapturing) {
         Box(modifier) { content() }
         return
     }
@@ -1113,7 +1121,7 @@ internal fun Modifier.liquidBackdrop(
     touch: GlassTouch? = null
 ): Modifier = composed {
     val backdrop = LocalGlassBackdrop.current
-    if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.low) return@composed this
+    if (backdrop == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S || PerfTier.lightGpu) return@composed this
 
     val holder = remember { GlassLensHolder() }
     val composeDrawScope = remember { CanvasDrawScope() }
@@ -1177,8 +1185,8 @@ internal fun Modifier.liquidBackdrop(
                     val w = size.width.toInt().coerceAtLeast(1)
                     val h = size.height.toInt().coerceAtLeast(1)
 
-                    // Active-resize 0-FBO fast path (prevents 25 GPU FBO reallocations during SearchFab / pill morphs!)
-                    if (holder.lastW > 0 && (abs(holder.lastW - w) > 2 || abs(holder.lastH - h) > 2)) {
+                    // Active-resize 0-FBO fast path (prevents GPU FBO thrash during morphs without flashing on 1-5px jitter)
+                    if (holder.lastW > 0 && (abs(holder.lastW - w) > 6 || abs(holder.lastH - h) > 6)) {
                         holder.lastW = w
                         holder.lastH = h
                         holder.lastSizeChangeMs = now
@@ -1327,7 +1335,7 @@ fun ScrollEdgeBlur(
     modifier: Modifier = Modifier,
     strength: Float = 1f
 ) {
-    if (PerfTier.low) return
+    if (PerfTier.lightGpu || LocalViewerScrollBridge.current?.capturingScrollShot == true) return
     val palette = LocalPalette.current
     val dark = palette.dark
     val intensityState = animateFloatAsState(
@@ -1402,7 +1410,7 @@ fun Modifier.liquidWindowTransform(
     state: GlassWindowDragState,
     maxPullDp: Dp = 52.dp
 ): Modifier = composed {
-    if (PerfTier.low) return@composed this
+    if (PerfTier.lightGpu) return@composed this
     val localDensity = LocalDensity.current
     val maxPullPx = with(localDensity) { maxPullDp.toPx() }.coerceAtLeast(1f)
     this.graphicsLayer {
@@ -1434,7 +1442,7 @@ fun Modifier.liquidWindowHandle(
     dismissThresholdDp: Dp = 74.dp,
     onDismiss: (() -> Unit)? = null
 ): Modifier = composed {
-    if (!enabled || PerfTier.low) return@composed this
+    if (!enabled || PerfTier.lightGpu) return@composed this
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     val localDensity = LocalDensity.current
@@ -1576,7 +1584,7 @@ fun Modifier.liquidOverscrollJelly(
     dismissThresholdDp: Dp = 76.dp,
     onOverscrollDismiss: (() -> Unit)? = null
 ): Modifier = composed {
-    if (PerfTier.low) return@composed this
+    if (PerfTier.lightGpu) return@composed this
     val scope = rememberCoroutineScope()
     val view = LocalView.current
     val localDensity = LocalDensity.current
@@ -1766,7 +1774,7 @@ fun Modifier.liquidScrollCard(
     edgeScale: Float = 0.036f,
     edgeTilt: Float = 2.6f
 ): Modifier = composed {
-    if (PerfTier.low) return@composed this
+    if (PerfTier.lightGpu) return@composed this
     val holder = remember { CardBoundsHolder() }
     this
         .onGloballyPositioned { coords ->

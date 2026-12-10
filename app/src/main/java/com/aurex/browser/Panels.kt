@@ -41,9 +41,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.clickable
 
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.items
@@ -65,11 +67,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -119,8 +122,13 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
     var bmPrivate by remember(panel) {
         mutableStateOf(panel == Panel.Bookmarks && tab?.incognito == true)
     }
+    var bmOpenFolder by remember(panel, bmPrivate) { mutableStateOf<String?>(null) }
+    var bmReorderMode by remember(panel, bmPrivate, bmOpenFolder) { mutableStateOf(false) }
     var editBookmarkTarget by remember { mutableStateOf<Bookmark?>(null) }
     var addingBookmarkInPanel by remember { mutableStateOf(false) }
+    var bmMoveTargets by remember { mutableStateOf<List<Bookmark>?>(null) }
+    var bmFolderEditor by remember { mutableStateOf<Pair<Boolean, String?>?>(null) }
+    var bmDeleteFolderTarget by remember { mutableStateOf<String?>(null) }
 
     val bmExportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/html")
@@ -172,6 +180,50 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
             }
         }
     }
+    var bmSelected by remember(panel, bmPrivate, bmOpenFolder) { mutableStateOf(emptySet<Int>()) }
+    val bmDragSel = remember { DragSelect() }
+    val bmFoldersList by remember(panel, bmPrivate) {
+        derivedStateOf {
+            if (panel != Panel.Bookmarks) emptyList()
+            else s.bookmarkFoldersFor(bmPrivate).toList()
+        }
+    }
+    val bmAllInVault by remember(panel, bmPrivate) {
+        derivedStateOf {
+            if (panel != Panel.Bookmarks) emptyList()
+            else (if (bmPrivate) s.privateBookmarks else s.bookmarks).toList()
+        }
+    }
+    val bmList by remember(panel, bmPrivate, bmOpenFolder) {
+        derivedStateOf {
+            if (panel != Panel.Bookmarks) emptyList()
+            else {
+                val base = bmAllInVault
+                val curFolder = bmOpenFolder
+                if (query.isNotBlank()) {
+                    base.filter { bm ->
+                        (curFolder == null || bm.folder.equals(curFolder, true)) &&
+                            (bm.title.contains(query, true) || bm.url.contains(query, true) || bm.folder.contains(query, true))
+                    }
+                } else if (curFolder != null) {
+                    base.filter { it.folder.equals(curFolder, true) }
+                } else {
+                    base.filter { it.folder.isBlank() }
+                }
+            }
+        }
+    }
+    val bmSelItems by remember(panel, bmPrivate, bmOpenFolder) {
+        derivedStateOf {
+            if (panel != Panel.Bookmarks || bmSelected.isEmpty()) emptyList()
+            else bmList.filter { it.url.hashCode() in bmSelected }
+        }
+    }
+    val bmSelecting = bmSelItems.isNotEmpty()
+    LaunchedEffect(bmSelecting) { if (bmSelecting) { bmOptionsOpen = false; bmReorderMode = false } }
+    LaunchedEffect(query) { if (query.isNotBlank() && bmReorderMode) bmReorderMode = false }
+    fun toggleBmSel(id: Int) { bmSelected = if (id in bmSelected) bmSelected - id else bmSelected + id }
+
     var hiSelected by remember(panel) { mutableStateOf(emptySet<Int>()) }
     val hiDragSel = remember { DragSelect() }
     var hiClearMenuOpen by remember(panel) { mutableStateOf(false) }
@@ -202,23 +254,41 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
     val selecting = selItems.isNotEmpty()
     LaunchedEffect(selecting) { if (selecting) dlOptionsOpen = false }
     fun toggleSel(id: Int) { selected = if (id in selected) selected - id else selected + id }
-    androidx.activity.compose.BackHandler(enabled = selecting || hiSelecting || dlOptionsOpen || bmOptionsOpen || hiClearMenuOpen) {
+    androidx.activity.compose.BackHandler(
+        enabled = selecting || hiSelecting || bmSelecting || bmReorderMode || bmOpenFolder != null ||
+            dlOptionsOpen || bmOptionsOpen || hiClearMenuOpen ||
+            bmMoveTargets != null || bmFolderEditor != null || bmDeleteFolderTarget != null
+    ) {
         when {
+            bmDeleteFolderTarget != null -> bmDeleteFolderTarget = null
+            bmFolderEditor != null -> bmFolderEditor = null
+            bmMoveTargets != null -> bmMoveTargets = null
             dlOptionsOpen -> dlOptionsOpen = false
             bmOptionsOpen -> bmOptionsOpen = false
             hiClearMenuOpen -> hiClearMenuOpen = false
+            bmReorderMode -> bmReorderMode = false
+            bmSelecting -> bmSelected = emptySet()
+            bmOpenFolder != null -> bmOpenFolder = null
             hiSelecting -> hiSelected = emptySet()
             else -> selected = emptySet()
         }
     }
 
     val title = when (panel) {
-        Panel.Bookmarks -> "Bookmarks"
+        Panel.Bookmarks -> bmOpenFolder ?: "Bookmarks"
         Panel.History -> "History"
         else -> "Downloads"
     }
     val subtitle = when (panel) {
-        Panel.Bookmarks -> if (bmPrivate) "${s.privateBookmarks.size} private saved" else "${s.bookmarks.size} saved"
+        Panel.Bookmarks -> {
+            val fCount = bmFoldersList.size
+            val prefix = if (bmPrivate) "Private · " else ""
+            if (bmOpenFolder != null) "$prefix${bmList.size} ${if (bmList.size == 1) "bookmark" else "bookmarks"}"
+            else {
+                val baseTxt = "$prefix${bmAllInVault.size} saved"
+                if (fCount > 0) "$baseTxt · $fCount ${if (fCount == 1) "folder" else "folders"}" else baseTxt
+            }
+        }
         Panel.History -> "${s.history.size} visited"
         else -> {
             val run = s.downloads.items.filter { it.status == DlStatus.RUNNING }
@@ -253,94 +323,235 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
     androidx.compose.runtime.CompositionLocalProvider(LocalLiquidScroll provides liquidScroll) {
         when (panel) {
             Panel.Bookmarks -> {
-                val list by remember(bmPrivate) {
-                    derivedStateOf {
-                        (if (bmPrivate) s.privateBookmarks else s.bookmarks).filter { bm ->
-                            query.isBlank() || bm.title.contains(query, true) || bm.url.contains(query, true)
+                RegisterLazyListForScrollCapture(bmListState)
+                val list = bmList
+                val bmIds = remember(list) { list.map { it.url.hashCode() } }
+                val folders = bmFoldersList
+                val accent = if (bmPrivate) Color(0xFFBF5AF2) else LocalGlassStyle.current.accent
+                val dark = LocalPalette.current.dark
+                val showFoldersSection = bmOpenFolder == null && query.isBlank()
+                val folderReorder = remember(bmPrivate, folders.size) { ReorderState() }
+                val bmReorder = remember(bmPrivate, bmOpenFolder, list.size) { ReorderState() }
+                val folderCounts = remember(bmAllInVault, folders) {
+                    val counts = HashMap<String, Int>()
+                    bmAllInVault.forEach { b ->
+                        if (b.folder.isNotBlank()) {
+                            val k = b.folder.lowercase(java.util.Locale.US)
+                            counts[k] = (counts[k] ?: 0) + 1
                         }
                     }
+                    counts
                 }
                 LazyColumn(
                     state = bmListState,
-                    modifier = Modifier.fillMaxSize().liquidOverscrollJelly().liquidScrollTrack(liquidScroll),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = headerDp + 6.dp, bottom = 104.dp)
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .liquidOverscrollJelly()
+                        .liquidScrollTrack(liquidScroll)
+                        .dragSelect(
+                            ds = bmDragSel,
+                            listState = bmListState,
+                            ids = { bmIds },
+                            selection = { bmSelected },
+                            onSelection = { bmSelected = it },
+                            enabled = !bmReorderMode
+                        ),
+                    contentPadding = PaddingValues(
+                        start = 16.dp, end = 16.dp,
+                        top = headerDp + 6.dp,
+                        bottom = if (bmSelecting) 128.dp else 104.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(VerticalCardGap)
                 ) {
-                    item(key = "bmSeg", contentType = "bmHeader") {
-                        Box(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
-                            GlassSegmented(
-                                options = listOf(
-                                    "Normal  ${s.bookmarks.size}",
-                                    "Private  ${s.privateBookmarks.size}"
-                                ),
-                                selected = if (bmPrivate) 1 else 0,
-                                onSelect = { sel ->
-                                    if (sel == 1 && !bmPrivate) s.requirePrivate { bmPrivate = true }
-                                    else if (sel == 0) bmPrivate = false
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            )
+                    if (bmOpenFolder == null) {
+                        item(key = "bmSeg", contentType = "bmHeader") {
+                            Box(Modifier.fillMaxWidth().padding(bottom = 2.dp)) {
+                                GlassSegmented(
+                                    options = listOf("Normal  ${s.bookmarks.size}", "Private  ${s.privateBookmarks.size}"),
+                                    selected = if (bmPrivate) 1 else 0,
+                                    onSelect = { sel ->
+                                        if (sel == 1 && !bmPrivate) {
+                                            s.requirePrivate { bmOpenFolder = null; bmReorderMode = false; bmPrivate = true }
+                                        } else if (sel == 0) {
+                                            bmOpenFolder = null; bmReorderMode = false; bmPrivate = false
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                    if (bmReorderMode && query.isBlank()) {
+                        item(key = "bmReorderBanner", contentType = "bmBanner") {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(accent.copy(alpha = if (dark) 0.16f else 0.10f), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(AppleIcons.DragHandle, null, tint = accent, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Drag ≡ handle up or down to reorder", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                                Box(
+                                    Modifier.clip(Capsule).background(accent, Capsule).clickableHaptic(kind = Hx.TOGGLE_ON) { bmReorderMode = false }.padding(horizontal = 12.dp, vertical = 5.dp)
+                                ) {
+                                    Text("Done", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                    if (showFoldersSection && !bmSelecting) {
+                        item(key = "bmFolderHeader", contentType = "bmSection") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 1.dp, start = 2.dp, end = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(if (folders.isEmpty()) "Organize with folders" else "Folders", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                Row(
+                                    Modifier
+                                        .clip(Capsule)
+                                        .background(accent.copy(alpha = if (dark) 0.16f else 0.11f), Capsule)
+                                        .clickableHaptic(kind = Hx.TAP) { bmFolderEditor = false to null }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Icon(AppleIcons.Add, null, tint = accent, modifier = Modifier.size(14.dp))
+                                    Text("New folder", color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                        if (folders.isNotEmpty()) {
+                            itemsIndexed(folders, key = { _, f -> "bmf_$f" }, contentType = { _, _ -> "bmFolder" }) { fIdx, fName ->
+                                val fCnt = folderCounts[fName.lowercase(java.util.Locale.US)] ?: 0
+                                val renderFolderCard: @Composable (Boolean, Modifier?) -> Unit = { dragging, handleMod ->
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .groupedSurface(VerticalCardShape, reactive = false)
+                                            .then(if (dragging) Modifier.border(1.4.dp, accent.copy(alpha = 0.75f), VerticalCardShape) else Modifier)
+                                            .then(if (!bmReorderMode) Modifier.clickableHaptic(kind = Hx.TAP) { bmOpenFolder = fName } else Modifier)
+                                            .padding(start = 12.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            Modifier.size(38.dp).clip(RoundedCornerShape(11.dp)).background(accent.copy(alpha = if (dark) 0.20f else 0.13f)),
+                                            contentAlignment = Alignment.Center
+                                        ) { Icon(AppleIcons.FolderZip, null, tint = accent, modifier = Modifier.size(20.dp)) }
+                                        Spacer(Modifier.width(12.dp))
+                                        Column(Modifier.weight(1f)) {
+                                            Text(fName, color = TextPrimary, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(if (fCnt == 0) "Empty folder" else "$fCnt ${if (fCnt == 1) "bookmark" else "bookmarks"}", color = TextSecondary, fontSize = 12.sp, maxLines = 1)
+                                        }
+                                        if (bmReorderMode && handleMod != null) {
+                                            Box(handleMod.size(38.dp).clip(CircleShape), contentAlignment = Alignment.Center) {
+                                                Icon(AppleIcons.DragHandle, "Drag to reorder folder", tint = accent, modifier = Modifier.size(20.dp))
+                                            }
+                                        } else {
+                                            GlassIconButton(AppleIcons.Edit, "Rename folder", onClick = { bmFolderEditor = true to fName }, size = 32.dp, iconSize = 15.dp, filled = false)
+                                            GlassIconButton(AppleIcons.Delete, "Delete folder", onClick = { bmDeleteFolderTarget = fName }, size = 32.dp, iconSize = 15.dp, filled = false)
+                                            Icon(AppleIcons.ChevronRight, null, tint = TextTertiary, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                                if (bmReorderMode) {
+                                    DragReorderRow(item = fName, index = fIdx, items = folders, onReorder = { from, to -> s.reorderBookmarkFolder(from, to, bmPrivate) }, state = folderReorder, itemSpacing = VerticalCardGap) { _, dragging, handleMod ->
+                                        renderFolderCard(dragging, handleMod)
+                                    }
+                                } else {
+                                    Box(Modifier.animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))) { renderFolderCard(false, null) }
+                                }
+                            }
                         }
                     }
                     if (list.isEmpty()) {
+                        if (!showFoldersSection || folders.isEmpty() || query.isNotBlank()) {
                             item(key = "bmEmpty", contentType = "bmEmpty") {
-                                Box(Modifier.fillMaxWidth().padding(top = 48.dp)) {
+                                Box(Modifier.fillMaxWidth().padding(top = 40.dp)) {
                                     EmptyState(
-                                        AppleIcons.Bookmark,
-                                        if (query.isBlank()) "No bookmarks yet" else "No matches",
-                                        if (query.isBlank()) "Use the menu to save pages or import HTML bookmarks."
-                                        else "Try a different search."
+                                        if (bmOpenFolder != null) AppleIcons.FolderZip else AppleIcons.Bookmark,
+                                        when { query.isNotBlank() -> "No matches"; bmOpenFolder != null -> "Folder is empty"; bmPrivate -> "No private bookmarks yet"; else -> "No bookmarks yet" },
+                                        when { query.isNotBlank() -> "Try a different search."; bmOpenFolder != null -> "Tap ⋯ → Add bookmark, or hold bookmarks in the main list and move them here."; else -> "Hold any bookmark to multi-select, or tap ⋯ to add or import bookmarks." }
                                     )
                                 }
                             }
-                        } else {
-                            itemsIndexed(list, key = { _, it -> it.url }, contentType = { _, _ -> "bmRow" }) { i, bm ->
-                                SwipeActionRow(
-                                    enabled = s.swipeDlRightDelete || s.swipeDlLeftShare,
-                                    deleteOn = s.swipeDlRightDelete,
-                                    shareOn = s.swipeDlLeftShare,
-                                    canShare = bm.url.isNotBlank(),
-                                    onDelete = { s.removeBookmark(bm, bmPrivate) },
-                                    onShare = { s.share(bm.url) },
-                                    onShareBlocked = {},
-                                    cornerDp = 26.dp,
-                                    modifier = Modifier.animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
+                        }
+                    } else {
+                        if (showFoldersSection && folders.isNotEmpty()) {
+                            item(key = "bmMainSection", contentType = "bmSection") {
+                                Text("Bookmarks", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 4.dp, bottom = 1.dp, start = 2.dp))
+                            }
+                        }
+                        itemsIndexed(list, key = { _, it -> it.url }, contentType = { _, _ -> "bmRow" }) { idx, bm ->
+                            val bmId = bm.url.hashCode()
+                            val isSel = bmId in bmSelected
+                            val renderBmRow: @Composable (Boolean, Modifier?) -> Unit = { dragging, handleMod ->
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .then(if (!bmReorderMode) Modifier.liquidScrollCard(liquidScroll, edgeScale = 0.020f, edgeTilt = 1.5f) else Modifier)
+                                        .groupedSurface(VerticalCardShape, reactive = false)
+                                        .then(if (dragging) Modifier.border(1.4.dp, accent.copy(alpha = 0.78f), VerticalCardShape) else Modifier.selectableCardHighlight(selected = isSel, accent = accent))
+                                        .then(
+                                            if (!bmReorderMode) {
+                                                Modifier.tapOrHold(
+                                                    onTap = {
+                                                        if (bmSelecting) toggleBmSel(bmId)
+                                                        else { s.openBookmark(bm, bmPrivate); onClose() }
+                                                    },
+                                                    onHold = {},
+                                                    holdEnabled = false,
+                                                    tapKind = if (bmSelecting) (if (isSel) Hx.TOGGLE_OFF else Hx.TOGGLE_ON) else Hx.TAP
+                                                )
+                                            } else Modifier
+                                        )
+                                        .padding(start = 14.dp, end = 10.dp, top = 11.dp, bottom = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    GroupedRow(
-                                        i,
-                                        list.size,
-                                        onClick = {
-                                            tab?.let { s.load(it, bm.url) }
-                                            onClose()
-                                        },
-                                        onLongClick = { editBookmarkTarget = bm }
-                                    ) {
-                                        SiteBadge(hostOf(bm.url), 38.dp)
-                                        Spacer(Modifier.width(12.dp))
-                                        Column(Modifier.weight(1f)) {
-                                            Text(
-                                                bm.title.ifBlank { hostOf(bm.url) },
-                                                color = TextPrimary, fontSize = 16.sp, letterSpacing = (-0.3).sp,
-                                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                hostOf(bm.url).ifBlank { bm.url }, color = TextSecondary, fontSize = 12.sp,
-                                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                                            )
+                                    SelectableDotSlot(selecting = bmSelecting, selected = isSel, accent = accent, endSpace = 12.dp)
+                                    SiteBadge(hostOf(bm.url), 36.dp)
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(bm.title.ifBlank { hostOf(bm.url) }, color = TextPrimary, fontSize = 16.sp, letterSpacing = (-0.3).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            if (query.isNotBlank() && bm.folder.isNotBlank()) {
+                                                Text(
+                                                    bm.folder, color = accent, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                                                    modifier = Modifier.clip(Capsule).background(accent.copy(alpha = 0.14f), Capsule).padding(horizontal = 6.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                            Text(hostOf(bm.url).ifBlank { bm.url }, color = TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                         }
-                                        GlassIconButton(
-                                            AppleIcons.Edit, "Edit bookmark",
-                                            onClick = { editBookmarkTarget = bm },
-                                            size = 32.dp, iconSize = 15.dp, filled = false
-                                        )
-                                        GlassIconButton(
-                                            AppleIcons.Delete, "Remove bookmark",
-                                            onClick = { s.removeBookmark(bm, bmPrivate) },
-                                            size = 32.dp, iconSize = 15.dp, filled = false
-                                        )
+                                    }
+                                    if (bmReorderMode && handleMod != null) {
+                                        Box(handleMod.size(38.dp).clip(CircleShape), contentAlignment = Alignment.Center) {
+                                            Icon(AppleIcons.DragHandle, "Drag to reorder", tint = accent, modifier = Modifier.size(20.dp))
+                                        }
+                                    } else if (!bmSelecting) {
+                                        GlassIconButton(AppleIcons.Edit, "Edit bookmark", onClick = { editBookmarkTarget = bm }, size = 32.dp, iconSize = 15.dp, filled = false)
+                                        GlassIconButton(AppleIcons.Delete, "Remove bookmark", onClick = { s.removeBookmark(bm, bmPrivate) }, size = 32.dp, iconSize = 15.dp, filled = false)
                                     }
                                 }
                             }
+                            if (bmReorderMode && query.isBlank()) {
+                                DragReorderRow(
+                                    item = bm, index = idx, items = list,
+                                    onReorder = { from, to -> if (from in list.indices && to in list.indices) s.reorderBookmarkByUrl(list[from].url, list[to].url, bmPrivate) },
+                                    state = bmReorder, itemSpacing = VerticalCardGap
+                                ) { _, dragging, handleMod -> renderBmRow(dragging, handleMod) }
+                            } else {
+                                SwipeActionRow(
+                                    enabled = (s.swipeDlRightDelete || s.swipeDlLeftShare) && !bmSelecting && !bmDragSel.active,
+                                    deleteOn = s.swipeDlRightDelete, shareOn = s.swipeDlLeftShare, canShare = bm.url.isNotBlank(),
+                                    onDelete = { s.removeBookmark(bm, bmPrivate) }, onShare = { s.share(bm.url) }, onShareBlocked = {},
+                                    cornerDp = VerticalCardRadius,
+                                    modifier = Modifier.animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f)).trackRow(bmId, bmDragSel)
+                                ) { renderBmRow(false, null) }
+                            }
                         }
+                    }
                 }
             }
 
@@ -356,6 +567,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                         )
                     }
                 } else {
+                    RegisterLazyListForScrollCapture(hiListState)
                     val accent = LocalGlassStyle.current.accent
                     LazyColumn(
                         state = hiListState,
@@ -366,7 +578,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                             .dragSelect(
                                 ds = hiDragSel,
                                 listState = hiListState,
-                                ids = { list.map { it.id } },
+                                ids = remember(list) { val ids = list.map { it.id }; { ids } },
                                 selection = { hiSelected },
                                 onSelection = { hiSelected = it }
                             ),
@@ -374,7 +586,8 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                             start = 16.dp, end = 16.dp,
                             top = headerDp + 6.dp,
                             bottom = if (hiSelecting) 128.dp else 104.dp
-                        )
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(VerticalCardGap)
                     ) {
                         itemsIndexed(list, key = { _, it -> it.id }, contentType = { _, _ -> "hiRow" }) { i, h ->
                             val isSel = h.id in hiSelected
@@ -386,7 +599,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                                 onDelete = { s.deleteHistory(h) },
                                 onShare = { s.share(h.url) },
                                 onShareBlocked = {},
-                                cornerDp = 26.dp,
+                                cornerDp = VerticalCardRadius,
                                 modifier = Modifier
                                     .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
                                     .trackRow(h.id, hiDragSel)
@@ -427,6 +640,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                         map
                     }
                 }
+                RegisterLazyListForScrollCapture(dlListState)
                 LaunchedEffect(dlCategory) {
                     dlListState.scrollToItem(0)
                 }
@@ -439,11 +653,11 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                         .dragSelect(
                             ds = dragSel,
                             listState = dlListState,
-                            ids = { list.map { it.id } },
+                            ids = remember(list) { val ids = list.map { it.id }; { ids } },
                             selection = { selected },
                             onSelection = { selected = it }
                         ),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = headerDp + 8.dp, bottom = 108.dp)
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = headerDp + 8.dp, bottom = if (selecting) 128.dp else 108.dp)
                 ) {
                     item(key = "dlCats", contentType = "dlHeaderStrip") {
                         val accent = LocalGlassStyle.current.accent
@@ -616,7 +830,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                                 .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 420f))
                                 .trackRow(d.id, dragSel)
                                 .liquidScrollCard(liquidScroll, edgeScale = 0.028f, edgeTilt = 2.0f)
-                                .padding(bottom = 12.dp)
+                                .padding(bottom = VerticalCardGap)
                         ) {
                             SwipeActionRow(
                                 enabled = !selecting && !dragSel.active,
@@ -629,7 +843,7 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                                     else s.notify("File not found")
                                 },
                                 onShareBlocked = { s.notify("Only finished downloads can be shared") },
-                                cornerDp = 26.dp
+                                cornerDp = VerticalCardRadius
                             ) {
                                 DownloadCard(
                                     s, d,
@@ -656,11 +870,21 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
             strength = 0.94f,
             modifier = Modifier.align(Alignment.TopCenter)
         )
+        val panelScrollBridge = LocalViewerScrollBridge.current
+        var headerBottomWinPx by remember { mutableIntStateOf(0) }
+        LaunchedEffect(panel, headerBottomWinPx) {
+            if (headerBottomWinPx > 0) panelScrollBridge?.updateActiveViewport(headerBottomWinPx, 0)
+        }
         Box(
             Modifier
                 .align(Alignment.TopCenter)
                 .fillMaxWidth()
                 .onSizeChanged { headerPx = it.height }
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) {
+                        headerBottomWinPx = coords.boundsInWindow().bottom.toInt()
+                    }
+                }
         ) {
             val bs = 44.dp
             val headerActions: @Composable RowScope.() -> Unit = {
@@ -704,6 +928,19 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                     )
                 }
                 if (panel == Panel.Bookmarks) {
+                    val canReorder = query.isBlank() && (bmList.size > 1 || (bmOpenFolder == null && bmFoldersList.size > 1))
+                    if (canReorder || bmReorderMode) {
+                        val bmAcc = if (bmPrivate) Color(0xFFBF5AF2) else LocalGlassStyle.current.accent
+                        GlassIconButton(
+                            AppleIcons.SwapVert,
+                            if (bmReorderMode) "Done reordering" else "Reorder bookmarks",
+                            onClick = { bmReorderMode = !bmReorderMode },
+                            size = bs, iconSize = 20.dp,
+                            tint = if (bmReorderMode) bmAcc else TextPrimary,
+                            filled = false
+                        )
+                        Spacer(Modifier.width(2.dp))
+                    }
                     GlassIconButton(
                         AppleIcons.MoreVert, "Bookmark options",
                         onClick = { bmOptionsOpen = !bmOptionsOpen },
@@ -719,22 +956,15 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                     label = "dlHeader"
                 ) { sel ->
                     if (sel) {
-                        SelectionHeader(
+                        UnifiedSelectionHeader(
                             count = selItems.size,
                             total = dlList.size,
                             allSelected = dlList.isNotEmpty() && dlList.all { it.id in selected },
-                            canShare = selItems.any { it.status == DlStatus.DONE },
-                            onClose = { selected = emptySet() },
-                            onSelectAll = {
+                            onCancel = { selected = emptySet() },
+                            onToggleSelectAll = {
                                 selected = if (dlList.isNotEmpty() && dlList.all { it.id in selected }) emptySet()
                                 else dlList.map { it.id }.toSet()
-                            },
-                            onShare = {
-                                val ready = selItems.filter { it.status == DlStatus.DONE && it.file.exists() }
-                                if (ready.isEmpty()) s.notify("Only finished downloads can be shared")
-                                else DownloadManager.shareMany(ctx, ready)
-                            },
-                            onDelete = { confirmBulkDelete = true }
+                            }
                         )
                     } else {
                         DownloadsHeader(title, run.size, run.sumOf { it.speed }, s.downloads.items.size, onClose, headerActions)
@@ -747,12 +977,12 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                     label = "hiHeader"
                 ) { sel ->
                     if (sel) {
-                        HistorySelectionHeader(
+                        UnifiedSelectionHeader(
                             count = hiSelItems.size,
                             total = hiList.size,
                             allSelected = hiList.isNotEmpty() && hiList.all { it.id in hiSelected },
                             onCancel = { hiSelected = emptySet() },
-                            onSelectAll = {
+                            onToggleSelectAll = {
                                 hiSelected = if (hiList.isNotEmpty() && hiList.all { it.id in hiSelected }) emptySet()
                                 else hiList.map { it.id }.toSet()
                             }
@@ -762,46 +992,130 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                     }
                 }
             } else {
-                ScreenHeader(title, subtitle, onClose, headerActions)
+                androidx.compose.animation.AnimatedContent(
+                    targetState = bmSelecting,
+                    transitionSpec = { fadeIn(tween(110, easing = AurexMotion.EaseApple)) togetherWith fadeOut(tween(75, easing = AurexMotion.EaseExit)) },
+                    label = "bmHeader"
+                ) { sel ->
+                    if (sel) {
+                        UnifiedSelectionHeader(
+                            count = bmSelItems.size,
+                            total = bmList.size,
+                            allSelected = bmList.isNotEmpty() && bmList.all { it.url.hashCode() in bmSelected },
+                            onCancel = { bmSelected = emptySet() },
+                            onToggleSelectAll = {
+                                bmSelected = if (bmList.isNotEmpty() && bmList.all { it.url.hashCode() in bmSelected }) emptySet()
+                                else bmList.map { it.url.hashCode() }.toSet()
+                            }
+                        )
+                    } else {
+                        ScreenHeader(
+                            title = title,
+                            subtitle = subtitle,
+                            onClose = {
+                                when {
+                                    bmReorderMode -> bmReorderMode = false
+                                    bmOpenFolder != null -> bmOpenFolder = null
+                                    else -> onClose()
+                                }
+                            },
+                            trailing = headerActions
+                        )
+                    }
+                }
             }
         }
 
+        val anyPanelSel = (panel == Panel.Downloads && selecting) ||
+            (panel == Panel.History && hiSelecting) ||
+            (panel == Panel.Bookmarks && bmSelecting)
         ScrollEdgeBlur(
             isTop = false,
             active = true,
-            height = if (panel == Panel.History && hiSelecting) 96.dp else 74.dp,
+            height = if (anyPanelSel) 96.dp else 74.dp,
             strength = 0.65f,
             modifier = Modifier.align(Alignment.BottomCenter)
         )
-        if (panel == Panel.History && hiSelecting) {
-            HistorySelectionActionBar(
-                canOpen = hiSelItems.any { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) },
-                onReopen = {
+        if (panel == Panel.Downloads && selecting) {
+            val canShareDl = selItems.any { it.status == DlStatus.DONE && it.file.exists() }
+            UnifiedSelectionActionBar(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .comfortableNavBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                UnifiedSelectionAction(AppleIcons.Share, "Share", TextPrimary, enabled = canShareDl) {
+                    val ready = selItems.filter { it.status == DlStatus.DONE && it.file.exists() }
+                    if (ready.isEmpty()) s.notify("Only finished downloads can be shared")
+                    else DownloadManager.shareMany(ctx, ready)
+                }
+                UnifiedSelectionAction(AppleIcons.Delete, "Delete", BadText) {
+                    confirmBulkDelete = true
+                }
+            }
+        } else if (panel == Panel.Bookmarks && bmSelecting) {
+            val canOpen = bmSelItems.any { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+            UnifiedSelectionActionBar(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .comfortableNavBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                UnifiedSelectionAction(
+                    AppleIcons.Tabs,
+                    if (bmPrivate) "Private" else "Open",
+                    if (bmPrivate) Color(0xFFBF5AF2) else LocalGlassStyle.current.accent,
+                    enabled = canOpen
+                ) {
+                    val chosen = bmSelItems.toList()
+                    bmSelected = emptySet()
+                    s.openBookmarksMany(chosen, bmPrivate)
+                    onClose()
+                }
+                UnifiedSelectionAction(AppleIcons.FolderZip, "Move", TextPrimary) {
+                    bmMoveTargets = bmSelItems.toList()
+                }
+                UnifiedSelectionAction(AppleIcons.Share, "Share", TextPrimary, enabled = canOpen) {
+                    val chosen = bmSelItems.toList()
+                    bmSelected = emptySet()
+                    s.shareBookmarksMany(chosen)
+                }
+                UnifiedSelectionAction(AppleIcons.Delete, "Delete", BadText) {
+                    val chosen = bmSelItems.toList()
+                    bmSelected = emptySet()
+                    s.removeBookmarksMany(chosen, bmPrivate)
+                }
+            }
+        } else if (panel == Panel.History && hiSelecting) {
+            val canOpen = hiSelItems.any { it.url.startsWith("http://", true) || it.url.startsWith("https://", true) }
+            UnifiedSelectionActionBar(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .comfortableNavBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+            ) {
+                UnifiedSelectionAction(AppleIcons.Tabs, "Reopen", LocalGlassStyle.current.accent, enabled = canOpen) {
                     val chosen = hiSelItems.toList()
                     hiSelected = emptySet()
                     s.reopenHistoryMany(chosen)
                     onClose()
-                },
-                onBookmark = {
+                }
+                UnifiedSelectionAction(AppleIcons.Bookmark, "Bookmark", TextPrimary, enabled = canOpen) {
                     val chosen = hiSelItems.toList()
                     hiSelected = emptySet()
                     s.bookmarkHistoryMany(chosen)
-                },
-                onShare = {
+                }
+                UnifiedSelectionAction(AppleIcons.Share, "Share", TextPrimary, enabled = canOpen) {
                     val chosen = hiSelItems.toList()
                     hiSelected = emptySet()
                     s.shareHistoryMany(chosen)
-                },
-                onDelete = {
+                }
+                UnifiedSelectionAction(AppleIcons.Delete, "Delete", BadText) {
                     val chosen = hiSelItems.toList()
                     hiSelected = emptySet()
                     s.deleteHistoryMany(chosen)
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 14.dp)
-            )
+                }
+            }
         } else {
             StandardSearchFab(
                 query = query,
@@ -883,16 +1197,39 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(13.dp))
-                        .clickableHaptic {
-                            bmOptionsOpen = false
-                            addingBookmarkInPanel = true
-                        }
+                        .clickableHaptic { bmOptionsOpen = false; addingBookmarkInPanel = true }
                         .padding(horizontal = 8.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(AppleIcons.Add, null, tint = LocalGlassStyle.current.accent, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))
                     Text("Add bookmark", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                }
+                Box(Modifier.fillMaxWidth().height(0.5.dp).background(Separator))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(13.dp))
+                        .clickableHaptic { bmOptionsOpen = false; bmFolderEditor = false to null }
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(AppleIcons.FolderZip, null, tint = LocalGlassStyle.current.accent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("New folder", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+                }
+                Box(Modifier.fillMaxWidth().height(0.5.dp).background(Separator))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(13.dp))
+                        .clickableHaptic { bmOptionsOpen = false; bmReorderMode = !bmReorderMode }
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(AppleIcons.SwapVert, null, tint = LocalGlassStyle.current.accent, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text(if (bmReorderMode) "Done reordering" else "Reorder bookmarks", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                 }
                 Box(Modifier.fillMaxWidth().height(0.5.dp).background(Separator))
                 Row(
@@ -937,29 +1274,193 @@ private fun LibraryPanel(s: BrowserState, panel: Panel, onClose: () -> Unit, onP
         BookmarkEditDialog(
             existing = targetBm,
             privateMode = bmPrivate,
-            onDismiss = {
-                addingBookmarkInPanel = false
-                editBookmarkTarget = null
-            },
+            availableFolders = bmFoldersList,
+            initialFolder = targetBm?.folder ?: bmOpenFolder.orEmpty(),
+            onCreateFolder = { name -> s.createBookmarkFolder(name, bmPrivate) },
+            onDismiss = { addingBookmarkInPanel = false; editBookmarkTarget = null },
             onDelete = targetBm?.let { target ->
-                {
-                    s.removeBookmark(target, bmPrivate)
-                    editBookmarkTarget = null
-                    s.notify("Bookmark removed")
-                }
+                { s.removeBookmark(target, bmPrivate); editBookmarkTarget = null; s.notify("Bookmark removed") }
             },
-            onSave = { title, url ->
-                val ok = if (targetBm != null) {
-                    s.updateBookmark(targetBm, title, url, bmPrivate)
-                } else {
-                    s.addCustomBookmark(url, title, bmPrivate)
-                }
-                if (ok) {
-                    addingBookmarkInPanel = false
-                    editBookmarkTarget = null
-                }
+            onSave = { title, url, folder ->
+                val ok = if (targetBm != null) s.updateBookmark(targetBm, title, url, bmPrivate, folder)
+                else s.addCustomBookmark(url, title, bmPrivate, folder)
+                if (ok) { addingBookmarkInPanel = false; editBookmarkTarget = null }
             }
         )
+    }
+
+    bmFolderEditor?.let { (isRename, oldName) ->
+        var draft by remember(isRename, oldName) { mutableStateOf(oldName.orEmpty()) }
+        val bmAcc = if (bmPrivate) Color(0xFFBF5AF2) else LocalGlassStyle.current.accent
+        Box(
+            Modifier.fillMaxSize().background(scrim(0.48f)).clickable(remember { MutableInteractionSource() }, null) { bmFolderEditor = null },
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                Modifier
+                    .statusBarsPadding()
+                    .comfortableNavOrImePadding()
+                    .padding(horizontal = 20.dp)
+                    .widthIn(max = 356.dp)
+                    .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
+                    .clickable(remember { MutableInteractionSource() }, null) {}
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(if (isRename) "Rename folder" else if (bmPrivate) "New private folder" else "New folder", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Box(Modifier.fillMaxWidth().glassTile(RoundedCornerShape(12.dp), 0.13f).padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    if (draft.isEmpty()) Text("Folder name", color = TextTertiary, fontSize = 14.sp)
+                    androidx.compose.foundation.text.BasicTextField(
+                        value = draft,
+                        onValueChange = { if (it.length <= 40) draft = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = TextPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.Medium),
+                        cursorBrush = androidx.compose.ui.graphics.SolidColor(bmAcc),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    GlassPillButton("Cancel", onClick = { bmFolderEditor = null })
+                    Spacer(Modifier.width(8.dp))
+                    GlassPillButton(if (isRename) "Rename" else "Create", onClick = {
+                        if (isRename && oldName != null) {
+                            if (s.renameBookmarkFolder(oldName, draft, bmPrivate)) {
+                                if (bmOpenFolder.equals(oldName, true)) bmOpenFolder = draft.trim().take(40)
+                                bmFolderEditor = null
+                            }
+                        } else if (s.createBookmarkFolder(draft, bmPrivate) != null) bmFolderEditor = null
+                    }, accent = true)
+                }
+            }
+        }
+    }
+
+    bmMoveTargets?.let { targets ->
+        val bmAcc = if (bmPrivate) Color(0xFFBF5AF2) else LocalGlassStyle.current.accent
+        var newFolderMode by remember { mutableStateOf(false) }
+        var newFolderName by remember { mutableStateOf("") }
+        Box(
+            Modifier.fillMaxSize().background(scrim(0.48f)).clickable(remember { MutableInteractionSource() }, null) { bmMoveTargets = null },
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                Modifier
+                    .statusBarsPadding()
+                    .comfortableNavOrImePadding()
+                    .padding(horizontal = 20.dp)
+                    .widthIn(max = 368.dp)
+                    .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
+                    .clickable(remember { MutableInteractionSource() }, null) {}
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(if (targets.size == 1) "Move bookmark to folder" else "Move ${targets.size} bookmarks to folder", color = TextPrimary, fontSize = 16.5.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(TextPrimary.copy(alpha = 0.06f), RoundedCornerShape(13.dp))
+                        .clickableHaptic { s.moveBookmarksToFolder(targets, "", bmPrivate); bmSelected = emptySet(); bmMoveTargets = null }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(AppleIcons.Bookmark, null, tint = bmAcc, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("Main (No folder)", color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+                bmFoldersList.forEach { fname ->
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(TextPrimary.copy(alpha = 0.06f), RoundedCornerShape(13.dp))
+                            .clickableHaptic { s.moveBookmarksToFolder(targets, fname, bmPrivate); bmSelected = emptySet(); bmMoveTargets = null }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(AppleIcons.FolderZip, null, tint = bmAcc, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text(fname, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                if (newFolderMode) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(Modifier.weight(1f).glassTile(RoundedCornerShape(12.dp), 0.13f).padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            if (newFolderName.isEmpty()) Text("New folder name", color = TextTertiary, fontSize = 13.5.sp)
+                            androidx.compose.foundation.text.BasicTextField(
+                                value = newFolderName,
+                                onValueChange = { if (it.length <= 40) newFolderName = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+                                cursorBrush = androidx.compose.ui.graphics.SolidColor(bmAcc),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        GlassPillButton("Move", onClick = {
+                            val created = s.createBookmarkFolder(newFolderName, bmPrivate)
+                            if (created != null) { s.moveBookmarksToFolder(targets, created, bmPrivate); bmSelected = emptySet(); bmMoveTargets = null }
+                        }, accent = true)
+                    }
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).background(bmAcc.copy(alpha = 0.14f), RoundedCornerShape(13.dp))
+                            .clickableHaptic { newFolderMode = true; newFolderName = "" }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(AppleIcons.Add, null, tint = bmAcc, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("Create new folder & move", color = bmAcc, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+
+    bmDeleteFolderTarget?.let { folderToDel ->
+        val countInFolder = bmAllInVault.count { it.folder.equals(folderToDel, true) }
+        Box(
+            Modifier.fillMaxSize().background(scrim(0.48f)).clickable(remember { MutableInteractionSource() }, null) { bmDeleteFolderTarget = null },
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                Modifier
+                    .statusBarsPadding()
+                    .comfortableNavBarsPadding()
+                    .padding(horizontal = 20.dp)
+                    .widthIn(max = 356.dp)
+                    .liquidGlass(CardShape, 1.24f, 0.06f, reactive = false, blurProgress = { 1f })
+                    .clickable(remember { MutableInteractionSource() }, null) {}
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Delete \"$folderToDel\"?", color = TextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    if (countInFolder == 0) "This empty folder will be removed."
+                    else "This folder contains $countInFolder ${if (countInFolder == 1) "bookmark" else "bookmarks"}. Choose what to do with them.",
+                    color = TextSecondary, fontSize = 13.5.sp
+                )
+                if (countInFolder > 0) {
+                    GlassPillButton(
+                        "Keep bookmarks in Main list",
+                        onClick = {
+                            s.deleteBookmarkFolder(folderToDel, deleteBookmarks = false, privateMode = bmPrivate)
+                            if (bmOpenFolder.equals(folderToDel, true)) bmOpenFolder = null
+                            bmDeleteFolderTarget = null
+                        },
+                        accent = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                    GlassPillButton("Cancel", onClick = { bmDeleteFolderTarget = null })
+                    Spacer(Modifier.width(8.dp))
+                    GlassPillButton(
+                        if (countInFolder > 0) "Delete all" else "Delete",
+                        onClick = {
+                            s.deleteBookmarkFolder(folderToDel, deleteBookmarks = true, privateMode = bmPrivate)
+                            if (bmOpenFolder.equals(folderToDel, true)) bmOpenFolder = null
+                            bmDeleteFolderTarget = null
+                        },
+                        accentColor = BadText
+                    )
+                }
+            }
+        }
     }
 
     if (panel == Panel.Downloads) {
@@ -1409,20 +1910,8 @@ private fun DownloadCard(
                 val sc = pop.value
                 if (sc != 1f) { scaleX = sc; scaleY = sc }
             }
-            .groupedSurface(CardShape, reactive = false)
-            .drawWithContent {
-                drawContent()
-                val sa = selAState.value.coerceIn(0f, 1f)
-                if (sa > 0.005f) {
-                    val cr = androidx.compose.ui.geometry.CornerRadius(26.dp.toPx())
-                    drawRoundRect(style.accent.copy(alpha = 0.14f * sa), cornerRadius = cr)
-                    drawRoundRect(
-                        style.accent.copy(alpha = sa),
-                        cornerRadius = cr,
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx())
-                    )
-                }
-            }
+            .groupedSurface(VerticalCardShape, reactive = false)
+            .selectableCardHighlight(selected = selected, accent = style.accent)
             .tapOrHold(
                 onHold = {},
                 holdEnabled = false,
@@ -1439,19 +1928,10 @@ private fun DownloadCard(
                 } else expanded = !expanded
                 }
             )
-            .padding(horizontal = 14.dp, vertical = 14.dp)
+            .padding(top = 14.dp, bottom = if (expanded) 0.dp else 14.dp)
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            AnimatedVisibility(
-                visible = selecting,
-                enter = fadeIn(tween(160)) + androidx.compose.animation.expandHorizontally(spring(dampingRatio = 0.85f, stiffness = 500f)),
-                exit = fadeOut(tween(100)) + androidx.compose.animation.shrinkHorizontally(tween(160))
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SelectDot(selected, mainColor)
-                    Spacer(Modifier.width(12.dp))
-                }
-            }
+        Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+            SelectableDotSlot(selecting = selecting, selected = selected, accent = mainColor, endSpace = 12.dp)
             FileThumb(
                 file = d.file,
                 ready = done,
@@ -1506,10 +1986,17 @@ private fun DownloadCard(
                     }
                 }
                 val note = d.statusNote?.takeIf { (running || d.status == DlStatus.QUEUED) && it.isNotBlank() }
+                val etaStr = if (isDownloading && d.eta in 1L..86_400L) {
+                    when {
+                        d.eta < 60L -> "${d.eta}s left"
+                        d.eta < 3600L -> "${(d.eta + 30L) / 60L}m left"
+                        else -> "${d.eta / 3600L}h ${(d.eta % 3600L) / 60L}m left"
+                    }
+                } else ""
                 val sizeDetail = when {
                     done -> formatBytes(maxOf(d.total, d.done))
                     d.status == DlStatus.FAILED -> d.error.orEmpty()
-                    d.shownTotal > 0 -> formatBytes(d.done) + " of " + (if (d.totalIsEstimate) "~" else "") + formatBytes(d.shownTotal)
+                    d.shownTotal > 0 -> formatBytes(d.done) + " of " + (if (d.totalIsEstimate) "~" else "") + formatBytes(d.shownTotal) + (if (etaStr.isNotEmpty()) " · $etaStr" else "")
                     d.done > 0 -> formatBytes(d.done)
                     else -> ""
                 }
@@ -1522,10 +2009,11 @@ private fun DownloadCard(
                         when (d.status) {
                             DlStatus.RUNNING -> when {
                                 note != null -> note
-                                d.phase == DlPhase.INITIALIZING -> "Initializing"
-                                d.phase == DlPhase.MERGING -> "Merging"
-                                d.phase == DlPhase.FINISHING -> "Finishing"
-                                else -> "Downloading · ${(rawProgress * 100).toInt()}%"
+                                d.phase == DlPhase.INITIALIZING -> "Initializing…"
+                                d.phase == DlPhase.MERGING -> if (d.ytQuality.audio) "Converting audio…" else "Merging audio & video…"
+                                d.phase == DlPhase.FINISHING -> "Saving file…"
+                                rawProgress > 0.005f -> "Downloading · ${(rawProgress * 100).toInt()}%"
+                                else -> "Downloading…"
                             }
                             DlStatus.DONE -> "Completed"
                             DlStatus.PAUSED -> "Paused"
@@ -1544,7 +2032,7 @@ private fun DownloadCard(
                         )
                     }
                 }
-                val showSpeedRow = isDownloading && note == null && d.speed > 0
+                val showSpeedRow = isDownloading && d.speed > 0
                 if ((detail.isNotEmpty() || showSpeedRow) && !done && d.status != DlStatus.FAILED) {
                     Spacer(Modifier.height(3.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1604,6 +2092,7 @@ private fun DownloadCard(
             Box(
                 Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 14.dp)
                     .height(5.dp)
                     .clip(Capsule)
                     .background(TextPrimary.copy(alpha = 0.10f))
@@ -1626,15 +2115,20 @@ private fun DownloadCard(
             enter = fadeIn(tween(160, easing = AurexMotion.EaseApple)) + expandVertically(AurexMotion.SizeSpring),
             exit = fadeOut(tween(110, easing = AurexMotion.EaseExit)) + shrinkVertically(tween(145, easing = AurexMotion.EaseExit))
         ) {
-            Column(Modifier.fillMaxWidth().padding(top = 14.dp)) {
+            Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
                 d.error?.takeIf { d.status == DlStatus.FAILED }?.let {
-                    Text(it, color = BadText, fontSize = 12.5.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        it, color = BadText, fontSize = 12.5.sp, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 14.dp)
+                    )
                     Spacer(Modifier.height(10.dp))
                 }
                 // The \/ arrow: how this download is divided and how every part is doing.
                 // (only when the download really is divided into parts; otherwise nothing is shown)
                 if (!done && hasParts(d)) {
-                    PartsBlock(d, mainColor)
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+                        PartsBlock(d, mainColor)
+                    }
                     Spacer(Modifier.height(14.dp))
                 }
                 val shaHash = d.verifiedSha256
@@ -1645,7 +2139,7 @@ private fun DownloadCard(
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 10.dp)
+                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(TextPrimary.copy(alpha = 0.06f), RoundedCornerShape(12.dp))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -1668,7 +2162,11 @@ private fun DownloadCard(
                     }
                 }
                 Row(
-                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    Modifier
+                        .fillMaxWidth()
+                        .excludeFromParentSwipe()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -1691,6 +2189,11 @@ private fun DownloadCard(
                                     }
                                 }
                             }
+                        }
+                        if (DownloadManager.isApk(d)) {
+                            DlChip(AppleIcons.Installer, "Install", LocalGlassStyle.current.accent) { DownloadManager.open(ctx, d) }
+                        } else {
+                            DlChip(AppleIcons.OpenInBrowser, "Open with", TextPrimary) { DownloadManager.openExternal(ctx, d) }
                         }
                         DlChip(AppleIcons.Share, "Share", TextPrimary) { DownloadManager.share(ctx, d) }
                         DlChip(AppleIcons.FolderZip, "Folder", TextPrimary) {
@@ -1832,6 +2335,10 @@ fun launchPlayer(
             if (!keepLandscape || w.height <= 0) -1f
             else { val loc = IntArray(2); w.getLocationOnScreen(loc); loc[1] + w.height / 2f }
         } ?: -1f
+        val isConfirmedHls = tab != null && (url in tab.hlsUrls || url in tab.hlsMasterUrls)
+        val mergedCookie = if (tab?.incognito == true) null else {
+            siteCookie(url)?.takeIf { it.isNotBlank() } ?: siteCookie(pageUrl)
+        }
         val intent = Intent(ctx, PlayerActivity::class.java)
             .putExtra("url", url)
             .putExtra("audioUrl", audioUrl)
@@ -1839,7 +2346,11 @@ fun launchPlayer(
             .putExtra("referer", tab?.mediaRef?.get(url) ?: pageUrl)   // the embed player's address when the link came from one
             .putExtra("pageUrl", pageUrl)
             .putExtra("ua", tab?.web?.settings?.userAgentString)
-            .putExtra("cookie", siteCookie(url))
+            .putExtra("cookie", mergedCookie)
+            .putExtra("forceHls", isConfirmedHls || mediaKind(url) == "HLS")
+            .putExtra("incognito", tab?.incognito == true)
+        val tabSubs = tab?.let { t -> synchronized(t.subUrls) { ArrayList(t.subUrls.keys) } }.orEmpty()
+        if (tabSubs.isNotEmpty()) intent.putStringArrayListExtra("subUrls", ArrayList(tabSubs))
         if (accent != null) intent.putExtra("accent", accent)
         if (height > 0) intent.putExtra("height", height)
         // A quality switch made from the in-app player keeps the screen EXACTLY as it is now: a landscape screen stays
@@ -1889,13 +2400,11 @@ private fun HistorySelectableRow(
     onTap: () -> Unit,
     onRemove: () -> Unit
 ) {
-    val r = 26.dp
-    val shape = RoundedCornerShape(
-        topStart = if (index == 0) r else 0.dp,
-        topEnd = if (index == 0) r else 0.dp,
-        bottomStart = if (index == count - 1) r else 0.dp,
-        bottomEnd = if (index == count - 1) r else 0.dp
-    )
+    @Suppress("UNUSED_EXPRESSION")
+    index
+    @Suppress("UNUSED_EXPRESSION")
+    count
+    val shape = VerticalCardShape
     val liquidScroll = LocalLiquidScroll.current
     val dark = LocalPalette.current.dark
     Column(
@@ -1905,13 +2414,8 @@ private fun HistorySelectableRow(
                 if (liquidScroll != null) Modifier.liquidScrollCard(liquidScroll, edgeScale = 0.020f, edgeTilt = 1.5f)
                 else Modifier
             )
-            .groupedSurface(shape, reactive = true)
-            .then(
-                if (selected) Modifier
-                    .background(accent.copy(alpha = if (dark) 0.16f else 0.10f), shape)
-                    .border(1.dp, accent.copy(alpha = 0.52f), shape)
-                else Modifier
-            )
+            .groupedSurface(shape, reactive = false)
+            .selectableCardHighlight(selected = selected, accent = accent)
     ) {
         Row(
             Modifier
@@ -1925,16 +2429,7 @@ private fun HistorySelectableRow(
                 .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AnimatedVisibility(
-                visible = selecting,
-                enter = fadeIn(tween(150)) + androidx.compose.animation.expandHorizontally(spring(dampingRatio = 0.85f, stiffness = 500f)),
-                exit = fadeOut(tween(100)) + androidx.compose.animation.shrinkHorizontally(tween(150))
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SelectDot(selected, accent)
-                    Spacer(Modifier.width(12.dp))
-                }
-            }
+            SelectableDotSlot(selecting = selecting, selected = selected, accent = accent, endSpace = 12.dp)
             SiteBadge(hostOf(entry.url), 34.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -1960,119 +2455,6 @@ private fun HistorySelectableRow(
                 )
             }
         }
-        if (index < count - 1) {
-            Box(
-                Modifier
-                    .padding(start = 58.dp)
-                    .fillMaxWidth()
-                    .height(0.5.dp)
-                    .background(Separator)
-            )
-        }
-    }
-}
-
-@Composable
-private fun HistorySelectionHeader(
-    count: Int,
-    total: Int,
-    allSelected: Boolean,
-    onCancel: () -> Unit,
-    onSelectAll: () -> Unit
-) {
-    val style = LocalGlassStyle.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
-            GlassIconButton(AppleIcons.Close, "Cancel selection", onClick = onCancel, size = 44.dp, iconSize = 20.dp, filled = false)
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                "$count selected",
-                color = TextPrimary,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.2.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(2.dp))
-            Row(
-                Modifier
-                    .clip(Capsule)
-                    .background(style.accent.copy(alpha = 0.16f), Capsule)
-                    .clickableHaptic { onSelectAll() }
-                    .padding(horizontal = 10.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    if (allSelected) "Deselect all" else "Select all ($total)",
-                    color = style.accent,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun HistorySelectionActionBar(
-    canOpen: Boolean,
-    onReopen: () -> Unit,
-    onBookmark: () -> Unit,
-    onShare: () -> Unit,
-    onDelete: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val style = LocalGlassStyle.current
-    Row(
-        modifier
-            .fillMaxWidth()
-            .liquidGlass(Capsule, 1.20f, 0.04f, reactive = true)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceEvenly
-    ) {
-        HistoryDockAction(AppleIcons.Tabs, "Reopen", style.accent, canOpen, onReopen)
-        HistoryDockAction(AppleIcons.Bookmark, "Bookmark", TextPrimary, canOpen, onBookmark)
-        HistoryDockAction(AppleIcons.Share, "Share", TextPrimary, canOpen, onShare)
-        HistoryDockAction(AppleIcons.Delete, "Delete", Bad, true, onDelete)
-    }
-}
-
-@Composable
-private fun HistoryDockAction(
-    icon: ImageVector,
-    label: String,
-    tint: Color,
-    enabled: Boolean,
-    onClick: () -> Unit
-) {
-    Column(
-        Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .then(if (enabled) Modifier.clickableHaptic(onClick = onClick) else Modifier)
-            .padding(horizontal = 10.dp, vertical = 4.dp)
-            .graphicsLayer { alpha = if (enabled) 1f else 0.38f },
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Icon(icon, label, tint = tint, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.height(2.dp))
-        Text(
-            label,
-            color = if (tint == Bad) BadText else TextSecondary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            softWrap = false
-        )
     }
 }
 

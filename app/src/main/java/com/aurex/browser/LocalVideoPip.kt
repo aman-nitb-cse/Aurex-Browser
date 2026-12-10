@@ -25,6 +25,7 @@ internal data class ReclaimedLocalVideo(
     val pageUrl: String?,
     val title: String,
     val isLocal: Boolean,
+    val isPrivate: Boolean,
     val posKey: String,
     val contentSize: Long,
     val queueUris: List<String>,
@@ -62,6 +63,8 @@ internal object LocalVideoPip {
     var pageUrl by mutableStateOf<String?>(null)
         private set
     var isLocal by mutableStateOf(true)
+        private set
+    var isPrivate by mutableStateOf(false)
         private set
     var aspectRatio by mutableFloatStateOf(16f / 9f)
         private set
@@ -156,13 +159,13 @@ internal object LocalVideoPip {
         if (!active || player == null) return
         val playing = isPlaying
         if (!playing && !MediaCoordinator.isOwner(MediaOwner.LOCAL_VIDEO_PIP)) return
-        val artTargetUrl = if (isLocal) url else (pageUrl?.takeIf { it.isNotBlank() } ?: url)
-        val hostLabel = if (isLocal) "Aurex Player" else hostOf(artTargetUrl).ifBlank { "Aurex Player" }
+        val artTargetUrl = if (isPrivate) "" else if (isLocal) url else (pageUrl?.takeIf { it.isNotBlank() } ?: url)
+        val hostLabel = if (isPrivate) "" else if (isLocal) "Aurex Player" else hostOf(artTargetUrl).ifBlank { "Aurex Player" }
         val i = Intent(app, BrowserMediaService::class.java)
             .putExtra(BrowserMediaService.EXTRA_PLAYING, true)
             .putExtra(BrowserMediaService.EXTRA_PAUSED, !playing)
             .putExtra(BrowserMediaService.EXTRA_LOCAL, true)
-            .putExtra(BrowserMediaService.EXTRA_TITLE, title.ifBlank { "Aurex Player" })
+            .putExtra(BrowserMediaService.EXTRA_TITLE, if (isPrivate) "Private video" else title.ifBlank { "Aurex Player" })
             .putExtra(BrowserMediaService.EXTRA_HOST, hostLabel)
             .putExtra(BrowserMediaService.EXTRA_URL, artTargetUrl)
             .putExtra(BrowserMediaService.EXTRA_ART_URL, "")
@@ -192,6 +195,7 @@ internal object LocalVideoPip {
 
     /** Saves the live ExoPlayer's current position to the exact same key used by PlayerActivity & Continue Watching. */
     private fun saveCurrentPosition(ctx: Context? = appCtx, clearEnded: Boolean = false) {
+        if (isPrivate) return
         val app = ctx?.applicationContext ?: appCtx ?: return
         val p = player ?: return
         val key = posKey.ifBlank { return }
@@ -218,6 +222,7 @@ internal object LocalVideoPip {
         videoTitle: String,
         local: Boolean,
         aspect: Float,
+        privateSession: Boolean = false,
         qUris: List<String>,
         qTitles: List<String>,
         qSizes: LongArray,
@@ -254,13 +259,14 @@ internal object LocalVideoPip {
         pageUrl = sourcePageUrl
         title = videoTitle.ifBlank { "Aurex Player" }
         isLocal = local
+        isPrivate = privateSession
         aspectRatio = aspect.coerceIn(0.45f, 2.35f)
         queueUris = qUris
         queueTitles = qTitles
         queueSizes = qSizes
         queueIndex = qIdx
         contentSize = sourceSizeBytes
-        posKey = resumePosKey.ifBlank {
+        posKey = if (privateSession) "" else resumePosKey.ifBlank {
             if (local) MediaHubStore.localPosKey(videoUrl, sourceSizeBytes) else ""
         }
         audioOnly = startAudioOnly
@@ -308,7 +314,10 @@ internal object LocalVideoPip {
 
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
-                    aspectRatio = (videoSize.width.toFloat() / videoSize.height.toFloat()).coerceIn(0.45f, 2.35f)
+                    var w = videoSize.width * videoSize.pixelWidthHeightRatio
+                    var h = videoSize.height.toFloat()
+                    if (videoSize.unappliedRotationDegrees % 180 != 0) { val tmp = w; w = h; h = tmp }
+                    if (h > 0f) aspectRatio = (w / h).coerceIn(0.45f, 2.35f)
                 }
             }
         }
@@ -454,6 +463,7 @@ internal object LocalVideoPip {
             pageUrl = pageUrl,
             title = title,
             isLocal = isLocal,
+            isPrivate = isPrivate,
             posKey = posKey,
             contentSize = contentSize,
             queueUris = queueUris,
@@ -518,12 +528,15 @@ internal object LocalVideoPip {
         mainHandler.removeCallbacks(clearExpandingRun)
         mainHandler.postDelayed(clearExpandingRun, 1_500L)
         MainActivity.disableAutoPipNow()
+        val wantLand = PlayerPrefs.autoLandscape(ctx) && aspectRatio >= 1.0f
         val i = Intent(ctx, PlayerActivity::class.java)
             .putExtra(PlayerActivity.EXTRA_RECLAIM_PIP, true)
             .putExtra(PlayerActivity.EXTRA_SEAMLESS_EXPAND, seamlessCut)
             .putExtra("url", url)
             .putExtra("title", title)
             .putExtra("local", isLocal)
+            .putExtra("incognito", isPrivate)
+            .putExtra("landscape", wantLand)
             .apply { pageUrl?.takeIf { it.isNotBlank() }?.let { putExtra("pageUrl", it) } }
         if (ctx is android.app.Activity) {
             // Launch IN-TASK (no FLAG_ACTIVITY_NEW_TASK): eliminates HyperOS's cross-app slide animation!
@@ -534,7 +547,7 @@ internal object LocalVideoPip {
         val opts = if (seamlessCut) {
             android.app.ActivityOptions.makeCustomAnimation(ctx, 0, 0).toBundle()
         } else {
-            android.app.ActivityOptions.makeCustomAnimation(ctx, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit).toBundle()
+            MediaHubStore.playerOpenAnimBundle(ctx, wantLand)
         }
         runCatching { ctx.startActivity(i, opts) }.onFailure { runCatching { ctx.startActivity(i) } }
     }

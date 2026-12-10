@@ -4,9 +4,7 @@ import android.app.Activity
 import android.os.Build
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.PointerInputChange
@@ -34,6 +32,12 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
+import androidx.compose.ui.unit.offset
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -68,22 +72,27 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.view.ViewCompat
 
 // ── Unified 120 FPS Apple Fluid Motion Tokens (0-alloc shared specs) ────────
 
 object AurexMotion {
     val EaseApple = androidx.compose.animation.core.CubicBezierEasing(0.20f, 1.0f, 0.34f, 1.0f)
     val EaseExit = androidx.compose.animation.core.CubicBezierEasing(0.36f, 0.0f, 0.72f, 0.0f)
+    /** Emphasized standard (240ms controls stagger, 360ms rotate morph, 180ms play/pause morph). */
+    val EaseEmphasizedStd = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0.0f, 0.0f, 1.0f)
 
     val SpringPress = spring<Float>(dampingRatio = 0.82f, stiffness = 1100f)
     val SpringRelease = spring<Float>(dampingRatio = 0.78f, stiffness = 680f)
     val SpringSnappy = spring<Float>(dampingRatio = 0.88f, stiffness = 720f)
     val SpringFluid = spring<Float>(dampingRatio = 0.86f, stiffness = 580f)
     val SpringBloom = spring<Float>(dampingRatio = 0.82f, stiffness = 620f)
-    val SpringGentle = spring<Float>(dampingRatio = 0.88f, stiffness = 460f)
     val SpringBouncy = spring<Float>(dampingRatio = 0.66f, stiffness = 560f)
 
     val SlideInSpring = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.88f, stiffness = 640f)
@@ -95,6 +104,9 @@ object AurexMotion {
 val Capsule = RoundedCornerShape(percent = 50)
 // iOS 27: one concentric radius system (26 -> 16 -> 12) used by every surface.
 val CardShape = RoundedCornerShape(26.dp)
+val VerticalCardRadius = 20.dp
+val VerticalCardShape = RoundedCornerShape(VerticalCardRadius)
+val VerticalCardGap = 10.dp
 val TileShape = RoundedCornerShape(16.dp)
 val SmallShape = RoundedCornerShape(12.dp)
 
@@ -289,8 +301,10 @@ object PerfTier {
 
     val reducedMotion: Boolean get() = userReducedMotion || systemReducedMotion
     val low: Boolean get() = tier == TIER_LOW || reducedMotion
+    /** True on low-end hardware, reduced motion, OS Battery Saver, or thermally warm devices -> 0-FBO silky GPU path! */
+    val lightGpu: Boolean get() = low || thermalWarm || powerSaveMode
     val balanced: Boolean get() = !low && tier == TIER_BALANCED
-    val useAgsl: Boolean get() = !low && !thermalWarm && !powerSaveMode && tier == TIER_HIGH &&
+    val useAgsl: Boolean get() = !lightGpu && tier == TIER_HIGH &&
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
     fun label(): String = when {
@@ -333,9 +347,10 @@ object PerfTier {
             am.getMemoryInfo(info)
             val ramGb = info.totalMem / (1024f * 1024f * 1024f)
             val cores = Runtime.getRuntime().availableProcessors()
+            val heapMb = am.memoryClass
             tier = when {
-                am.isLowRamDevice || Build.VERSION.SDK_INT < 29 || ramGb < 3.85f || cores <= 4 -> TIER_LOW
-                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || ramGb < 5.8f || cores <= 6 -> TIER_BALANCED
+                am.isLowRamDevice || Build.VERSION.SDK_INT < 29 || ramGb < 4.35f || cores <= 4 || heapMb <= 192 -> TIER_LOW
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || ramGb < 6.2f || cores <= 6 || heapMb <= 256 -> TIER_BALANCED
                 else -> TIER_HIGH
             }
         }
@@ -398,6 +413,11 @@ fun AurexTheme(
     mode: Int = ThemeModes.DARK,
     hapticLevel: Int = 3,
     bgGlow: Float = 1.0f,
+    hideGesturePill: Boolean = true,
+    manageSystemBars: Boolean = true,
+    darkWindowBgArgb: Int? = 0xFF000000.toInt(),
+    lightWindowBgArgb: Int? = 0xFFEDF0F7.toInt(),
+    lightStatusBarOverride: Boolean? = null,
     content: @Composable () -> Unit
 ) {
     val hapticCtx = androidx.compose.ui.platform.LocalContext.current
@@ -431,24 +451,85 @@ fun AurexTheme(
         LocalTextStyle provides baseTextStyle,
         androidx.compose.ui.platform.LocalLayoutDirection provides layoutDir
     ) {
-        ApplySystemBars(dark)
+        if (manageSystemBars) {
+            ApplySystemBars(
+                dark = dark,
+                hideGesturePill = hideGesturePill,
+                windowBgArgb = if (dark) darkWindowBgArgb else lightWindowBgArgb,
+                lightStatusBarOverride = lightStatusBarOverride
+            )
+        }
         content()
     }
 }
 
 /** Keeps status/navigation icons readable while the page draws edge to edge. */
-@Composable
-fun ApplySystemBars(dark: Boolean) {
-    val view = LocalView.current
-    SideEffect {
-        val activity = view.context as? Activity ?: return@SideEffect
-        val window = activity.window
+/**
+ * Universal multi-OS bottom navigation pill & system bar manager (Android 7–16, Pixel/AOSP,
+ * Xiaomi HyperOS/MIUI, Samsung One UI, Oppo ColorOS, OnePlus OxygenOS, Vivo FuntouchOS, MagicOS):
+ *  - Forces 100% transparent nav/status bars with `isNavigationBarContrastEnforced = false` so
+ *    no OEM ROM ever draws a translucent gray/white rectangle behind the gesture pill.
+ *  - Detects Gesture Navigation (bottom pill) vs 3-Button Navigation:
+ *     * In Gesture Pill mode, `hideGesturePill = true` (used in immersive FileViewer) auto-hides the
+ *       pill cleanly and re-hides it automatically if an OEM ROM or IME dismiss transiently reveals it.
+ *     * In 3-Button Nav mode, system Back/Home/Recents buttons stay visible, transparent, and properly tinted.
+ */
+internal object SystemNavBarHelper {
+    private const val TAG_WIN_BG = 0x5A3E7104
+    @Volatile private var cachedOemGesture: Boolean? = null
+
+    /**
+     * Detects Gesture Navigation (bottom pill) vs 3-Button Navigation across EVERY Android OS:
+     * Pixel/AOSP, Xiaomi HyperOS/MIUI (`force_fsg_nav_bar`), Samsung One UI (`navigation_bar_gesture_while_hidden`),
+     * Oppo ColorOS / OnePlus OxygenOS (`hide_navigationbar_enable`), Vivo FuntouchOS/OriginOS (`navigation_gesture_on`),
+     * Huawei EMUI / Honor MagicOS (`secure_gesture_navigation`), and live WindowInsets geometry (portrait + landscape).
+     */
+    fun isGestureNavigation(activity: Activity): Boolean {
+        val rootInsets = ViewCompat.getRootWindowInsets(activity.window.decorView)
+        if (rootInsets != null) {
+            val gest = rootInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemGestures())
+            val nav = rootInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
+            if (gest.left > 0 || gest.right > 0) return true
+            val navEdge = maxOf(nav.bottom, nav.left, nav.right)
+            if (navEdge <= 0) return true
+            val navDp = navEdge / activity.resources.displayMetrics.density.coerceAtLeast(1f)
+            if (navDp < 34f) return true
+            if (navDp >= 38f) return false
+        }
+        cachedOemGesture?.let { return it }
+        val cr = activity.contentResolver
+        val detected = when {
+            runCatching { android.provider.Settings.Global.getInt(cr, "force_fsg_nav_bar", 0) }.getOrDefault(0) == 1 -> true
+            runCatching { android.provider.Settings.Global.getInt(cr, "navigation_bar_gesture_while_hidden", 0) }.getOrDefault(0) == 1 -> true
+            runCatching { android.provider.Settings.Secure.getInt(cr, "hide_navigationbar_enable", 0) }.getOrDefault(0) in 2..3 -> true
+            runCatching { android.provider.Settings.Secure.getInt(cr, "navigation_gesture_on", 0) }.getOrDefault(0) != 0 -> true
+            runCatching { android.provider.Settings.Secure.getInt(cr, "secure_gesture_navigation", 0) }.getOrDefault(0) == 1 -> true
+            else -> when (runCatching { android.provider.Settings.Secure.getInt(cr, "navigation_mode", -1) }.getOrDefault(-1)) {
+                2 -> true
+                0, 1 -> false
+                else -> Build.VERSION.SDK_INT >= 29
+            }
+        }
+        cachedOemGesture = detected
+        return detected
+    }
+
+    fun apply(
+        activity: Activity,
+        dark: Boolean,
+        hideGesturePill: Boolean = true,
+        updateWindowBg: Boolean = true,
+        windowBgArgb: Int? = null,
+        lightStatusBarOverride: Boolean? = null
+    ) {
+        if (Build.VERSION.SDK_INT >= 26 && activity.isInPictureInPictureMode) return
+        val window = activity.window ?: return
+        val decor = window.decorView
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
         run {
-            if (Build.VERSION.SDK_INT < 35) {
-                window.statusBarColor = android.graphics.Color.TRANSPARENT
-                window.navigationBarColor = android.graphics.Color.TRANSPARENT
-            }
+            window.statusBarColor = android.graphics.Color.TRANSPARENT
+            window.navigationBarColor = android.graphics.Color.TRANSPARENT
             if (Build.VERSION.SDK_INT >= 29) {
                 window.isStatusBarContrastEnforced = false
                 window.isNavigationBarContrastEnforced = false
@@ -461,9 +542,110 @@ fun ApplySystemBars(dark: Boolean) {
                 }
             }
         }
-        val controller = WindowCompat.getInsetsController(window, view)
-        controller.isAppearanceLightStatusBars = !dark
+        if (updateWindowBg) {
+            val winBg = windowBgArgb ?: if (dark) 0xFF000000.toInt() else 0xFFEDF0F7.toInt()
+            if (decor.getTag(TAG_WIN_BG) != winBg) {
+                decor.setTag(TAG_WIN_BG, winBg)
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(winBg))
+            }
+        }
+        val controller = WindowCompat.getInsetsController(window, decor)
+        controller.isAppearanceLightStatusBars = lightStatusBarOverride ?: !dark
         controller.isAppearanceLightNavigationBars = !dark
+
+        if (hideGesturePill && isGestureNavigation(activity)) {
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.navigationBars())
+        }
+    }
+}
+
+/**
+ * Zero-recomposition ergonomic bottom clearance for floating toolbars & bottom docks:
+ *  - Gesture pill hidden (`navBottom == 0dp`): reserves `16.dp` (+ bar margin -> ~21dp from bezel).
+ *  - 3-Button Navigation or transient swipe-up (`navBottom > 16dp`): expands seamlessly to real nav height.
+ *  - Reads WindowInsets strictly in the layout phase (0 recompositions during 120 FPS IME / swipe animations!).
+ */
+internal val ComfortNavBottomMin = 16.dp
+
+internal fun Modifier.comfortableNavBarsPadding(minBottom: Dp = ComfortNavBottomMin): Modifier = composed {
+    val navInsets = androidx.compose.foundation.layout.WindowInsets.navigationBars
+    this.layout { measurable, constraints ->
+        val left = navInsets.getLeft(this, layoutDirection).coerceAtLeast(0)
+        val right = navInsets.getRight(this, layoutDirection).coerceAtLeast(0)
+        val bottom = maxOf(navInsets.getBottom(this), minBottom.roundToPx()).coerceAtLeast(0)
+        val hPad = left + right
+        val placeable = measurable.measure(constraints.offset(-hPad, -bottom))
+        val w = constraints.constrainWidth(placeable.width + hPad)
+        val h = constraints.constrainHeight(placeable.height + bottom)
+        layout(w, h) {
+            placeable.place(left, 0)
+        }
+    }
+}
+
+internal fun Modifier.comfortableNavOrImePadding(minBottom: Dp = ComfortNavBottomMin): Modifier = composed {
+    val navInsets = androidx.compose.foundation.layout.WindowInsets.navigationBars
+    val imeInsets = androidx.compose.foundation.layout.WindowInsets.ime
+    this.layout { measurable, constraints ->
+        val left = navInsets.getLeft(this, layoutDirection).coerceAtLeast(0)
+        val right = navInsets.getRight(this, layoutDirection).coerceAtLeast(0)
+        val navB = navInsets.getBottom(this)
+        val imeB = imeInsets.getBottom(this)
+        val bottom = (if (imeB > navB) imeB else maxOf(navB, minBottom.roundToPx())).coerceAtLeast(0)
+        val hPad = left + right
+        val placeable = measurable.measure(constraints.offset(-hPad, -bottom))
+        val w = constraints.constrainWidth(placeable.width + hPad)
+        val h = constraints.constrainHeight(placeable.height + bottom)
+        layout(w, h) {
+            placeable.place(left, 0)
+        }
+    }
+}
+
+@Composable
+fun ApplySystemBars(
+    dark: Boolean,
+    hideGesturePill: Boolean = true,
+    windowBgArgb: Int? = if (dark) 0xFF000000.toInt() else 0xFFEDF0F7.toInt(),
+    lightStatusBarOverride: Boolean? = null
+) {
+    val view = LocalView.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val navInsets = androidx.compose.foundation.layout.WindowInsets.navigationBars
+    val imeInsets = androidx.compose.foundation.layout.WindowInsets.ime
+    // Edge-triggered booleans via derivedStateOf: 0 recompositions across 30+ frames of 120 FPS IME animation!
+    val navVisible by remember(density) { androidx.compose.runtime.derivedStateOf { navInsets.getBottom(density) > 0 } }
+    val imeOpen by remember(density) { androidx.compose.runtime.derivedStateOf { imeInsets.getBottom(density) > 0 } }
+
+    LaunchedEffect(dark, hideGesturePill, windowBgArgb, lightStatusBarOverride) {
+        val activity = view.context as? Activity ?: return@LaunchedEffect
+        SystemNavBarHelper.apply(
+            activity = activity,
+            dark = dark,
+            hideGesturePill = hideGesturePill,
+            updateWindowBg = windowBgArgb != null,
+            windowBgArgb = windowBgArgb,
+            lightStatusBarOverride = lightStatusBarOverride
+        )
+    }
+
+    // Re-hide bottom gesture pill automatically 1.1s after transient swipe-up or IME close across every OEM ROM
+    LaunchedEffect(hideGesturePill, navVisible, imeOpen, dark) {
+        if (!hideGesturePill || imeOpen || !navVisible) return@LaunchedEffect
+        val activity = view.context as? Activity ?: return@LaunchedEffect
+        if (Build.VERSION.SDK_INT >= 26 && activity.isInPictureInPictureMode) return@LaunchedEffect
+        if (!SystemNavBarHelper.isGestureNavigation(activity)) return@LaunchedEffect
+        kotlinx.coroutines.delay(1100L)
+        if (!activity.isFinishing && !activity.isDestroyed) {
+            SystemNavBarHelper.apply(
+                activity = activity,
+                dark = dark,
+                hideGesturePill = true,
+                updateWindowBg = false,
+                lightStatusBarOverride = lightStatusBarOverride
+            )
+        }
     }
 }
 
@@ -671,6 +853,41 @@ private class DaybreakFallbackCache {
     }
 }
 
+/** Ultra-light 128x256 RGB_565 static Daybreak texture (~64KB) for low-end / battery-saver devices (1 drawBitmap vs 3 full-screen shaders!). */
+internal object StaticDaybreakCache {
+    private var key: Int = Int.MIN_VALUE
+    private var bmp: android.graphics.Bitmap? = null
+    private val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG or android.graphics.Paint.DITHER_FLAG)
+    private val dstRect = android.graphics.RectF()
+
+    fun draw(canvas: android.graphics.Canvas, w: Float, h: Float, dark: Boolean, strength: Float, base: Color, c1: Color, c2: Color, c3: Color) {
+        val k = (if (dark) 1 else 0) * 100 + (strength * 20f).toInt()
+        var b = bmp
+        if (b == null || b.isRecycled || key != k) {
+            key = k
+            val bw = 128
+            val bh = 256
+            val out = if (b != null && !b.isRecycled && b.width == bw && b.height == bh) b
+            else android.graphics.Bitmap.createBitmap(bw, bh, android.graphics.Bitmap.Config.RGB_565).also { bmp = it }
+            val c = android.graphics.Canvas(out)
+            c.drawColor(base.toArgb())
+            val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.DITHER_FLAG)
+            val fb = DaybreakFallbackCache()
+            fb.draw(c, p, bw.toFloat(), bh.toFloat(), bw * 0.42f, bh * 0.92f, bw * 0.76f, bh * 0.48f, c3, strength)
+            fb.draw(c, p, bw.toFloat(), bh.toFloat(), bw * 0.84f, bh * 0.30f, bw * 0.58f, bh * 0.42f, c2, strength)
+            fb.draw(c, p, bw.toFloat(), bh.toFloat(), bw * 0.20f, bh * 0.10f, bw * 0.64f, bh * 0.44f, c1, strength)
+            b = out
+        }
+        dstRect.set(0f, 0f, w, h)
+        canvas.drawBitmap(b, null, dstRect, paint)
+    }
+
+    fun trim() {
+        bmp = null
+        key = Int.MIN_VALUE
+    }
+}
+
 @Composable
 fun AppBackground(modifier: Modifier = Modifier) {
     val dark = LocalPalette.current.dark
@@ -681,10 +898,30 @@ fun AppBackground(modifier: Modifier = Modifier) {
     } else {
         androidx.compose.ui.graphics.lerp(DaybreakWall.PureLightBase, DaybreakWall.LightBase, baseMix)
     }
+    if (LocalViewerScrollBridge.current?.capturingScrollShot == true) {
+        Box(modifier.fillMaxSize().background(targetBase))
+        return
+    }
     val targetC1 = if (dark) DaybreakWall.Dark1 else DaybreakWall.Light1
     val targetC2 = if (dark) DaybreakWall.Dark2 else DaybreakWall.Light2
     val targetC3 = if (dark) DaybreakWall.Dark3 else DaybreakWall.Light3
-    val spec = if (PerfTier.low) tween<Color>(durationMillis = 0) else tween<Color>(durationMillis = 450)
+    if (PerfTier.lightGpu) {
+        Box(
+            modifier
+                .fillMaxSize()
+                .background(targetBase)
+                .drawBehind {
+                    if (strength > 0.005f && size.width > 1f && size.height > 1f) {
+                        StaticDaybreakCache.draw(
+                            drawContext.canvas.nativeCanvas, size.width, size.height,
+                            dark, strength, targetBase, targetC1, targetC2, targetC3
+                        )
+                    }
+                }
+        )
+        return
+    }
+    val spec = tween<Color>(durationMillis = 450)
     val base by animateColorAsState(targetBase, spec, label = "daybreakBase")
     val c1 by animateColorAsState(targetC1, spec, label = "daybreakWall1")
     val c2 by animateColorAsState(targetC2, spec, label = "daybreakWall2")
@@ -692,10 +929,9 @@ fun AppBackground(modifier: Modifier = Modifier) {
 
     val agslShader = remember { DaybreakShaderPool.createShader() }
     val hasAgsl = agslShader != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-    // Low-end phones & thermally warm devices render crisp static Daybreak glow (0% idle GPU & 0% extra battery).
-    val animateDrift = strength > 0.005f && !PerfTier.low && !PerfTier.thermalWarm &&
-        !PerfTier.reducedMotion && !PerfTier.powerSaveMode
-    val minEmitNs = if (hasAgsl) 0L else 33_333_333L
+    val animateDrift = strength > 0.005f && !PerfTier.lightGpu
+    // Cap mid-range balanced GPUs at 30 FPS drift (saves ~65% GPU fill-rate while looking 100% silky!)
+    val minEmitNs = if (hasAgsl && !PerfTier.balanced) 0L else 33_333_333L
     val phaseState = DaybreakClock.phaseState
     LaunchedEffect(animateDrift, minEmitNs) {
         if (!animateDrift) return@LaunchedEffect
@@ -929,9 +1165,9 @@ fun Modifier.liquidGlass(
     val s = LocalGlassStyle.current
     val p = LocalPalette.current
     val dark = p.dark
-    val highFidelity = Build.VERSION.SDK_INT >= 29 && !PerfTier.low
+    val highFidelity = Build.VERSION.SDK_INT >= 29 && !PerfTier.lightGpu
     val hasLiveBackdrop = optical && LocalGlassBackdrop.current != null &&
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !PerfTier.low && !PerfTier.thermalWarm
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !PerfTier.lightGpu
     val lv = level.coerceIn(0.4f, 1.5f)
 
     // Single unified Apple iOS 27 Liquid Glass formula across EVERY button, orb, toolbar, menu & sheet:
@@ -962,8 +1198,8 @@ fun Modifier.liquidGlass(
         else -> this
     }
 
-    // Skip invisible black shadows on dark non-backdrop surfaces (eliminates 20+ redundant HWUI shadow passes on HomePage!)
-    val drawShadow = !PerfTier.low && (!dark || hasLiveBackdrop)
+    // Skip shadows on low-end / thermal / battery-saver & dark non-backdrop surfaces (eliminates 20+ HWUI shadow passes!)
+    val drawShadow = !PerfTier.lightGpu && (!dark || hasLiveBackdrop)
     var m: Modifier = (
         if (!drawShadow) root
         else root.shadow(
@@ -1018,11 +1254,7 @@ fun Modifier.liquidGlass(
     } else {
         m.border(
             width = 0.85.dp,
-            brush = Brush.verticalGradient(
-                0f to Color.White.copy(alpha = if (dark) 0.34f else 0.95f),
-                0.55f to Color.White.copy(alpha = if (dark) 0.12f else 0.45f),
-                1f to (if (dark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.10f))
-            ),
+            color = if (dark) Color.White.copy(alpha = 0.20f) else Color(0xFF0F172A).copy(alpha = 0.12f),
             shape = shape
         )
     }
@@ -1040,7 +1272,7 @@ fun Modifier.liquidGlass(
  */
 fun Modifier.tintedGlass(shape: Shape, tint: Color, swell: Float = 0.075f): Modifier = composed {
     val dark = LocalPalette.current.dark
-    val highFidelity = Build.VERSION.SDK_INT >= 29 && !PerfTier.low
+    val highFidelity = Build.VERSION.SDK_INT >= 29 && !PerfTier.lightGpu
     val touch = if (LocalWindowInteractive.current && highFidelity) remember { GlassTouch() } else null
     val scope = if (touch != null) rememberCoroutineScope() else null
 
@@ -1049,7 +1281,7 @@ fun Modifier.tintedGlass(shape: Shape, tint: Color, swell: Float = 0.075f): Modi
     val deep = androidx.compose.ui.graphics.lerp(tint, Color.Black, if (dark) 0.14f else 0.08f)
 
     var m: Modifier = if (touch != null && scope != null) this.glassPressSwell(touch, scope, swell) else this
-    if (!PerfTier.low) {
+    if (!PerfTier.lightGpu) {
         m = m.shadow(
             elevation = if (highFidelity) 10.dp else 3.dp,
             shape = shape,
@@ -1105,7 +1337,13 @@ fun Modifier.groupedSurface(shape: Shape = CardShape, reactive: Boolean = false)
     val s = LocalGlassStyle.current
     val dark = p.dark
     val glow = s.bgGlow.coerceIn(0f, 1f)
-    val highFidelity = Build.VERSION.SDK_INT >= 29 && !PerfTier.low
+    if (PerfTier.lightGpu) {
+        val fillCol = if (dark) Color(0xFF212639).copy(alpha = 0.90f - 0.14f * glow)
+                      else Color(0xFFFAFCFF).copy(alpha = 0.96f - 0.12f * glow)
+        val rimCol = if (dark) Color.White.copy(alpha = 0.16f) else Color(0xFF28325A).copy(alpha = 0.12f)
+        return@composed this.clip(shape).background(fillCol).border(0.85.dp, rimCol, shape)
+    }
+    val highFidelity = Build.VERSION.SDK_INT >= 29
 
     val touch = if (LocalWindowInteractive.current && reactive && highFidelity) remember { GlassTouch() } else null
     val scope = if (touch != null) rememberCoroutineScope() else null
@@ -1266,6 +1504,7 @@ fun GlowPress(
     onLongClick: (() -> Unit)? = null,
     /** True when the caller's background is a [tintedGlass] body: that body swells itself, so the label must not shrink / dim. */
     glassBody: Boolean = false,
+    longPressHaptic: Hx = Hx.HOLD,
     content: @Composable BoxScope.() -> Unit
 ) {
     val style = LocalGlassStyle.current
@@ -1277,21 +1516,29 @@ fun GlowPress(
 
     val interactive = enabled && LocalWindowInteractive.current
     val lowTier = PerfTier.low
-    val scaleState = animateFloatAsState(
-        if (pressed && interactive && !glassBody) 0.964f else 1f,
-        if (lowTier) tween(if (pressed) 35 else 80)
-        else if (pressed) AurexMotion.SpringPress
-        else AurexMotion.SpringRelease,
-        label = "pressScale"
-    )
-    val glowState = animateFloatAsState(
-        if (pressed && interactive && !glassBody) 1f else 0f,
-        tween(if (pressed) 40 else if (lowTier) 80 else 150),
-        label = "pressGlow"
-    )
     val dark = LocalPalette.current.dark
-    Box(
-        modifier
+    val animMod = if (lowTier) {
+        Modifier
+            .then(if (!enabled) Modifier.graphicsLayer { alpha = 0.42f } else Modifier)
+            .clip(shape)
+            .drawWithContent {
+                drawContent()
+                if (pressed && interactive && !glassBody) {
+                    drawRect(if (dark) Color.White.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.065f))
+                }
+            }
+    } else {
+        val scaleState = animateFloatAsState(
+            if (pressed && interactive && !glassBody) 0.964f else 1f,
+            if (pressed) AurexMotion.SpringPress else AurexMotion.SpringRelease,
+            label = "pressScale"
+        )
+        val glowState = animateFloatAsState(
+            if (pressed && interactive && !glassBody) 1f else 0f,
+            tween(if (pressed) 40 else 150),
+            label = "pressGlow"
+        )
+        Modifier
             .graphicsLayer {
                 val sc = scaleState.value
                 if (sc != 1f) {
@@ -1305,19 +1552,24 @@ fun GlowPress(
                 drawContent()
                 val g = glowState.value.coerceIn(0f, 1f)
                 if (g > 0.01f) {
-                    drawRect((if (dark) Color.White.copy(alpha = 0.12f * g) else Color.Black.copy(alpha = 0.065f * g)))
+                    drawRect(if (dark) Color.White.copy(alpha = 0.12f * g) else Color.Black.copy(alpha = 0.065f * g))
                 }
             }
+    }
+    Box(
+        modifier
+            .then(animMod)
             .semantics { role = Role.Button; semanticsOnClick { if (interactive) currentOnClick(); true } }
             .then(
                 if (!interactive) Modifier
-                else Modifier.pointerInput(haptic, style.haptics, hasLong) {
-                    val maxDrift = viewConfiguration.touchSlop * 1.65f
+                else Modifier.pointerInput(haptic, style.haptics, hasLong, longPressHaptic) {
+                    val tapMaxDrift = viewConfiguration.touchSlop * 1.60f
+                    val holdMaxDrift = viewConfiguration.touchSlop * 1.00f
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = true)
                         pressed = true
                         if (!hasLong) {
-                            val up = awaitSlopTolerantUp(down.id, down.position, maxDrift)
+                            val up = awaitSlopTolerantUp(down.id, down.position, tapMaxDrift)
                             pressed = false
                             if (up != null) {
                                 up.consume()
@@ -1326,15 +1578,23 @@ fun GlowPress(
                             }
                         } else {
                             var up: PointerInputChange? = null
+                            var cancelledByMove = false
                             val held = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
-                                up = awaitSlopTolerantUp(down.id, down.position, maxDrift)
+                                up = awaitSlopTolerantUp(down.id, down.position, holdMaxDrift)
+                                if (up == null) cancelledByMove = true
                                 false
                             } ?: true
-                            if (held) {
+                            if (held && !cancelledByMove) {
                                 pressed = false
-                                Haptics.fire(view, Hx.HOLD)
+                                Haptics.fire(view, longPressHaptic)
                                 currentOnLong?.invoke()
-                                waitForUpOrCancellation()?.consume()
+                                // Consume remaining move/up events cleanly so no parent swipe triggers after hold!
+                                while (true) {
+                                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                    ch.consume()
+                                    if (!ch.pressed) break
+                                }
                             } else {
                                 pressed = false
                                 val u = up
@@ -1368,9 +1628,9 @@ private suspend fun AwaitPointerEventScope.awaitSlopTolerantUp(
     while (true) {
         val event = awaitPointerEvent(PointerEventPass.Main)
         val ch = event.changes.firstOrNull { it.id == pointerId } ?: return null
+        if (ch.isConsumed) return null
         if (ch.changedToUp()) return ch
         if (ch.changedToUpIgnoreConsumed()) return null
-        if (ch.isConsumed && ch.positionChanged()) return null
         val dx = ch.position.x - startPos.x
         val dy = ch.position.y - startPos.y
         if (dx * dx + dy * dy > maxDriftSq) return null

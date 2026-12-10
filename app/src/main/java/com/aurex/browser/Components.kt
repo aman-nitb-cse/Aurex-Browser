@@ -44,7 +44,6 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -497,6 +496,7 @@ fun GlassSlider(
     steps: Int = 0,
     bufferedFraction: Float = 0f,
     segments: List<Triple<Float, Float, Color>> = emptyList(),
+    touchHeight: Dp = 44.dp,
     onValueChangeFinished: (() -> Unit)? = null,
     onValueChangeCancelled: (() -> Unit)? = null
 ) {
@@ -511,6 +511,9 @@ fun GlassSlider(
         derivedStateOf { ((value - valueRange.start) / span).coerceIn(0f, 1f) }
     }
     val bufFrac = bufferedFraction.coerceIn(0f, 1f)
+    val onChangeNow by rememberUpdatedState(onValueChange)
+    val onFinishedNow by rememberUpdatedState(onValueChangeFinished)
+    val onCancelledNow by rememberUpdatedState(onValueChangeCancelled)
 
     // While dragging the lens is glued to the finger; after release a spring catches up.
     var dragging by remember { mutableStateOf(false) }
@@ -531,69 +534,87 @@ fun GlassSlider(
     val clipLensPath = remember { Path() }
     val drawLensPath = remember { Path() }
 
-    val trackGrey = if (dark) Color.White.copy(alpha = 0.22f) else Color(0xFF0F172A).copy(alpha = 0.14f)
+    val trackGrey = if (dark) Color.White.copy(alpha = 0.24f) else Color(0xFF0F172A).copy(alpha = 0.14f)
     val bufferGrey = if (dark) Color.White.copy(alpha = 0.36f) else Color(0xFFB4B9C0)
-    val ringColor = if (dark) Color.White.copy(alpha = 0.30f) else Color(0xFF7A828C).copy(alpha = 0.35f)
 
     // Map a touch x to a value. The lens centre travels between [pad, width - pad].
     var lastBucket by remember { mutableStateOf(Int.MIN_VALUE) }
     var atEnd by remember { mutableStateOf(false) }
-    fun update(x: Float, width: Float, pad: Float) {
+    fun padFor(widthPx: Float, fullPadPx: Float, minPadPx: Float): Float =
+        minOf(fullPadPx, widthPx * 0.16f).coerceAtLeast(minPadPx)
+
+    fun update(x: Float, width: Float, pad: Float, emitStepHaptics: Boolean) {
         val usable = (width - pad * 2f).coerceAtLeast(1f)
         val f = ((x - pad) / usable).coerceIn(0f, 1f)
         val snapped = if (steps > 0) (f * (steps + 1)).roundToInt().toFloat() / (steps + 1) else f
-        // haptics: a tick per step (or per 5 % on a smooth slider), a firmer click at either end
+        // Mechanical iOS 27 haptics: crisp LRA tick per step (or 5% scrub), firmer threshold at 0% / 100%
         val bucket = if (steps > 0) (f * (steps + 1)).roundToInt() else (f * 20f).roundToInt()
         val end = f <= 0f || f >= 1f
-        if (end && !atEnd) performThreshold(view)
-        else if (bucket != lastBucket && lastBucket != Int.MIN_VALUE && !end) performPress(view)
+        if (emitStepHaptics) {
+            if (end && !atEnd) Haptics.fire(view, Hx.THRESHOLD)
+            else if (bucket != lastBucket && lastBucket != Int.MIN_VALUE && !end) Haptics.fire(view, Hx.TICK)
+        }
         lastBucket = bucket
         atEnd = end
-        onValueChange(valueRange.start + snapped * span)
+        onChangeNow(valueRange.start + snapped * span)
     }
 
-    // 44 dp tall hit area around the 34 dp visual
+    // Touch target matches button height (default 44 dp) around the iOS 27 Liquid Glass bar & lens
     Box(
         modifier
-            .height(44.dp)
+            .height(touchHeight)
             .pointerInput(valueRange, steps) {
-                val pad = LensPad.toPx()
+                val fullPad = LensPad.toPx()
+                val minPad = 10.dp.toPx()
                 detectTapGestures { off ->
-                    update(off.x, size.width.toFloat(), pad)
-                    onValueChangeFinished?.invoke()
+                    val w = size.width.toFloat()
+                    val pad = padFor(w, fullPad, minPad)
+                    update(off.x, w, pad, emitStepHaptics = false)
+                    Haptics.fire(view, if (atEnd) Hx.THRESHOLD else Hx.TAP)
+                    onFinishedNow?.invoke()
                 }
             }
             .pointerInput(valueRange, steps) {
-                val pad = LensPad.toPx()
+                val fullPad = LensPad.toPx()
+                val minPad = 10.dp.toPx()
                 detectHorizontalDragGestures(
                     onDragStart = { off ->
                         dragging = true
-                        update(off.x, size.width.toFloat(), pad)
-                        performPress(view)
+                        lastBucket = Int.MIN_VALUE
+                        atEnd = false
+                        val w = size.width.toFloat()
+                        val pad = padFor(w, fullPad, minPad)
+                        update(off.x, w, pad, emitStepHaptics = false)
+                        Haptics.fire(view, Hx.DRAG_START)
                     },
                     onDragEnd = {
                         dragging = false
-                        onValueChangeFinished?.invoke()
+                        lastBucket = Int.MIN_VALUE
+                        Haptics.fire(view, Hx.DRAG_END)
+                        onFinishedNow?.invoke()
                     },
                     onDragCancel = {
                         dragging = false
-                        if (onValueChangeCancelled != null) onValueChangeCancelled()
-                        else onValueChangeFinished?.invoke()
+                        lastBucket = Int.MIN_VALUE
+                        if (onCancelledNow != null) onCancelledNow?.invoke()
+                        else onFinishedNow?.invoke()
                     }
                 ) { change: PointerInputChange, _ ->
-                    update(change.position.x, size.width.toFloat(), pad)
+                    val w = size.width.toFloat()
+                    val pad = padFor(w, fullPad, minPad)
+                    update(change.position.x, w, pad, emitStepHaptics = true)
                     change.consume()
                 }
             },
         contentAlignment = Alignment.Center
     ) {
-        Canvas(Modifier.fillMaxWidth().height(44.dp)) {
+        Canvas(Modifier.fillMaxWidth().height(touchHeight)) {
             // Liquid-glass slider: thick bar, white pill thumb at rest that grows into a clear glass lens
             // while held (the bar is magnified inside it) and the blue fill bulges into the lens edge.
             val grow = growState.value
             val g = grow.coerceIn(0f, 1.12f)
             val ga = grow.coerceIn(0f, 1f)
-            val pad = LensPad.toPx()
+            val pad = padFor(size.width, LensPad.toPx(), 10.dp.toPx())
             val usable = (size.width - pad * 2f).coerceAtLeast(1f)
             val cy = size.height / 2f
             val thumbX = pad + usable * thumbFractionState.value
@@ -813,63 +834,6 @@ fun GlassSegmented(
 }
 
 // ── Settings / rows ──────────────────────────────────────────────────────────
-
-/**
- * iOS 27 inset-grouped list row. Rows of one list share a single rounded card: only the first row
- * rounds its top corners and only the last rounds its bottom ones, with a hairline between rows that
- * starts after the leading icon ([dividerInset]).
- */
-@Composable
-fun GroupedRow(
-    index: Int,
-    count: Int,
-    onClick: (() -> Unit)? = null,
-    onLongClick: (() -> Unit)? = null,
-    dividerInset: Dp = 62.dp,
-    content: @Composable RowScope.() -> Unit
-) {
-    val r = 26.dp
-    val shape = RoundedCornerShape(
-        topStart = if (index == 0) r else 0.dp,
-        topEnd = if (index == 0) r else 0.dp,
-        bottomStart = if (index == count - 1) r else 0.dp,
-        bottomEnd = if (index == count - 1) r else 0.dp
-    )
-    val liquidScroll = LocalLiquidScroll.current
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .then(
-                if (liquidScroll != null) Modifier.liquidScrollCard(liquidScroll, edgeScale = 0.020f, edgeTilt = 1.5f)
-                else Modifier
-            )
-            .groupedSurface(shape, reactive = true)
-    ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .then(
-                when {
-                    onLongClick != null -> Modifier.tapOrHold(onTap = { onClick?.invoke() }, onHold = onLongClick)
-                    onClick != null -> Modifier.clickableHaptic(onClick = onClick)
-                    else -> Modifier
-                }
-            )
-                .padding(start = 14.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            content = content
-        )
-        if (index < count - 1) {
-            Box(
-                Modifier
-                    .padding(start = dividerInset)
-                    .fillMaxWidth()
-                    .height(0.5.dp)
-                    .background(Separator)
-            )
-        }
-    }
-}
 
 // ── Visual bits ──────────────────────────────────────────────────────────────
 
@@ -1142,9 +1106,9 @@ fun ScreenHeader(
     trailing: (@Composable RowScope.() -> Unit)? = null
 ) {
     // Universal compact inline header: title sits right next to the `<` back button to maximize content space.
-    val enter = remember { Animatable(0f) }
+    val enter = remember { Animatable(if (PerfTier.low) 1f else 0f) }
     LaunchedEffect(Unit) {
-        enter.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 460f))
+        if (!PerfTier.low) enter.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 460f))
     }
     Row(
         Modifier
@@ -1190,6 +1154,234 @@ fun ScreenHeader(
                     .padding(horizontal = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) { trailing() }
+        }
+    }
+}
+
+// ── Unified Section Headers & Action Pills (Browser + Aurex Player 1:1) ──────
+
+/**
+ * Single unified accent-tinted Liquid Glass action pill ("Show all ›", "Show less", "History ›", "Done")
+ * shared across Browser Start Page, Media Dock, Bookmarks Dock, and Aurex Player.
+ */
+@Composable
+fun AurexSectionActionPill(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    showChevron: Boolean = true,
+    accentColor: Color = LocalGlassStyle.current.accent
+) {
+    val dark = LocalPalette.current.dark
+    GlowPress(
+        onClick = onClick,
+        shape = Capsule,
+        modifier = modifier
+            .clip(Capsule)
+            .background(accentColor.copy(alpha = if (dark) 0.16f else 0.11f), Capsule)
+            .border(0.75.dp, accentColor.copy(alpha = if (dark) 0.28f else 0.20f), Capsule)
+    ) {
+        Row(
+            Modifier.padding(
+                start = 11.dp,
+                end = if (showChevron) 7.dp else 11.dp,
+                top = 4.5.dp,
+                bottom = 4.5.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                label,
+                color = accentColor,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.1).sp,
+                maxLines = 1,
+                softWrap = false
+            )
+            if (showChevron) {
+                Spacer(Modifier.width(1.dp))
+                Icon(
+                    AppleIcons.ChevronRight,
+                    null,
+                    tint = accentColor,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Single unified section header shared by Start Page (Frequently visited, Recently visited, Bookmarks),
+ * Aurex Player (Continue watching), and Media Dock (Downloads, On this page).
+ */
+@Composable
+fun AurexSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    titleColor: Color = TextPrimary,
+    compact: Boolean = false,
+    actionLabel: String? = null,
+    actionChevron: Boolean = true,
+    accentColor: Color = LocalGlassStyle.current.accent,
+    onAction: (() -> Unit)? = null,
+    trailing: (@Composable RowScope.() -> Unit)? = null
+) {
+    Row(
+        modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            title,
+            color = titleColor,
+            fontSize = if (compact) 16.5.sp else 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.25).sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        when {
+            trailing != null -> {
+                Spacer(Modifier.width(8.dp))
+                trailing()
+            }
+            actionLabel != null && onAction != null -> {
+                Spacer(Modifier.width(8.dp))
+                AurexSectionActionPill(
+                    label = actionLabel,
+                    onClick = onAction,
+                    showChevron = actionChevron,
+                    accentColor = accentColor
+                )
+            }
+        }
+    }
+}
+
+// ── Unified Multi-Select Header & Bottom Action Dock (All 8 Lists 1:1) ───────
+
+/**
+ * Universal single-row selection header used identically across Downloads, History, Bookmarks,
+ * Tabs, Continue Watching, Videos, Audio, and Private Video Vault.
+ */
+@Composable
+fun UnifiedSelectionHeader(
+    count: Int,
+    total: Int,
+    allSelected: Boolean,
+    onCancel: () -> Unit,
+    onToggleSelectAll: () -> Unit,
+    accent: Color = LocalGlassStyle.current.accent
+) {
+    val dark = LocalPalette.current.dark
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
+            GlassIconButton(
+                AppleIcons.Close, "Cancel selection",
+                onClick = onCancel, size = 44.dp, iconSize = 20.dp, filled = false
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                "$count selected",
+                color = TextPrimary,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.2).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (total > 0) {
+                Text(
+                    "of $total",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        val pillBg = if (allSelected) accent else accent.copy(alpha = if (dark) 0.16f else 0.11f)
+        val pillFg = if (allSelected) Color.White else accent
+        GlowPress(
+            onClick = onToggleSelectAll,
+            shape = Capsule,
+            modifier = Modifier
+                .clip(Capsule)
+                .background(pillBg, Capsule)
+                .border(0.75.dp, accent.copy(alpha = if (allSelected) 0.45f else 0.26f), Capsule)
+        ) {
+            Text(
+                if (allSelected) "Deselect all" else "Select all",
+                color = pillFg,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Universal floating Liquid Glass capsule bar for batch actions across Downloads, History,
+ * Bookmarks, Tabs, Continue Watching, Videos, Audio, and Private Vault.
+ */
+@Composable
+fun UnifiedSelectionActionBar(
+    modifier: Modifier = Modifier,
+    content: @Composable RowScope.() -> Unit
+) {
+    Row(
+        modifier
+            .widthIn(max = 520.dp)
+            .fillMaxWidth()
+            .liquidGlass(Capsule, 1.18f, 0.04f, reactive = false)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
+        content = content
+    )
+}
+
+@Composable
+fun RowScope.UnifiedSelectionAction(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    GlowPress(
+        onClick = onClick,
+        enabled = enabled,
+        shape = Capsule,
+        modifier = Modifier.weight(1f)
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Icon(icon, label, tint = tint, modifier = Modifier.size(19.dp))
+            Text(
+                label,
+                color = tint,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
@@ -1348,7 +1540,7 @@ fun LiquidFloatingWindow(
                 Modifier
                     .align(if (fromTop) Alignment.TopEnd else Alignment.BottomEnd)
                     .statusBarsPadding()
-                    .navigationBarsPadding()
+                    .comfortableNavBarsPadding()
                     .padding(
                         start = 16.dp,
                         end = edgeMargin,
