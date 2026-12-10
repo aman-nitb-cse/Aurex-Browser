@@ -11,7 +11,6 @@ import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -43,7 +42,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -135,6 +133,7 @@ class AudioPlayerActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+        SystemNavBarHelper.apply(this, dark = true, hideGesturePill = true)
         val incomingData = intent?.data?.toString()
         if (intent?.action == Intent.ACTION_VIEW && MediaHubStore.isDefaultProbeUri(incomingData)) {
             Haptics.fire(null, Hx.SUCCESS)
@@ -154,7 +153,11 @@ class AudioPlayerActivity : ComponentActivity() {
         val glow = prefs.getBoolean("glow", true)
         val hapticLevel = prefs.getInt("hapticLevel", 3)
 
-        setContent {
+        val scrollBridge = ViewerScrollBridge()
+        val audioComposeView = androidx.compose.ui.platform.ComposeView(this)
+        audioComposeView.setViewCompositionStrategy(androidx.compose.ui.platform.ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        audioComposeView.setContent {
+                androidx.compose.runtime.CompositionLocalProvider(LocalViewerScrollBridge provides scrollBridge) {
             AurexTheme(
                 accent = Color(AudioEngine.accentColorInt),
                 glass = glass,
@@ -167,6 +170,18 @@ class AudioPlayerActivity : ComponentActivity() {
                 AudioPlayerScreen()
             }
         }
+            }
+        setContentView(ViewerScrollCaptureHost(this, scrollBridge, audioComposeView))
+    }
+
+    override fun onResume() {
+        super.onResume()
+        SystemNavBarHelper.apply(this, dark = true, hideGesturePill = true, updateWindowBg = false)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) SystemNavBarHelper.apply(this, dark = true, hideGesturePill = true, updateWindowBg = false)
     }
 
     private fun extractExternalUris(i: Intent?): List<Uri> {
@@ -236,12 +251,13 @@ class AudioPlayerActivity : ComponentActivity() {
     }
 
     override fun finish() {
-        super.finish()
         if (Build.VERSION.SDK_INT >= 34) {
-            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit)
-        } else {
+            runCatching { overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit) }
+        }
+        super.finish()
+        if (Build.VERSION.SDK_INT < 34) {
             @Suppress("DEPRECATION")
-            overridePendingTransition(R.anim.aurex_fast_enter, R.anim.aurex_fast_exit)
+            runCatching { overridePendingTransition(R.anim.aurex_fast_enter, R.anim.aurex_fast_exit) }
         }
     }
 
@@ -540,7 +556,7 @@ class AudioPlayerActivity : ComponentActivity() {
         val skipMs = skipSec * 1_000L
         var favUris by remember(MediaHubStore.favoritesVersion) { mutableStateOf(MediaHubStore.favoriteUris(ctx)) }
         val isFav = track != null && track.uri in favUris
-        val favScale by animateFloatAsState(
+        val favScaleState = animateFloatAsState(
             targetValue = if (isFav) 1.12f else 1f,
             animationSpec = AurexMotion.SpringBouncy,
             label = "audioPlayerFavScale"
@@ -584,7 +600,7 @@ class AudioPlayerActivity : ComponentActivity() {
                 Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
-                    .navigationBarsPadding()
+                    .comfortableNavBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -749,7 +765,7 @@ class AudioPlayerActivity : ComponentActivity() {
                                 tint = if (isFav) Color(0xFFFF375F) else Color.White.copy(alpha = 0.78f),
                                 modifier = Modifier
                                     .size(22.dp)
-                                    .graphicsLayer { scaleX = favScale; scaleY = favScale }
+                                    .graphicsLayer { val s = favScaleState.value; scaleX = s; scaleY = s }
                             )
                         }
                     }
@@ -976,7 +992,7 @@ class AudioPlayerActivity : ComponentActivity() {
                     Column(
                         Modifier
                             .fillMaxWidth()
-                            .navigationBarsPadding()
+                            .comfortableNavBarsPadding()
                             .padding(horizontal = 14.dp, vertical = 14.dp)
                             .groupedSurface(CardShape, reactive = false)
                             .clickable(remember { MutableInteractionSource() }, null) {}
@@ -1103,9 +1119,12 @@ class AudioPlayerActivity : ComponentActivity() {
                             }
 
                             AudioSheet.QUEUE -> {
+                                val queueListState = androidx.compose.foundation.lazy.rememberLazyListState()
+                                RegisterLazyListForScrollCapture(queueListState)
                                 AudioSheetHead("Up next", "${queue.size} audio tracks") { activeSheet = AudioSheet.NONE }
                                 LazyColumn(
-                                    Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                                    state = queueListState,
+                                    modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
                                     contentPadding = PaddingValues(vertical = 2.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {

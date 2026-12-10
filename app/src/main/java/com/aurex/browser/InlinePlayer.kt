@@ -5,6 +5,11 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -16,6 +21,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
@@ -68,6 +74,62 @@ private fun parsePageQualities(raw: String?): PageQualities? {
     return PageQualities(ids, rows, index, xs, o.optString("k"))
 }
 
+private class PageCaptionsState(
+    val tracks: List<Subtitles.SubtitleOption>,
+    val ytOn: Boolean,
+    val ytLang: String,
+    val ytAuto: Boolean
+)
+
+private fun parsePageCaptions(raw: String?): PageCaptionsState? {
+    val txt = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull().orEmpty()
+    val o = runCatching { JSONObject(txt) }.getOrNull() ?: return null
+    val arr = o.optJSONArray("l")
+    val out = ArrayList<Subtitles.SubtitleOption>(arr?.length() ?: 0)
+    if (arr != null) {
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            val id = c.optString("i").trim()
+            val url = c.optString("u").trim()
+            val lang = c.optString("l").trim()
+            val rawLabel = c.optString("n").trim()
+            if (id.isEmpty() || (rawLabel.isEmpty() && url.isEmpty())) continue
+            val label = rawLabel.ifBlank {
+                if (lang.isNotEmpty()) Subtitles.languageName(lang)
+                else Subtitles.labelFromUrl(url, out.size)
+            }
+            out.add(
+                Subtitles.SubtitleOption(
+                    id = id,
+                    label = label,
+                    lang = lang,
+                    url = url,
+                    isAuto = c.optInt("a", 0) == 1,
+                    source = c.optString("s").trim()
+                )
+            )
+        }
+    }
+    return PageCaptionsState(
+        tracks = out,
+        ytOn = o.optInt("ytOn", 0) == 1,
+        ytLang = o.optString("ytLang").trim(),
+        ytAuto = o.optInt("ytAuto", 0) == 1
+    )
+}
+
+private val AUTO_TAG_RE = Regex("""\s*\([^)]*auto[^)]*\)""", RegexOption.IGNORE_CASE)
+
+private fun canonicalSubKey(opt: Subtitles.SubtitleOption): String {
+    val base = opt.lang.replace('_', '-').substringBefore('-').trim().lowercase()
+    val isA = opt.isAuto || opt.label.contains("auto", ignoreCase = true)
+    if (base.isNotEmpty()) return "$base|${if (isA) 1 else 0}"
+    val cleanLbl = opt.label
+        .replace(AUTO_TAG_RE, "")
+        .trim().lowercase()
+    return "$cleanLbl|${if (isA) 1 else 0}"
+}
+
 private fun parsePageAudioTracks(raw: String?): Pair<List<String>, Int>? {
     val txt = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull().orEmpty()
     val o = runCatching { JSONObject(txt) }.getOrNull() ?: return null
@@ -90,7 +152,7 @@ private fun parsePageAudioTracks(raw: String?): Pair<List<String>, Int>? {
  * The page video is made full-window by PIP_JS enter() (BrowserState.openPlayer / onShowCustomView).
  */
 @Composable
-fun InlinePlayerHost(s: BrowserState) {
+fun InlinePlayerHost(s: BrowserState, pipMode: Boolean = false) {
     val ctx = LocalContext.current
     val act = ctx as? Activity
     val prefs = remember { ctx.getSharedPreferences("liquid", Context.MODE_PRIVATE) }
@@ -106,6 +168,22 @@ fun InlinePlayerHost(s: BrowserState) {
     var ytAudioTracks by remember { mutableStateOf<List<String>>(emptyList()) }
     var ytAudioIdx by remember { mutableIntStateOf(0) }
     var ytAudioLockUntil by remember { mutableLongStateOf(0L) }
+    var ytSubs by remember { mutableStateOf<List<Subtitles.SubtitleOption>>(emptyList()) }
+    var pageSubs by remember { mutableStateOf<List<Subtitles.SubtitleOption>>(emptyList()) }
+    var hlsSubs by remember { mutableStateOf<List<Subtitles.SubtitleOption>>(emptyList()) }
+    var engineSubs by remember { mutableStateOf<List<Subtitles.SubtitleOption>>(emptyList()) }
+    var sniffedSubs by remember { mutableStateOf<List<Subtitles.SubtitleOption>>(emptyList()) }
+    var selectedSubId by remember { mutableStateOf("") }
+    var selectedSubKey by remember { mutableStateOf("") }
+    var loadedSubCues by remember { mutableStateOf<List<Subtitles.Cue>>(emptyList()) }
+    var loadedSubName by remember { mutableStateOf("") }
+    var subLoading by remember { mutableStateOf(false) }
+    var subFetchSeq by remember { mutableIntStateOf(0) }
+    var ytCapSyncLockUntil by remember { mutableLongStateOf(0L) }
+    var ytWebCapOn by remember { mutableStateOf(false) }
+    var ytWebCapLang by remember { mutableStateOf("") }
+    var ytWebCapAuto by remember { mutableStateOf(false) }
+    var ytWebCapKnown by remember { mutableStateOf(false) }
     // row picked from the fallback list: shown at once; cleared when the video's real height changes
     var pickedIdx by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(tab?.videoHeight) { pickedIdx = null }
@@ -148,7 +226,40 @@ fun InlinePlayerHost(s: BrowserState) {
                     pending = 0L
                     pageQ = parsePageQualities(raw)
                 }
-                val curU = s.tabs.getOrNull(s.current)?.url
+                val curTabSnap = s.tabs.getOrNull(s.current)
+                val isYtNow = YtDlpEngine.isYoutubeUrl(curTabSnap?.url)
+                web.evaluateJavascript("(function(){try{return window.__lqPip.captions();}catch(e){return '';}})()") { rawC ->
+                    val st = parsePageCaptions(rawC)
+                    if (st != null) {
+                        if (st.tracks != pageSubs) pageSubs = st.tracks
+                        if (isYtNow && android.os.SystemClock.uptimeMillis() >= ytCapSyncLockUntil) {
+                            ytWebCapKnown = true
+                            ytWebCapOn = st.ytOn
+                            ytWebCapLang = st.ytLang
+                            ytWebCapAuto = st.ytAuto
+                        }
+                    }
+                }
+                if (curTabSnap != null) {
+                    val netUrls = synchronized(curTabSnap.subUrls) { curTabSnap.subUrls.keys.toList() }
+                    val builtNet = netUrls.mapIndexedNotNull { idx, u ->
+                        if (isYtNow && u.contains("/api/timedtext", ignoreCase = true)) return@mapIndexedNotNull null
+                        val parsedUri = runCatching { android.net.Uri.parse(u) }.getOrNull()
+                        val uLang = parsedUri?.getQueryParameter("tlang")?.takeIf { it.isNotBlank() }
+                            ?: parsedUri?.getQueryParameter("lang")?.takeIf { it.isNotBlank() }.orEmpty()
+                        val uAuto = parsedUri?.getQueryParameter("kind").equals("asr", ignoreCase = true)
+                        Subtitles.SubtitleOption(
+                            id = "net:$idx",
+                            label = Subtitles.labelFromUrl(u, idx),
+                            lang = uLang,
+                            url = u,
+                            isAuto = uAuto,
+                            source = "net"
+                        )
+                    }
+                    if (builtNet != sniffedSubs) sniffedSubs = builtNet
+                }
+                val curU = curTabSnap?.url
                 if (YtDlpEngine.isYoutubeUrl(curU)) {
                     web.evaluateJavascript("(function(){try{return window.__lqPip.audioTracks();}catch(e){return '';}})()") { rawA ->
                         val parsed = parsePageAudioTracks(rawA)
@@ -166,7 +277,7 @@ fun InlinePlayerHost(s: BrowserState) {
                     ytAudioIdx = 0
                 }
             }
-            delay(1500)
+            delay(1200)
         }
     }
     // Fallback sources, used only when the page's own player gives no list (e.g. Pornhub, xHamster, other HLS sites):
@@ -184,49 +295,101 @@ fun InlinePlayerHost(s: BrowserState) {
         ytAudioLockUntil = 0L
         ytAudioTracks = emptyList()
         ytAudioIdx = 0
+        ytSubs = emptyList()
+        hlsQ = emptyList()
+        pageSubs = emptyList()
+        hlsSubs = emptyList()
+        engineSubs = emptyList()
+        sniffedSubs = emptyList()
+        selectedSubId = ""
+        selectedSubKey = ""
+        loadedSubCues = emptyList()
+        loadedSubName = ""
+        subLoading = false
+        ytCapSyncLockUntil = 0L
+        ytWebCapKnown = false
+        ytWebCapOn = false
+        ytWebCapLang = ""
+        ytWebCapAuto = false
+        player.liveCaptionLines.value = emptyList()
+        if (!YtDlpEngine.isYoutubeUrl(tab?.url)) {
+            s.pipCommand("setCaption('')")
+        }
     }
-    LaunchedEffect(tab?.url, tab?.title) {
-        val t0 = s.tabs.getOrNull(s.current)
-        val isYtPage = YtDlpEngine.isYoutubeUrl(t0?.url)
-        // YouTube: start at once. The engine lookup is the slow part (seconds), so every wait before it only
-        // delays the 1440p / 4K / 8K rows. Other sites wait a moment so the page's own list (polled above) can answer first.
-        if (!isYtPage) delay(700L)
-        // A page that lists its own qualities needs no engine list - except YouTube, whose mobile player
-        // often stops at 1080p while the video also exists in 1440p / 4K / 8K: those rows come from the engine.
-        if (pageQ != null && !isYtPage) return@LaunchedEffect
+    // 1. Instant 0ms reactive HLS quality + subtitle scanner (EXACT 1:1 parity with Downloads — uses tab.hlsText inline playlists!)
+    val hlsVer = tab?.hlsCatalogVersion ?: 0
+    LaunchedEffect(tab?.url, hlsVer) {
         val t = s.tabs.getOrNull(s.current) ?: return@LaunchedEffect
+        val page = t.url
+        if (YtDlpEngine.isYoutubeUrl(page)) return@LaunchedEffect
         val ua = t.web?.settings?.userAgentString
         val media = s.playableMedia(t)
+        val inlineKeys = synchronized(t.hlsText) { t.hlsText.keys.toList().asReversed() }
+        val hlsCandidates = buildList {
+            t.hlsMasterUrls.toList().asReversed().forEach { add(it) }
+            inlineKeys.forEach { add(it) }
+            if (media != null && (media in t.hlsUrls || mediaKind(media) == "HLS")) add(media)
+            t.hlsUrls.toList().asReversed().take(4).forEach { add(it) }
+        }.distinct()
+        if (hlsCandidates.isEmpty()) return@LaunchedEffect
+        Thread {
+            var best: List<DownloadManager.HlsVariant> = emptyList()
+            var foundHlsSubs: List<Subtitles.SubtitleOption> = emptyList()
+            for (cand in hlsCandidates) {
+                val hlsRef = t.mediaRef[cand] ?: page
+                val ck = if (t.incognito) null else (siteCookie(cand) ?: siteCookie(page))
+                val inlineTxt = synchronized(t.hlsText) { t.hlsText[cand] }
+                if (foundHlsSubs.isEmpty() && !cand.startsWith("blob:", true)) {
+                    foundHlsSubs = Subtitles.parseHlsSubtitles(cand, ua, hlsRef, ck)
+                }
+                val v = runCatching {
+                    s.downloads.listHlsVariants(cand, ua, hlsRef, ck, inlinePlaylist = inlineTxt)
+                }.getOrDefault(emptyList())
+                if (v.size > best.size) best = v
+                if (best.size > 1 && (foundHlsSubs.isNotEmpty() || cand.startsWith("blob:", true))) break
+            }
+            if (best.size > 1 || foundHlsSubs.isNotEmpty()) {
+                act?.runOnUiThread {
+                    if (s.tabs.getOrNull(s.current)?.url == page) {
+                        if (best.size > 1) hlsQ = best
+                        if (foundHlsSubs.isNotEmpty()) hlsSubs = foundHlsSubs
+                    }
+                }
+            }
+        }.start()
+    }
+
+    // 2. YouTube & engine quality / subtitle discovery
+    LaunchedEffect(tab?.url, tab?.title) {
+        val t0 = s.tabs.getOrNull(s.current) ?: return@LaunchedEffect
+        val isYtPage = YtDlpEngine.isYoutubeUrl(t0.url)
+        if (!isYtPage) delay(250L)
+        if (pageQ != null && !isYtPage) {
+            if (t0.url.startsWith("http", true)) listFor = t0.url
+            if (!t0.incognito) {
+                YtDlpEngine.peekCached(t0.url)?.subtitles?.takeIf { it.isNotEmpty() }?.let { engineSubs = it }
+            }
+            return@LaunchedEffect
+        }
+        val t = s.tabs.getOrNull(s.current) ?: return@LaunchedEffect
         VideoPage.resolve(t) { page, _ ->
             if (page == listFor) return@resolve          // same video as the lists already shown
             listFor = page
-            hlsQ = emptyList(); engineH = emptyList(); engineUrls = emptyMap()
-            // 1. Check ALL discovered HLS master playlists first (newest first), then active media — works on ALL adult/embed CDNs!
-            val hlsCandidates = buildList {
-                t.hlsMasterUrls.toList().asReversed().forEach { add(it) }
-                if (media != null && (media in t.hlsUrls || mediaKind(media) == "HLS")) add(media)
-                t.hlsUrls.toList().asReversed().take(3).forEach { add(it) }
-            }.distinct()
-            if (!isYtPage && hlsCandidates.isNotEmpty()) {
+            val ytVidId = YtThumb.idOf(page) ?: YtThumb.idOf(t.url)
+            if (!ytVidId.isNullOrBlank()) {
                 Thread {
-                    var best: List<DownloadManager.HlsVariant> = emptyList()
-                    for (cand in hlsCandidates) {
-                        val hlsRef = t.mediaRef[cand] ?: page
-                        val ck = if (t.incognito) null else (siteCookie(cand) ?: siteCookie(page))
-                        val v = runCatching {
-                            s.downloads.listHlsVariants(cand, ua, hlsRef, ck)
-                        }.getOrDefault(emptyList())
-                        if (v.size > best.size) best = v
-                        if (best.size > 1) break
-                    }
-                    if (best.size > 1) {
-                        act?.runOnUiThread { if (listFor == page) hlsQ = best }
+                    val foundYt = Subtitles.fetchYoutubeTracks(ytVidId)
+                    if (foundYt.isNotEmpty()) {
+                        act?.runOnUiThread {
+                            if (listFor == page) ytSubs = foundYt
+                        }
                     }
                 }.start()
             }
-            // 2. Engine fallback: works for YouTube, adult sites, AND any other video site (including Private tabs with null cookies)!
+            engineH = emptyList(); engineUrls = emptyMap()
             if (isHandsOffHost(page) || isNoCookieReplayHost(page) || (!YtDlpEngine.isQualitySite(page) && !YtDlpEngine.canTry(page))) return@resolve
             fun take(m: YtDlpEngine.ResolvedMedia) {
+                if (m.subtitles.isNotEmpty()) engineSubs = m.subtitles
                 val hs = (m.heights + m.choices.map { DeviceCaps.tier(it) })
                     .filter { it > 0 && DeviceCaps.supportsHeight(it) }.distinct().sortedDescending()
                 if (hs.size > 1) {
@@ -331,36 +494,278 @@ fun InlinePlayerHost(s: BrowserState) {
         }
     }
 
-    // Live state of the page video, 4x a second. The page / video gone -> close by itself.
-    LaunchedEffect(Unit) {
+    val hostTabId = remember(tab?.id) { tab?.id ?: -1 }
+    val hostTabPrivate = remember(tab?.id, tab?.incognito) { tab?.incognito == true }
+    fun recordInlineOnlineWatch() {
+        if (hostTabPrivate) return
+        val curT = s.tabs.getOrNull(s.current) ?: return
+        if (curT.id != hostTabId || curT.incognito || !s.saveOnlineVideoHistory || !player.hasRealReading) return
+        val u = listFor.takeIf {
+            (it.startsWith("http://", true) || it.startsWith("https://", true)) &&
+                (s.sameVideoOrPage(it, curT.url) || hostOf(it).equals(hostOf(curT.url), ignoreCase = true))
+        } ?: curT.url
+        if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) return
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val dur = player.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L }
+            ?: (curT.videoDurationSec.coerceAtLeast(0) * 1000L)
+        val vw = player.videoWidthState.takeIf { it > 0 } ?: curT.videoWidth
+        val vh = player.videoHeightState.takeIf { it > 0 } ?: curT.videoHeight
+        val bestStream = curT.hlsMasterUrls.lastOrNull() ?: s.playableMedia(curT)
+        val streamRef = bestStream?.let { curT.mediaRef[it] } ?: u
+        val streamIsHls = bestStream != null &&
+            (bestStream in curT.hlsUrls || bestStream in curT.hlsMasterUrls || mediaKind(bestStream) == "HLS")
+        MediaHubStore.recordOnlineWatch(
+            ctx = ctx,
+            pageUrl = u,
+            streamUrl = bestStream,
+            title = VideoPage.clean(curT.title),
+            positionMs = pos,
+            durationMs = dur,
+            referer = streamRef,
+            isPrivate = false,
+            isHls = streamIsHls,
+            desktopMode = curT.loadedDesktop ?: s.desktopOnFor(u, curT),
+            playbackRate = player.playbackParameters.speed,
+            videoWidth = vw,
+            videoHeight = vh,
+            trustedByPlayer = true
+        )
+    }
+
+    // Live state of the page video, 4x a second. Paused automatically while in PiP.
+    LaunchedEffect(pipMode) {
+        if (pipMode) return@LaunchedEffect
+        var tickCount = 0
+        var savedOnce = false
+        val mountAtMs = android.os.SystemClock.uptimeMillis()
         while (true) {
             player.refresh()
-            if (player.missCount > 10) { s.exitInlinePlayer(); break }
-            delay(250)
+            val curTabNow = s.tabs.getOrNull(s.current)
+            val elapsedWarmMs = android.os.SystemClock.uptimeMillis() - mountAtMs
+            val pendMs = curTabNow?.pendingResumeVideoMs ?: -1L
+            val nearTarget = pendMs <= 2_000L ||
+                kotlin.math.abs(player.currentPosition - pendMs) < 12_000L ||
+                elapsedWarmMs > 4_800L
+            val realFrameReady = !player.inAdState && player.hasRenderedVideoFrame && nearTarget
+            if (!s.inlineVideoReady && realFrameReady) {
+                s.pipCommand("enter(true)")
+                s.inlineVideoReady = true
+            }
+            val warmingResume = !s.inlineVideoReady || ((curTabNow?.pendingResumeVideoMs ?: -1L) >= 0L)
+            val tabHasLiveMedia = curTabNow?.videoPlaying == true || curTabNow?.videoPaused == true || curTabNow?.videoActive == true
+            if (!warmingResume && !tabHasLiveMedia && player.missCount > 35) { s.exitInlinePlayer(); break }
+            tickCount++
+            val readyToSave = player.hasRealReading && !player.inAdState && (player.currentPosition >= 500L || player.duration >= 5_000L)
+            if (readyToSave && ((!savedOnce && tickCount >= 2) || (player.playWhenReady && tickCount % 26 == 0))) {
+                savedOnce = true
+                recordInlineOnlineWatch()
+            }
+            delay(if (PerfTier.low) 280L else 150L)
         }
     }
-    LaunchedEffect(Unit) {
-        if (s.inlineWantLandscape) {
-            s.inlineWantLandscape = false
-            act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    // Bind Chromium's hardware VideoFrameSubmitter ONLY after a cold load (!inlineVideoReady -> true).
+    // Reclaimed live videos (already ready at mount) skip the INVISIBLE bounce so playback never stutters or flashes black!
+    val curOrientKey = tab?.url.orEmpty().ifBlank { "tab:${tab?.id ?: -1}" }
+    var surfaceBoundKey by remember { mutableStateOf(if (s.inlineVideoReady) curOrientKey else "") }
+    LaunchedEffect(s.inlineVideoReady, curOrientKey, pipMode) {
+        if (!pipMode && s.inlineVideoReady && surfaceBoundKey != curOrientKey) {
+            surfaceBoundKey = curOrientKey
+            delay(70L)
+            if (!s.pipMode && !s.pipEntering) {
+                (s.tabs.getOrNull(s.current)?.web as? AurexWebView)?.reattachVideoSurface(forceVisibilityBounce = true)
+                s.pipCommand("revive(false)")
+            }
         }
     }
-    // Landscape = true full screen (no system bars), like the full player.
-    DisposableEffect(landscape) {
+    var orientedForKey by remember { mutableStateOf("") }
+    val liveVidW = player.videoWidthState.takeIf { it > 0 } ?: (tab?.videoWidth ?: 0)
+    val liveVidH = player.videoHeightState.takeIf { it > 0 } ?: (tab?.videoHeight ?: 0)
+    LaunchedEffect(curOrientKey, liveVidW, liveVidH, s.inlineWantLandscape, s.inlineWantPortrait, pipMode, s.inlinePipExpandSettling) {
+        if (pipMode || s.inlinePipExpandSettling || orientedForKey == curOrientKey) return@LaunchedEffect
+        val wantLand = s.inlineWantLandscape || (s.autoLandscape && liveVidW > 0 && liveVidH > 0 && liveVidW >= liveVidH)
+        val wantPort = s.inlineWantPortrait || (liveVidW > 0 && liveVidH > 0 && liveVidH > liveVidW)
+        if (!wantLand && !wantPort) return@LaunchedEffect
+        orientedForKey = curOrientKey
+        s.inlineWantLandscape = false
+        s.inlineWantPortrait = false
+        val targetIsLand = wantLand && !wantPort
+        act?.requestedOrientation = if (targetIsLand) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+    // Cancellation-proof failsafe so PiP-expand control hiding can NEVER get stuck!
+    LaunchedEffect(s.inlinePipExpandSettling) {
+        if (s.inlinePipExpandSettling) {
+            delay(1_400L)
+            s.inlinePipExpandSettling = false
+        }
+    }
+    // Gently sync WebView layout after Portrait <-> Landscape flips WITHOUT bouncing INVISIBLE (zero black flash/pause!)
+    var prevInlineLand by remember { mutableStateOf(landscape) }
+    LaunchedEffect(landscape, pipMode) {
+        if (pipMode || landscape == prevInlineLand) return@LaunchedEffect
+        prevInlineLand = landscape
+        delay(90L)
+        if (!s.pipMode && !s.pipEntering) {
+            (s.tabs.getOrNull(s.current)?.web as? AurexWebView)?.reattachVideoSurface(forceVisibilityBounce = false)
+            s.pipCommand("revive(false);p.resume&&p.resume()")
+        }
+    }
+
+    // Hide status bar whenever playing in InlinePlayer (skip while in PiP).
+    DisposableEffect(landscape, pipMode) {
         val w = act?.window
         val c = w?.let { WindowCompat.getInsetsController(it, it.decorView) }
-        if (landscape) {
+        if (!pipMode) {
             c?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            c?.hide(WindowInsetsCompat.Type.systemBars())
-        } else c?.show(WindowInsetsCompat.Type.systemBars())
-        onDispose { c?.show(WindowInsetsCompat.Type.systemBars()) }
+            if (landscape) {
+                c?.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                c?.hide(WindowInsetsCompat.Type.statusBars())
+                if (act != null && SystemNavBarHelper.isGestureNavigation(act)) {
+                    c?.hide(WindowInsetsCompat.Type.navigationBars())
+                } else {
+                    c?.show(WindowInsetsCompat.Type.navigationBars())
+                }
+            }
+        }
+        onDispose {
+            if (!s.pipMode && !s.pipEntering) {
+                c?.show(WindowInsetsCompat.Type.statusBars())
+                if (act != null && SystemNavBarHelper.isGestureNavigation(act)) {
+                    c?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    c?.hide(WindowInsetsCompat.Type.navigationBars())
+                } else {
+                    c?.show(WindowInsetsCompat.Type.navigationBars())
+                }
+            }
+        }
     }
     DisposableEffect(Unit) {
         onDispose {
-            act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-            // brightness changed by the swipe gesture goes back to the system value
-            act?.window?.let { w -> val a = w.attributes; a.screenBrightness = -1f; w.attributes = a }
+            recordInlineOnlineWatch()
+            if (!s.inlinePlayer && !s.pipMode && !s.pipEntering && !OnlineVideoPip.active) {
+                act?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                act?.window?.let { w -> val a = w.attributes; a.screenBrightness = -1f; w.attributes = a }
+            }
         }
+    }
+
+    val isYtCurrent = YtDlpEngine.isYoutubeUrl(tab?.url) || YtDlpEngine.isYoutubeUrl(listFor)
+    val mergedSubs = remember(isYtCurrent, pageSubs, ytSubs, hlsSubs, sniffedSubs, engineSubs) {
+        val out = ArrayList<Subtitles.SubtitleOption>()
+        val seenUrl = HashSet<String>()
+        val seenKey = HashSet<String>()
+        // On YouTube, match YouTube's exact real Captions list 1:1 (pageSubs first, ytSubs Innertube ONLY if pageSubs empty;
+        // NEVER dump yt-dlp's auto-translated languages into YouTube's main Captions menu!).
+        val ordered = if (isYtCurrent) {
+            if (pageSubs.isNotEmpty()) listOf(pageSubs) else listOf(ytSubs)
+        } else {
+            listOf(pageSubs, hlsSubs, sniffedSubs, engineSubs)
+        }
+        for (srcList in ordered) {
+            for (opt in srcList) {
+                val uKey = opt.url.trim()
+                if (uKey.isNotEmpty() && !seenUrl.add(uKey)) continue
+                val cKey = canonicalSubKey(opt)
+                if (!seenKey.add(cKey)) continue
+                out.add(opt)
+            }
+        }
+        out
+    }
+
+    // Reactive YouTube Web -> Aurex Player CC sync: if CC is ON in YouTube web player, highlight & show it here too!
+    LaunchedEffect(isYtCurrent, ytWebCapKnown, ytWebCapOn, ytWebCapLang, ytWebCapAuto, mergedSubs) {
+        if (!isYtCurrent || !ytWebCapKnown || android.os.SystemClock.uptimeMillis() < ytCapSyncLockUntil) return@LaunchedEffect
+        if (!ytWebCapOn) {
+            if (selectedSubId.isNotEmpty()) {
+                selectedSubId = ""
+                selectedSubKey = ""
+                loadedSubCues = emptyList()
+                loadedSubName = ""
+                subLoading = false
+                player.liveCaptionLines.value = emptyList()
+            }
+            return@LaunchedEffect
+        }
+        if (mergedSubs.isEmpty()) return@LaunchedEffect
+        val wantBase = ytWebCapLang.replace('_', '-').substringBefore('-').lowercase()
+        val match = mergedSubs.firstOrNull {
+            it.lang.replace('_', '-').substringBefore('-').lowercase() == wantBase && it.isAuto == ytWebCapAuto
+        } ?: mergedSubs.firstOrNull {
+            it.lang.replace('_', '-').substringBefore('-').lowercase() == wantBase
+        } ?: mergedSubs.firstOrNull() ?: return@LaunchedEffect
+        val matchKey = canonicalSubKey(match)
+        if (selectedSubId != match.id || selectedSubKey != matchKey) {
+            selectedSubId = match.id
+            selectedSubKey = matchKey
+            loadedSubName = match.label
+            loadedSubCues = emptyList()
+            val safeLang = match.lang.replace("'", "")
+            if (safeLang.isNotEmpty()) {
+                s.pipCommand("syncYtCaption('$safeLang',${match.isAuto})")
+            }
+            val curT = s.tabs.getOrNull(s.current)
+            val baseL = matchKey.substringBefore('|')
+            val cachedRaw = curT?.let { tNow ->
+                synchronized(tNow.ytSubPayloads) {
+                    tNow.ytSubPayloads[matchKey]
+                        ?: tNow.ytSubPayloads["$baseL|1"]
+                        ?: tNow.ytSubPayloads["$baseL|0"]
+                }
+            }
+            if (!cachedRaw.isNullOrBlank()) {
+                Thread {
+                    val parsed = Subtitles.parse(cachedRaw)
+                    if (parsed.isNotEmpty()) {
+                        act?.runOnUiThread {
+                            if (selectedSubKey == matchKey) loadedSubCues = parsed
+                        }
+                    }
+                }.start()
+            } else if (match.url.startsWith("http", true)) {
+                s.fetchCaptionViaPage(match.url) { rawText ->
+                    if (selectedSubKey != matchKey || rawText.isBlank()) return@fetchCaptionViaPage
+                    Thread {
+                        val pageCues = Subtitles.parse(rawText)
+                        if (pageCues.isNotEmpty()) {
+                            act?.runOnUiThread {
+                                if (selectedSubKey == matchKey && loadedSubCues.isEmpty()) loadedSubCues = pageCues
+                            }
+                        }
+                    }.start()
+                }
+            }
+        }
+    }
+
+    // Reactive live-intercepted YouTube timedtext cue parser: whenever YouTube's own player fetches signed captions,
+    // parse & render them immediately with 120ms precision and full sync/style controls!
+    val ytSubVer = tab?.ytSubVersion ?: 0
+    LaunchedEffect(selectedSubKey, ytSubVer, isYtCurrent) {
+        if (!isYtCurrent || selectedSubKey.isEmpty()) return@LaunchedEffect
+        val curT = s.tabs.getOrNull(s.current) ?: return@LaunchedEffect
+        val baseLang = selectedSubKey.substringBefore('|')
+        val rawPayload = synchronized(curT.ytSubPayloads) {
+            curT.ytSubPayloads[selectedSubKey]
+                ?: curT.ytSubPayloads["$baseLang|1"]
+                ?: curT.ytSubPayloads["$baseLang|0"]
+        } ?: return@LaunchedEffect
+        val myKey = selectedSubKey
+        Thread {
+            val cues = Subtitles.parse(rawPayload)
+            if (cues.isNotEmpty()) {
+                act?.runOnUiThread {
+                    if (selectedSubKey == myKey) {
+                        loadedSubCues = cues
+                        subLoading = false
+                    }
+                }
+            }
+        }.start()
     }
 
     AurexTheme(
@@ -368,15 +773,35 @@ fun InlinePlayerHost(s: BrowserState) {
         glass = prefs.getFloat("glass", 0.86f),
         haptics = prefs.getBoolean("haptics", true),
         glow = prefs.getBoolean("glow", true),
+        manageSystemBars = false,
         mode = ThemeModes.DARK
     ) {
+        LaunchedEffect(Unit) {
+            if (!s.inlineReturnToHub) Haptics.fire(null, Hx.WINDOW_OPEN)
+        }
+        // Black loading veil is ONLY for initial stream load (!inlineVideoReady); during PiP expand,
+        // keep the live zooming video 100% visible and hide only the HUD controls (zero black Pause-button box!).
+        val veilAlphaState = animateFloatAsState(
+            targetValue = if (pipMode || s.inlineVideoReady) 0f else 1f,
+            animationSpec = tween(durationMillis = if (PerfTier.low) 60 else 130, easing = AurexMotion.EaseEmphasizedStd),
+            label = "inlineVideoVeil"
+        )
+        val hideControlsForPip = pipMode || s.inlinePipExpandSettling
+        Box(
+            Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val a = veilAlphaState.value.coerceIn(0f, 1f)
+                    if (a > 0.004f) drawRect(Color.Black.copy(alpha = a))
+                }
+        ) {
         PlayerScreen(
             player = player,
             title = VideoPage.clean(tab?.title).ifBlank { "Video" },
             pageUrl = tab?.url,
             playUrl = tab?.url.orEmpty(),
-            pipMode = false,
-            resolving = false,
+            pipMode = hideControlsForPip,
+            resolving = !hideControlsForPip && !s.inlineVideoReady,
             resolveError = null,
             canResolve = false,
             isLocal = qRows.size < 2,  // quality chip only when there is a real choice (online streams)
@@ -392,17 +817,21 @@ fun InlinePlayerHost(s: BrowserState) {
                         val t = s.tabs.getOrNull(s.current)
                         val eh = extraHigh[i - 1].height
                         if (t != null) {
-                            SiteQualityPrefs.setForHost(ctx, t.url, eh)
-                            s.siteQualityVersion++
+                            if (!t.incognito) {
+                                SiteQualityPrefs.setForHost(ctx, t.url, eh)
+                                s.siteQualityVersion++
+                            }
                             s.openAdvancedPlayer(ctx, t, eh)
                         }
                     } else {
                         val pi = if (i > shift) i - shift else i
                         pq.ids.getOrNull(pi)?.let { id ->
                             val pickedH = pq.choices.getOrNull(pi)?.height ?: 0
-                            tab?.url?.let { u ->
-                                SiteQualityPrefs.setForHost(ctx, u, pickedH)
-                                s.siteQualityVersion++
+                            if (tab?.incognito != true) {
+                                tab?.url?.let { u ->
+                                    SiteQualityPrefs.setForHost(ctx, u, pickedH)
+                                    s.siteQualityVersion++
+                                }
                             }
                             if (!(pq.kind == "dom" && id == "auto")) {
                                 startSwitching()                                // buffer screen in the same frame as the tap
@@ -416,8 +845,10 @@ fun InlinePlayerHost(s: BrowserState) {
                     val c = fallbackRows.getOrNull(i)
                     val t = s.tabs.getOrNull(s.current)
                     if (c != null && t != null) {
-                        SiteQualityPrefs.setForHost(ctx, t.url, if (c.height > 0) DeviceCaps.tier(c) else 0)
-                        s.siteQualityVersion++
+                        if (!t.incognito) {
+                            SiteQualityPrefs.setForHost(ctx, t.url, if (c.height > 0) DeviceCaps.tier(c) else 0)
+                            s.siteQualityVersion++
+                        }
                         // Last resort only (this video cannot be switched inside the page): the separate full player.
                         // HLS ladder: play that variant; engine list: full player resolves the page at that height
                         val openFull = {
@@ -431,7 +862,7 @@ fun InlinePlayerHost(s: BrowserState) {
                             pickedIdx = i
                             startSwitching()
                             player.beginSwitch()
-                            s.switchPageSource(c.video) { r ->
+                            s.switchPageSource(c.video, c.height) { r ->
                                 if (r == "start") {
                                     scope.launch {
                                         var state = ""
@@ -459,9 +890,175 @@ fun InlinePlayerHost(s: BrowserState) {
             },
             onRetry = {},
             onClose = { s.exitInlinePlayer() },
-            onPip = { if (!s.enterBrowserPip() && s.backgroundPlay) s.notify("Picture-in-picture is not available here") },
+            onOpenInBrowser = { s.exitInlinePlayer(allowReturnToHub = false) },
+            onPip = {
+                if (s.inlineReturnToHub) {
+                    s.exitInlinePlayer(allowReturnToHub = true)
+                } else if (!s.enterBrowserPip() && s.backgroundPlay) {
+                    s.notify("Picture-in-picture is not available here")
+                }
+            },
             onDownload = { s.downloadPlayingPage() },
             overlay = true,
+            isPrivate = tab?.incognito == true,
+            extSubCues = loadedSubCues,
+            extSubName = loadedSubName,
+            onClearExtSub = {
+                subFetchSeq++
+                ytCapSyncLockUntil = android.os.SystemClock.uptimeMillis() + 3_000L
+                ytWebCapOn = false
+                selectedSubId = ""
+                selectedSubKey = ""
+                loadedSubCues = emptyList()
+                loadedSubName = ""
+                subLoading = false
+                player.liveCaptionLines.value = emptyList()
+                s.pipCommand("setCaption('')")
+            },
+            externalSubTracks = mergedSubs,
+            externalSubIndex = if (selectedSubId.isEmpty()) -1 else {
+                mergedSubs.indexOfFirst { it.id == selectedSubId }
+                    .takeIf { it >= 0 }
+                    ?: mergedSubs.indexOfFirst { canonicalSubKey(it) == selectedSubKey }
+            },
+            externalSubLoading = subLoading,
+            liveCaptionLines = if (loadedSubCues.isEmpty() && selectedSubId.isNotEmpty()) player.liveCaptionLines.value else emptyList(),
+            onSelectExternalSub = { idx ->
+                val pick = mergedSubs.getOrNull(idx)
+                subFetchSeq++
+                val mySeq = subFetchSeq
+                ytCapSyncLockUntil = android.os.SystemClock.uptimeMillis() + 3_000L
+                if (pick == null) {
+                    ytWebCapOn = false
+                    selectedSubId = ""
+                    selectedSubKey = ""
+                    loadedSubCues = emptyList()
+                    loadedSubName = ""
+                    subLoading = false
+                    player.liveCaptionLines.value = emptyList()
+                    s.pipCommand("setCaption('')")
+                } else {
+                    selectedSubId = pick.id
+                    selectedSubKey = canonicalSubKey(pick)
+                    loadedSubName = pick.label
+                    loadedSubCues = emptyList()
+                    val curT = s.tabs.getOrNull(s.current)
+                    val curPage = listFor.ifBlank { curT?.url.orEmpty() }
+                    val ytVid = YtThumb.idOf(curPage) ?: YtThumb.idOf(pick.url)
+                    if (!ytVid.isNullOrBlank()) {
+                        // 1. ALWAYS sync YouTube's web player CC icon & live caption track immediately!
+                        ytWebCapOn = true
+                        ytWebCapLang = pick.lang
+                        ytWebCapAuto = pick.isAuto
+                        val safeLang = pick.lang.replace("'", "")
+                        if (safeLang.isNotEmpty()) {
+                            s.pipCommand("syncYtCaption('$safeLang',${pick.isAuto})")
+                        } else {
+                            s.pipCommand("setCaption('${pick.id.replace("'", "")}')")
+                        }
+                        // 2. Check if we already intercepted this language's signed payload from YouTube!
+                        val cachedRaw = curT?.let { tNow ->
+                            val baseL = selectedSubKey.substringBefore('|')
+                            synchronized(tNow.ytSubPayloads) {
+                                tNow.ytSubPayloads[selectedSubKey]
+                                    ?: tNow.ytSubPayloads["$baseL|1"]
+                                    ?: tNow.ytSubPayloads["$baseL|0"]
+                            }
+                        }
+                        if (!cachedRaw.isNullOrBlank()) {
+                            subLoading = false
+                            Thread {
+                                val parsed = Subtitles.parse(cachedRaw)
+                                if (parsed.isNotEmpty()) {
+                                    act?.runOnUiThread {
+                                        if (subFetchSeq == mySeq) loadedSubCues = parsed
+                                    }
+                                }
+                            }.start()
+                        } else {
+                            subLoading = false
+                            if (pick.url.startsWith("http", true)) {
+                                s.fetchCaptionViaPage(pick.url) { rawText ->
+                                    if (subFetchSeq != mySeq || rawText.isBlank()) return@fetchCaptionViaPage
+                                    Thread {
+                                        val pageCues = Subtitles.parse(rawText)
+                                        if (pageCues.isNotEmpty()) {
+                                            act?.runOnUiThread {
+                                                if (subFetchSeq == mySeq && loadedSubCues.isEmpty()) loadedSubCues = pageCues
+                                            }
+                                        }
+                                    }.start()
+                                }
+                            }
+                            Thread {
+                                val ytCues = Subtitles.fetchYoutubeCues(ytVid, pick.lang, pick.isAuto)
+                                if (ytCues.isNotEmpty()) {
+                                    act?.runOnUiThread {
+                                        if (subFetchSeq == mySeq && loadedSubCues.isEmpty()) loadedSubCues = ytCues
+                                    }
+                                }
+                            }.start()
+                        }
+                    } else if (pick.url.startsWith("http", true)) {
+                        s.pipCommand("setCaption('')")
+                        player.liveCaptionLines.value = emptyList()
+                        subLoading = true
+                        val uaStr = curT?.web?.settings?.userAgentString
+                        val refStr = curT?.let { synchronized(it.subUrls) { it.subUrls[pick.url] } } ?: curT?.url
+                        val ckStr = if (curT?.incognito == true) null else siteCookie(pick.url)
+                        Thread {
+                            val cues = Subtitles.fetchRemote(pick.url, uaStr, refStr, ckStr)
+                            act?.runOnUiThread {
+                                if (subFetchSeq != mySeq) return@runOnUiThread
+                                if (cues.isNotEmpty()) {
+                                    subLoading = false
+                                    loadedSubCues = cues
+                                    return@runOnUiThread
+                                }
+                                s.fetchCaptionViaPage(pick.url) { rawText ->
+                                    if (subFetchSeq != mySeq) return@fetchCaptionViaPage
+                                    if (rawText.isNotBlank()) {
+                                        Thread {
+                                            val pageCues = Subtitles.parse(rawText)
+                                            act?.runOnUiThread {
+                                                if (subFetchSeq != mySeq) return@runOnUiThread
+                                                subLoading = false
+                                                if (pageCues.isNotEmpty()) {
+                                                    loadedSubCues = pageCues
+                                                } else if (pick.source == "dom" || pick.source == "jw" || pick.source == "hls") {
+                                                    loadedSubCues = emptyList()
+                                                    s.pipCommand("setCaption('${pick.id.replace("'", "")}')")
+                                                } else {
+                                                    selectedSubId = ""
+                                                    selectedSubKey = ""
+                                                    loadedSubName = ""
+                                                    s.notify("Couldn't load captions for this track")
+                                                }
+                                            }
+                                        }.start()
+                                    } else {
+                                        subLoading = false
+                                        if (pick.source == "dom" || pick.source == "jw" || pick.source == "hls") {
+                                            loadedSubCues = emptyList()
+                                            s.pipCommand("setCaption('${pick.id.replace("'", "")}')")
+                                        } else {
+                                            selectedSubId = ""
+                                            selectedSubKey = ""
+                                            loadedSubName = ""
+                                            s.notify("Couldn't load captions for this track")
+                                        }
+                                    }
+                                }
+                            }
+                        }.start()
+                    } else {
+                        loadedSubCues = emptyList()
+                        subLoading = false
+                        val safeId = pick.id.replace("'", "")
+                        s.pipCommand("setCaption('$safeId')")
+                    }
+                }
+            },
             externalAudioTracks = ytAudioTracks,
             externalAudioIndex = ytAudioIdx,
             onSelectExternalAudio = { idx ->
@@ -474,10 +1071,12 @@ fun InlinePlayerHost(s: BrowserState) {
             },
             sponsorBlockEnabled = s.sponsorBlock,
             externalSkipEvent = s.inlineSkipEvent,
+            topLeftPip = s.inlineReturnToHub && s.effectiveAutoPip,
             onFit = { index, zoom ->
                 val mode = when (index) { 1 -> "cover"; 2 -> "fill"; else -> "contain" }
                 s.pipCommand("fit('" + mode + "'," + String.format(java.util.Locale.US, "%.2f", zoom) + ")")
             }
         )
+        }
     }
 }

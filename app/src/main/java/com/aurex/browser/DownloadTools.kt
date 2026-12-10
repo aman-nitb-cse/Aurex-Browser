@@ -172,9 +172,20 @@ internal object DlPrefs {
         version++
     }
 
-    fun speedLimitKbps(ctx: Context): Int = sp(ctx).getInt("dlSpeedLimitKbps", 0).coerceAtLeast(0)
+    @Volatile private var cachedSpeedLimitKbps: Int = -1
+
+    fun speedLimitKbps(ctx: Context): Int {
+        val c = cachedSpeedLimitKbps
+        if (c >= 0) return c
+        val v = sp(ctx).getInt("dlSpeedLimitKbps", 0).coerceAtLeast(0)
+        cachedSpeedLimitKbps = v
+        return v
+    }
+
     fun setSpeedLimitKbps(ctx: Context, kbps: Int) {
-        sp(ctx).edit().putInt("dlSpeedLimitKbps", kbps.coerceAtLeast(0)).apply()
+        val clean = kbps.coerceAtLeast(0)
+        cachedSpeedLimitKbps = clean
+        sp(ctx).edit().putInt("dlSpeedLimitKbps", clean).apply()
         version++
     }
 
@@ -199,6 +210,7 @@ internal object DlPrefs {
     fun nextScheduleMode(cur: Int): Int = (cur + 1) % 3
 
     fun reset(ctx: Context) {
+        cachedSpeedLimitKbps = 0
         sp(ctx).edit()
             .remove("dlMaxConcurrent")
             .remove("dlMaxConn")
@@ -479,7 +491,7 @@ internal object DownloadTools {
             val req = okhttp3.Request.Builder()
                 .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "AurexBrowser/4.0.0")
+                .header("User-Agent", "AurexBrowser/4.1.0")
                 .build()
             githubApiClient.newCall(req).execute().use { r ->
                 if (!r.isSuccessful) return@use null

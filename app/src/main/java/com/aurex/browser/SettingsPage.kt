@@ -369,6 +369,7 @@ private fun SettingsScroll(content: @Composable ColumnScope.() -> Unit) {
         return
     }
     val scroll = rememberScrollState()
+    RegisterScrollStateForScrollCapture(scroll)
     val liquidScroll = rememberGlassScrollState()
     val scrolled by remember { androidx.compose.runtime.derivedStateOf { scroll.value > 8 } }
     CompositionLocalProvider(LocalLiquidScroll provides liquidScroll) {
@@ -607,12 +608,14 @@ private fun SettingsSearchView(
     Column(Modifier.fillMaxSize()) {
         SHeader(title = "Search", root = false, onBack = onBack)
         val searchLiquid = rememberGlassScrollState()
+        val searchScroll = rememberScrollState()
+        RegisterScrollStateForScrollCapture(searchScroll)
         Column(
             Modifier
                 .fillMaxSize()
                 .liquidOverscrollJelly()
                 .liquidScrollTrack(searchLiquid)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(searchScroll)
                 .padding(horizontal = 16.dp)
                 .padding(top = 12.dp, bottom = 108.dp)
         ) {
@@ -1337,7 +1340,8 @@ private fun DownloadSettings(s: BrowserState) {
     val on = s.videoDownload
     // The engine is only touched while the switch is on (even reading its version loads the library).
     LaunchedEffect(on) { if (on) YtDlpEngine.loadState(ctx) }
-    val updateValue = if (YtDlpEngine.updating) "Checking…" else YtDlpEngine.updateStatus.ifBlank { null }
+    val updateValue = if (YtDlpEngine.updating) "Checking…"
+        else YtDlpEngine.updateStatus.takeIf { it.isNotBlank() && !(it.startsWith("Busy") && !YtDlpEngine.hasActiveDownloads()) }
     var mediaVisible by remember { mutableStateOf(MediaVisibility.isOn(ctx)) }
 
     SettingsScroll {
@@ -1370,7 +1374,11 @@ private fun DownloadSettings(s: BrowserState) {
                 act("Repair engine", AppleIcons.Refresh, cGray, value = if (YtDlpEngine.repairing) "Repairing…" else null) {
                     if (!YtDlpEngine.repairing) {
                         YtDlpEngine.repairNow(ctx) { ok ->
-                            s.notify(if (ok) "Video engine repaired" else "Couldn't repair · close and reopen Aurex, then try again")
+                            val ver = YtDlpEngine.engineVersion.takeIf { it.isNotBlank() && it != "bundled build" }
+                            s.notify(
+                                if (ok) (if (ver != null) "Video engine repaired ($ver)" else "Video engine repaired")
+                                else "Pause active downloads first, or reopen Aurex and retry"
+                            )
                         }
                     }
                 }
@@ -1498,7 +1506,7 @@ private fun SwipeSettings(s: BrowserState) {
             sw("Pull to refresh", s.pullToRefresh, "Pull down at top of page to reload") {
                 s.pullToRefresh = it; s.save()
             }
-            sw("Swipe address bar", s.swipeLinkTabSwitch, "Switch tabs") {
+            sw("Swipe address bar", s.swipeLinkTabSwitch, "Left/right for tabs · Swipe up for all tabs") {
                 s.swipeLinkTabSwitch = it; s.save()
             }
         }
@@ -1561,7 +1569,7 @@ private fun MenuSettings(s: BrowserState) {
                                 onReorder = { from, to -> s.movePinned(pinned[from], to - from) },
                                 modifier = Modifier.fillMaxWidth()
                             ) { _, dragging, handleMod ->
-                                val cardShape = CardShape
+                                val cardShape = VerticalCardShape
                                 SwipeActionRow(
                                     enabled = reorder.activeIndex < 0,
                                     deleteOn = true,
@@ -1570,7 +1578,7 @@ private fun MenuSettings(s: BrowserState) {
                                     onDelete = { s.togglePinned(action) },
                                     onShare = {},
                                     onShareBlocked = {},
-                                    cornerDp = 26.dp,
+                                    cornerDp = VerticalCardRadius,
                                     deleteIcon = AppleIcons.VisibilityOff,
                                     deleteDesc = "Hide"
                                 ) {
@@ -1707,8 +1715,11 @@ private fun MediaSettings(s: BrowserState, open: (Int) -> Unit = {}) {
     val defVidLabel = remember(defTick) { MediaHubStore.defaultMediaStatusLabel(ctx, isVideo = true) }
     val defAudLabel = remember(defTick) { MediaHubStore.defaultMediaStatusLabel(ctx, isVideo = false) }
     val siteQualities = remember(s.siteQualityVersion) { SiteQualityPrefs.allHosts(ctx) }
-    val curHost = SiteQualityPrefs.canonicalHost(s.tabs.getOrNull(s.current)?.url)
+    val activeTabNow = s.tabs.getOrNull(s.current)
+    // Never expose a Private/Incognito tab's website name inside Settings -> Media -> Video quality!
+    val curHost = if (activeTabNow == null || activeTabNow.incognito) "" else SiteQualityPrefs.canonicalHost(activeTabNow.url)
     val curHostQ = remember(s.siteQualityVersion, curHost) { SiteQualityPrefs.forHost(ctx, curHost) }
+    val onlineWatchCount = remember(MediaHubStore.onlineHistoryVersion, defTick) { MediaHubStore.onlineWatchHistory(ctx).size }
 
     SettingsScroll {
         SGroup(
@@ -1772,6 +1783,22 @@ private fun MediaSettings(s: BrowserState, open: (Int) -> Unit = {}) {
             }
             sw("Autoplay", s.autoplay) {
                 s.autoplay = it; s.applySettings(); s.save()
+            }
+            sw("Online watch history", s.saveOnlineVideoHistory) { on ->
+                s.saveOnlineVideoHistory = on
+                MediaHubStore.setSaveOnlineVideoHistory(ctx, on)
+                s.save()
+            }
+            if (onlineWatchCount > 0) {
+                act(
+                    "Clear online watch history",
+                    AppleIcons.DeleteSweep,
+                    cGray,
+                    value = "$onlineWatchCount ${if (onlineWatchCount == 1) "video" else "videos"}"
+                ) {
+                    MediaHubStore.clearOnlineWatchHistory(ctx)
+                    s.notify("Online watch history cleared")
+                }
             }
         }
         val sbVer = SponsorBlock.version
@@ -2082,6 +2109,12 @@ private fun GeneralSettings(s: BrowserState, onReset: () -> Unit, open: (Int) ->
     val scope = rememberCoroutineScope()
     var logBusy by remember { mutableStateOf(false) }
     var cacheBytes by remember { mutableLongStateOf(-1L) }
+    var customTabsEnabled by remember {
+        mutableStateOf(
+            ctx.getSharedPreferences("liquid", android.content.Context.MODE_PRIVATE)
+                .getBoolean(PREF_CUSTOM_TABS_ENABLED, true)
+        )
+    }
     val allSearchEngines = remember(CustomSearchEngines.version) { CustomSearchEngines.all(ctx) }
     val engineName = allSearchEngines[s.engine.coerceIn(0, allSearchEngines.lastIndex)].name
 
@@ -2094,7 +2127,7 @@ private fun GeneralSettings(s: BrowserState, onReset: () -> Unit, open: (Int) ->
 
     SettingsScroll {
         SGroup {
-            act(
+            nav(
                 "Default browser",
                 AppleIcons.Home,
                 cBlue,
@@ -2107,6 +2140,11 @@ private fun GeneralSettings(s: BrowserState, onReset: () -> Unit, open: (Int) ->
         SGroup(header = "Browsing") {
             sw("Open links in apps", s.openInApps) {
                 s.openInApps = it; s.save()
+            }
+            sw("Open app links in Custom Tabs", customTabsEnabled, "Fast in-app browser for links from other apps") {
+                customTabsEnabled = it
+                ctx.getSharedPreferences("liquid", android.content.Context.MODE_PRIVATE)
+                    .edit().putBoolean(PREF_CUSTOM_TABS_ENABLED, it).apply()
             }
             sw("Data saver", s.blockImages, "Block images") {
                 s.blockImages = it; s.applySettings(); s.save()
@@ -2173,13 +2211,14 @@ private fun GeneralSettings(s: BrowserState, onReset: () -> Unit, open: (Int) ->
                 value = if (cacheBytes >= 0L) formatBytes(cacheBytes) else "…"
             ) {
                 scope.launch {
+                    s.hibernateIdleTabs(forceAggressive = true)
                     val freed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         CacheManager.cleanSmart(ctx)
                     }
                     cacheBytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         CacheManager.cacheSizeBytes(ctx)
                     }
-                    s.notify(if (freed > 1024L) "Freed ${formatBytes(freed)} cache" else "Cache is already clean")
+                    s.notify(if (freed > 1024L) "Freed ${formatBytes(freed)} & optimized RAM" else "Cache & RAM optimized")
                 }
             }
             act("Copy log", AppleIcons.Copy, cBlue, value = if (logBusy) "Collecting…" else null) {

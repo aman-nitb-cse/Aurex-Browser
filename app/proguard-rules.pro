@@ -84,6 +84,7 @@
 -dontwarn android.app.Notification$ProgressStyle$**
 -dontwarn com.google.mlkit.**
 -dontwarn androidx.media3.**
+-dontwarn androidx.window.**
 
 # Final release polish: strip unused Media3/ExoPlayer debug & trace strings cleanly.
 -assumenosideeffects class androidx.media3.common.util.Log {
@@ -148,3 +149,36 @@
 -assumenosideeffects class androidx.compose.runtime.snapshots.SnapshotKt {
     public static void checkOverwritingReservedKey(...);
 }
+
+# v4.1.0 release size trim: strip unused Compose/Coroutines debug checks & verbose OkHttp/Media3 diagnostics.
+-assumenosideeffects class kotlin.PreconditionsKt {
+    public static void check(boolean, kotlin.jvm.functions.Function0);
+    public static void require(boolean, kotlin.jvm.functions.Function0);
+}
+-assumenosideeffects class androidx.media3.common.util.Assertions {
+    public static void checkState(boolean);
+    public static void checkState(boolean, java.lang.Object);
+    public static void checkArgument(boolean);
+    public static void checkArgument(boolean, java.lang.Object);
+}
+
+# Additional safe DEX size & runtime overhead trims (OkHttp lock assertions, Window/DataTransport debug logs).
+-assumenosideeffects class okhttp3.internal.Util {
+    public static void assertThreadDoesntHoldLock(java.lang.Object);
+    public static void assertThreadHoldsLock(java.lang.Object);
+}
+-assumenosideeffects class androidx.window.core.AndroidLogger {
+    public void debug(java.lang.String, java.lang.String);
+}
+-assumenosideeffects class com.google.android.datatransport.runtime.logging.Logging {
+    public static void d(...);
+    public static void i(...);
+    public static void w(...);
+    public static void e(...);
+}
+-dontwarn com.google.android.datatransport.**
+
+# Android Custom Tabs Provider (AIDL Binder & CustomTabsService)
+-keep class android.support.customtabs.** { *; }
+-keep class androidx.browser.customtabs.** { *; }
+-dontwarn androidx.browser.**

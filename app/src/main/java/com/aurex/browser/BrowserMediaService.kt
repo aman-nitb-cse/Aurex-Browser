@@ -189,6 +189,10 @@ class BrowserMediaService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val expectFgs = intent?.getBooleanExtra(EXTRA_EXPECT_FGS, false) == true
+        // Android 12-16: satisfy startForegroundService() contract on Frame 0 before ANY branch/teardown can run!
+        if (expectFgs && !fgUp) {
+            satisfyFgsBeforeEarlyExit(true, useCurrentCard = shown)
+        }
         if (intent?.action == ACTION_DISMISS) {
             satisfyFgsBeforeEarlyExit(expectFgs)
             MediaCoordinator.stopAll(applicationContext)
@@ -400,10 +404,22 @@ class BrowserMediaService : Service() {
             }
             fgUp = true
         }.onFailure {
-            // Resuming from the background can be refused by the system: still show the card.
-            runCatching {
-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                    .notify(NOTIFICATION_ID, notification)
+            // Fallback to minimal notification to guarantee FGS compliance, then post card normally if still refused.
+            val minOk = runCatching {
+                val minN = buildMinimalFgsNotification()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIFICATION_ID, minN, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                } else {
+                    startForeground(NOTIFICATION_ID, minN)
+                }
+                fgUp = true
+                true
+            }.getOrDefault(false)
+            if (!minOk) {
+                runCatching {
+                    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                        .notify(NOTIFICATION_ID, notification)
+                }
             }
         }
     }

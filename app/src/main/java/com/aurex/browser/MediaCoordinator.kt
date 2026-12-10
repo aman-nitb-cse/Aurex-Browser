@@ -65,10 +65,11 @@ internal object MediaCoordinator {
                 prevOwner != owner
             )
 
-            // 1. Stop Browser playback + close Browser System PiP / Mini-PiP / InlinePlayer
+            // 1. Stop Browser playback + close Browser System PiP / Mini-PiP / InlinePlayer / OnlineVideoPip
             if (owner != MediaOwner.BROWSER) {
                 if (!isSameVideoHandoff) {
                     MainActivity.dismissSystemPipForMediaTakeover()
+                    if (OnlineVideoPip.active) OnlineVideoPip.close(pauseVideo = true, dismissCard = dismissOldCard)
                 }
                 BrowserState.pauseAllBrowserMedia(dismissCard = dismissOldCard)
             }
@@ -131,6 +132,7 @@ internal object MediaCoordinator {
             BrowserState.pauseAllBrowserMedia(dismissCard = false)
             PlayerActivity.pauseOrDismissForFocusLoss()
             if (LocalVideoPip.active) LocalVideoPip.close(dismissCard = false)
+            if (OnlineVideoPip.active) OnlineVideoPip.close(pauseVideo = true, dismissCard = false)
             if (AudioEngine.hasTrack) AudioEngine.stopAndClear(ctx)
             MediaNotif.forceDetachLocal()
             MediaNotif.stop()

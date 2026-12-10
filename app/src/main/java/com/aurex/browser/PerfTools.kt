@@ -34,38 +34,48 @@ internal object StartupTimer {
 // ── 2. Network-Aware Resource Loading Advisor ────────────────────────────────
 
 internal object NetworkAdvisor {
-    fun isOnline(ctx: Context): Boolean {
-        val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return true
-        val net = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(net) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-    }
+    private data class NetSnap(
+        val online: Boolean,
+        val metered: Boolean,
+        val dataSaver: Boolean,
+        val slow: Boolean,
+        val atMs: Long
+    )
+    @Volatile private var snap: NetSnap? = null
 
-    fun isMetered(ctx: Context): Boolean {
-        val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return false
-        return runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
-    }
-
-    fun isDataSaverOn(ctx: Context): Boolean {
-        if (Build.VERSION.SDK_INT < 24) return false
-        val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return false
-        return runCatching { cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED }.getOrDefault(false)
-    }
-
-    fun isSlowNetwork(ctx: Context): Boolean {
-        val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return false
-        val net = cm.activeNetwork ?: return true
-        val caps = cm.getNetworkCapabilities(net) ?: return false
-        // VPN tun interfaces often report dummy low kernel link speeds (e.g. 100 kbps) even on fast Wi-Fi.
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
-        if (Build.VERSION.SDK_INT >= 28 && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)) {
-            return true
+    private fun readSnap(ctx: Context): NetSnap {
+        val now = SystemClock.uptimeMillis()
+        snap?.let { if (now - it.atMs < 2_500L) return it }
+        val cm = runCatching { ctx.getSystemService(ConnectivityManager::class.java) }.getOrNull()
+        val s = if (cm == null) {
+            NetSnap(online = true, metered = false, dataSaver = false, slow = false, atMs = now)
+        } else {
+            val net = cm.activeNetwork
+            val caps = net?.let { cm.getNetworkCapabilities(it) }
+            val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            val online = caps != null && (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) || hasVpn)
+            val metered = runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
+            val dataSaver = Build.VERSION.SDK_INT >= 24 &&
+                runCatching { cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED }.getOrDefault(false)
+            val slow = when {
+                caps == null -> true
+                hasVpn -> false
+                Build.VERSION.SDK_INT >= 28 && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED) -> true
+                else -> (caps.linkDownstreamBandwidthKbps in 1..4_000) || (caps.linkUpstreamBandwidthKbps in 1..600)
+            }
+            NetSnap(online, metered, dataSaver, slow, now)
         }
-        val downKbps = caps.linkDownstreamBandwidthKbps
-        val upKbps = caps.linkUpstreamBandwidthKbps
-        return (downKbps in 1..4_000) || (upKbps in 1..600)
+        snap = s
+        return s
     }
+
+    fun isOnline(ctx: Context): Boolean = readSnap(ctx).online
+
+    fun isMetered(ctx: Context): Boolean = readSnap(ctx).metered
+
+    fun isDataSaverOn(ctx: Context): Boolean = readSnap(ctx).dataSaver
+
+    fun isSlowNetwork(ctx: Context): Boolean = readSnap(ctx).slow
 
     /** True when the active link is slow, congested, or Android Data Saver is enabled. */
     fun isSlowOrDataSaver(ctx: Context): Boolean = isDataSaverOn(ctx) || isSlowNetwork(ctx)
@@ -139,9 +149,9 @@ internal object CacheManager {
     private const val TRIM_INTERVAL_MS = 12L * 3_600_000L
 
     private fun capBytes(): Long = when (PerfTier.tier) {
-        PerfTier.TIER_LOW -> 64L * 1024L * 1024L
-        PerfTier.TIER_BALANCED -> 128L * 1024L * 1024L
-        else -> 192L * 1024L * 1024L
+        PerfTier.TIER_LOW -> 32L * 1024L * 1024L
+        PerfTier.TIER_BALANCED -> 80L * 1024L * 1024L
+        else -> 140L * 1024L * 1024L
     }
 
     private fun dirSize(dir: File?): Long {
@@ -158,27 +168,83 @@ internal object CacheManager {
         return dirSize(app.cacheDir) + dirSize(app.externalCacheDir)
     }
 
-    /** Automatic background cache house-keeping (runs at most once per 12h off the main thread). */
+    /** Cleans expired temporary artifacts (update APKs, screenshots, clipboard images, vault shares, cookies). */
+    fun cleanStaleTempDirs(ctx: Context, aggressive: Boolean = false): Long {
+        val cache = ctx.applicationContext.cacheDir
+        val now = System.currentTimeMillis()
+        var freed = 0L
+        fun pruneSubdir(sub: String, maxAgeMs: Long, keepNewest: Int = 0) {
+            val dir = File(cache, sub)
+            if (!dir.isDirectory) return
+            val kids = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: return
+            kids.forEachIndexed { idx, f ->
+                val expired = aggressive || idx >= keepNewest || (maxAgeMs > 0L && now - f.lastModified() > maxAgeMs)
+                if (expired) {
+                    val len = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) freed += len
+                }
+            }
+        }
+        pruneSubdir("update", maxAgeMs = 24L * 3_600_000L, keepNewest = if (aggressive) 0 else 1)
+        pruneSubdir("shots", maxAgeMs = 2L * 3_600_000L, keepNewest = if (aggressive) 0 else 2)
+        pruneSubdir("clipboard_images", maxAgeMs = 24L * 3_600_000L, keepNewest = if (aggressive) 0 else 4)
+        pruneSubdir("vault_share", maxAgeMs = 2L * 3_600_000L, keepNewest = 0)
+        // Enforce LRU caps on favicon & YouTube thumbnail disk caches
+        val favCap = if (PerfTier.low) 8L * 1024L * 1024L else 14L * 1024L * 1024L
+        val ytCap = if (aggressive) 0L else if (PerfTier.low) 2L * 1024L * 1024L else 4L * 1024L * 1024L
+        freed += trimDirectory(File(cache, "favicons_v6"), capBytes = favCap, maxAgeMs = 30L * 86_400_000L)
+        freed += trimDirectory(File(cache, "yt_thumbs"), capBytes = ytCap, maxAgeMs = 7L * 86_400_000L)
+        // Reclaim abandoned HLS .parts folders & expired .ckpt sidecars left by killed downloads
+        val dlDir = ctx.applicationContext.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+        if (dlDir != null && dlDir.isDirectory) {
+            val activeItems = DownloadManager.current?.items?.toList().orEmpty()
+            val activeParts = activeItems.filter { it.status == DlStatus.RUNNING || it.status == DlStatus.PAUSED || it.status == DlStatus.QUEUED }
+                .map { ".${it.file.name}.parts" }.toHashSet()
+            val activeCkpts = activeItems.filter { it.status == DlStatus.RUNNING || it.status == DlStatus.PAUSED || it.status == DlStatus.QUEUED }
+                .map { ".${it.file.name}.ckpt" }.toHashSet()
+            val stalePartsAge = if (aggressive) 1L * 3_600_000L else 6L * 3_600_000L
+            dlDir.listFiles()?.forEach { f ->
+                val nm = f.name
+                if (f.isDirectory && nm.endsWith(".parts") && nm !in activeParts && now - f.lastModified() > stalePartsAge) {
+                    freed += dirSize(f)
+                    runCatching { f.deleteRecursively() }
+                } else if (f.isFile && (nm.endsWith(".ckpt") || nm.endsWith(".ckpt.tmp")) && nm !in activeCkpts && now - f.lastModified() > 24L * 3_600_000L) {
+                    val len = f.length()
+                    if (runCatching { f.delete() }.getOrDefault(false)) freed += len
+                }
+            }
+        }
+        return freed
+    }
+
+    /** Automatic background cache & storage house-keeping (runs at most once per 12h off the main thread). */
     fun autoTrimIfNeeded(ctx: Context) {
         val app = ctx.applicationContext
         val sp = app.getSharedPreferences("liquid", Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
         if (now - sp.getLong(PREF_LAST_TRIM, 0L) < TRIM_INTERVAL_MS) return
         sp.edit().putLong(PREF_LAST_TRIM, now).apply()
-        val freed = trimDirectory(app.cacheDir, capBytes(), maxAgeMs = 7L * 86_400_000L) +
-            trimDirectory(app.externalCacheDir, 24L * 1024L * 1024L, maxAgeMs = 5L * 86_400_000L)
+        val freed = cleanStaleTempDirs(app, aggressive = false) +
+            trimDirectory(app.cacheDir, capBytes(), maxAgeMs = 7L * 86_400_000L) +
+            trimDirectory(app.externalCacheDir, 16L * 1024L * 1024L, maxAgeMs = 5L * 86_400_000L)
         if (freed > 0L) {
             AppLog.info("Cache", "auto-trimmed ${freed / 1024} KB")
         }
     }
 
-    /** Explicit user-triggered smart clean: evicts temp files & excess HTTP cache cleanly. */
+    /** Explicit user-triggered smart clean: evicts temp files, excess HTTP cache & trims in-memory RAM caches cleanly. */
     fun cleanSmart(ctx: Context): Long {
         val app = ctx.applicationContext
-        val freed = trimDirectory(app.cacheDir, 8L * 1024L * 1024L, maxAgeMs = 1L * 3_600_000L) +
+        val freed = cleanStaleTempDirs(app, aggressive = true) +
+            trimDirectory(app.cacheDir, 6L * 1024L * 1024L, maxAgeMs = 1L * 3_600_000L) +
             trimDirectory(app.externalCacheDir, 0L, maxAgeMs = 0L)
         Favicons.trim(aggressive = false)
+        MediaHubStore.trimCaches(aggressive = false)
+        VideoVault.trim(aggressive = false)
+        YtDlpEngine.trimCache(aggressive = false)
+        SearchSuggestions.trim(aggressive = true)
         AurexHttp.trim()
+        OkHttpStreamDataSource.trim()
         DownloadManager.trimSockets()
         return freed
     }
@@ -192,8 +258,9 @@ internal object CacheManager {
             root.walkTopDown().forEach { f ->
                 if (!f.isFile) return@forEach
                 val name = f.name
-                // Never delete active WebView lock files
+                // Never delete active WebView lock files, cookies, or active favicons during root sweep
                 if (name.endsWith(".lock") || name.contains("Cookies")) return@forEach
+                if (root.name != "favicons_v6" && f.parentFile?.name == "favicons_v6") return@forEach
                 val isTemp = name.startsWith("ytdlp_cookies_") || name.endsWith(".tmp") || name.startsWith("shot_")
                 if (isTemp || (maxAgeMs > 0L && now - f.lastModified() > maxAgeMs && name != "index")) {
                     val len = f.length()

@@ -371,6 +371,7 @@ internal class PageTts(ctx: Context) {
 
 internal object BookmarkCodec {
     private val A_RX = Regex("""<A\s+[^>]*HREF\s*=\s*["']([^"']+)["'][^>]*>(.*?)</A>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val H3_RX = Regex("""<H3[^>]*>(.*?)</H3>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val TAG_RX = Regex("""<[^>]+>""")
 
     private fun esc(s: String): String = s
@@ -393,10 +394,23 @@ internal object BookmarkCodec {
         sb.append("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n")
         sb.append("<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n")
         sb.append("<TITLE>Aurex Bookmarks</TITLE>\n<H1>Aurex Bookmarks</H1>\n<DL><p>\n")
-        bookmarks.forEach { b ->
+        val grouped = LinkedHashMap<String, MutableList<Bookmark>>()
+        bookmarks.forEach { b -> grouped.getOrPut(b.folder.trim()) { ArrayList() }.add(b) }
+        grouped[""]?.forEach { b ->
             val sec = (if (b.time > 0L) b.time else System.currentTimeMillis()) / 1000L
             sb.append("    <DT><A HREF=\"").append(esc(b.url)).append("\" ADD_DATE=\"").append(sec).append("\">")
                 .append(esc(b.title.ifBlank { hostOf(b.url) })).append("</A>\n")
+        }
+        grouped.forEach { (folder, items) ->
+            if (folder.isNotEmpty() && items.isNotEmpty()) {
+                sb.append("    <DT><H3>").append(esc(folder)).append("</H3>\n    <DL><p>\n")
+                items.forEach { b ->
+                    val sec = (if (b.time > 0L) b.time else System.currentTimeMillis()) / 1000L
+                    sb.append("        <DT><A HREF=\"").append(esc(b.url)).append("\" ADD_DATE=\"").append(sec).append("\">")
+                        .append(esc(b.title.ifBlank { hostOf(b.url) })).append("</A>\n")
+                }
+                sb.append("    </DL><p>\n")
+            }
         }
         sb.append("</DL><p>\n")
         return sb.toString()
@@ -406,14 +420,30 @@ internal object BookmarkCodec {
         val out = ArrayList<Bookmark>()
         val seen = HashSet<String>()
         val now = System.currentTimeMillis()
+        val folderStack = ArrayList<String>()
+        var pendingFolder: String? = null
         for (line in raw.lines()) {
+            H3_RX.find(line)?.let { hm ->
+                val fName = unesc(hm.groupValues[1]).take(40)
+                if (fName.isNotEmpty() && !fName.equals("Bookmarks", true) && !fName.equals("Bookmarks Bar", true) && !fName.equals("Aurex Bookmarks", true)) {
+                    pendingFolder = fName
+                }
+            }
+            if (line.contains("<DL", ignoreCase = true)) {
+                folderStack.add(pendingFolder.orEmpty())
+                pendingFolder = null
+            }
+            val activeFolder = folderStack.lastOrNull { it.isNotEmpty() }.orEmpty()
             for (m in A_RX.findAll(line)) {
                 val u = m.groupValues[1].trim()
                 if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) continue
                 if (!seen.add(u)) continue
                 val title = unesc(m.groupValues[2]).ifBlank { hostOf(u) }
-                out.add(Bookmark(u, title, now))
+                out.add(Bookmark(u, title, now, activeFolder))
                 if (out.size >= 1500) return out
+            }
+            if (line.contains("</DL>", ignoreCase = true) && folderStack.isNotEmpty()) {
+                folderStack.removeAt(folderStack.lastIndex)
             }
         }
         return out

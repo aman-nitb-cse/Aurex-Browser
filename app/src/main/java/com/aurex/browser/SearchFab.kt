@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -243,10 +242,10 @@ fun BoxScope.StandardSearchFab(
         state = state,
         modifier = Modifier
             .align(Alignment.BottomEnd)
-            .navigationBarsPadding()
+            .comfortableNavBarsPadding()
             .graphicsLayer {
                 val imePx = imeInsets.getBottom(this)
-                val navPx = navInsets.getBottom(this)
+                val navPx = maxOf(navInsets.getBottom(this), ComfortNavBottomMin.roundToPx())
                 translationY = -(imePx - navPx).coerceAtLeast(0).toFloat()
             }
             .padding(bottom = 14.dp)

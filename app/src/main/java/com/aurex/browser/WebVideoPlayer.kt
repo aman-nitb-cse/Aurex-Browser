@@ -11,6 +11,10 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONObject
 import org.json.JSONTokener
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import java.util.Locale
 
 /**
@@ -30,21 +34,29 @@ class WebVideoPlayer(private val s: BrowserState) : SimpleBasePlayer(Looper.getM
     private var buffering = false
     private var muted = false
     private var lockUntil = 0L      // right after a command the page may still report the old state
+    private var seekLockUntil = 0L  // prevents stale in-flight info() ticks from snapping the scrubber backward
     private var misses = 0
     /** True while the page holds its video for a quality switch (old sound off, new quality loading). */
     @Volatile var pageSwitching = false
         private set
     /** > 0 while the page does not answer (video gone / page navigated). */
     val missCount: Int get() = misses
+    /** Live active caption lines read from the page's active TextTrack (when DOM/HLS/JW/VJS/YT track is active). */
+    val liveCaptionLines = mutableStateOf<List<String>>(emptyList())
+    var videoWidthState by mutableIntStateOf(0)
+        private set
+    var videoHeightState by mutableIntStateOf(0)
+        private set
+    /** True ONLY after refresh() receives a real non-ad video reading from window.__lqPip.info(). */
+    var hasRealReading by mutableStateOf(false)
+        private set
+    var inAdState by mutableStateOf(false)
+        private set
+    var hasRenderedVideoFrame by mutableStateOf(false)
+        private set
 
     override fun getState(): SimpleBasePlayer.State {
-        val cmds = Player.Commands.Builder().addAll(
-            Player.COMMAND_PLAY_PAUSE,
-            Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD,
-            Player.COMMAND_SET_SPEED_AND_PITCH,
-            Player.COMMAND_GET_VOLUME, Player.COMMAND_SET_VOLUME,
-            Player.COMMAND_GET_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_TIMELINE, Player.COMMAND_GET_TRACKS
-        ).build()
+        val cmds = WEB_COMMANDS
         val item = SimpleBasePlayer.MediaItemData.Builder("web-video")
             .setDurationUs(if (durMs > 0) durMs * 1000L else androidx.media3.common.C.TIME_UNSET)
             .setIsSeekable(durMs > 0)
@@ -66,7 +78,7 @@ class WebVideoPlayer(private val s: BrowserState) : SimpleBasePlayer(Looper.getM
             .setContentPositionMs(posMs)
             .setPlaybackParameters(PlaybackParameters(rate))
             .setVolume(if (muted) 0f else 1f)
-            .setVideoSize(VideoSize(tab?.videoWidth ?: 0, tab?.videoHeight ?: 0))
+            .setVideoSize(VideoSize(if (videoWidthState > 0) videoWidthState else (tab?.videoWidth ?: 0), if (videoHeightState > 0) videoHeightState else (tab?.videoHeight ?: 0)))
             .build()
     }
 
@@ -82,7 +94,7 @@ class WebVideoPlayer(private val s: BrowserState) : SimpleBasePlayer(Looper.getM
      * 250 ms piled up behind it, which made the controls lag and the whole page stutter.
      */
     fun refresh() {
-        val web = s.tabs.getOrNull(s.current)?.web ?: run { misses++; return }
+        val web = s.tabs.getOrNull(s.current)?.web?.takeIf { it.isAttachedToWindow } ?: run { misses++; return }
         val now = SystemClock.uptimeMillis()
         if (inFlightSince != 0L) {
             if (now - inFlightSince < 1500L) return        // previous answer still pending
@@ -95,15 +107,46 @@ class WebVideoPlayer(private val s: BrowserState) : SimpleBasePlayer(Looper.getM
                 val o = runCatching { JSONObject(JSONTokener(raw).nextValue() as? String ?: "") }.getOrNull()
                 if (o == null) { misses++; return@evaluateJavascript }
                 misses = 0
+                val prevPos = posMs
+                val prevDur = durMs
+                val prevPlay = playing
+                val prevEnd = ended
+                val prevBuf = buffering
+                val prevRate = rate
+                val prevW = videoWidthState
+                val prevH = videoHeightState
+                val isAd = o.optInt("ad", 0) == 1
+                inAdState = isAd
                 val newPos = (o.optDouble("t", 0.0) * 1000).toLong().coerceAtLeast(0L)
                 val newDur = (o.optDouble("d", 0.0) * 1000).toLong().coerceAtLeast(0L)
-                if (SystemClock.uptimeMillis() < switchUntil) {
+                val newRs = o.optInt("rs", 0)
+                val newVf = o.optInt("vf", -1)
+                val newW = o.optInt("w", 0)
+                val newH = o.optInt("h", 0)
+                if (!isAd && (newDur > 0L || newPos > 0L || o.optInt("p") == 1)) {
+                    hasRealReading = true
+                }
+                if (!isAd && newW > 0 && newH > 0) {
+                    videoWidthState = newW
+                    videoHeightState = newH
+                    s.tabs.getOrNull(s.current)?.let { ct ->
+                        ct.videoWidth = newW
+                        ct.videoHeight = newH
+                    }
+                    if (newVf > 0 || newRs >= 3) {
+                        hasRenderedVideoFrame = true
+                    }
+                }
+                val upNow = SystemClock.uptimeMillis()
+                if (upNow < switchUntil) {
                     // while the page swaps its stream, time can fall back to 0 and the length can vanish: ignore that
                     if (newDur > 0) durMs = newDur
                     if (kotlin.math.abs(newPos - posMs) < 2_500L || posMs == 0L) posMs = newPos
                 } else {
-                    posMs = newPos
-                    durMs = newDur
+                    if (newDur > 0) durMs = newDur
+                    if (upNow >= seekLockUntil || kotlin.math.abs(newPos - posMs) < 2_500L) {
+                        posMs = newPos
+                    }
                 }
                 buffering = o.optInt("b") == 1
                 pageSwitching = o.optInt("s") == 1
@@ -112,8 +155,25 @@ class WebVideoPlayer(private val s: BrowserState) : SimpleBasePlayer(Looper.getM
                     playing = o.optInt("p") == 1
                     rate = o.optDouble("r", 1.0).toFloat()
                 }
-                invalidateState()
+                val ccArr = o.optJSONArray("cc")
+                if (ccArr != null && ccArr.length() > 0) {
+                    val lines = ArrayList<String>(ccArr.length())
+                    for (ci in 0 until ccArr.length()) {
+                        val ln = ccArr.optString(ci).trim()
+                        if (ln.isNotEmpty() && ln !in lines) lines.add(ln)
+                    }
+                    if (lines != liveCaptionLines.value) liveCaptionLines.value = lines
+                } else if (liveCaptionLines.value.isNotEmpty()) {
+                    liveCaptionLines.value = emptyList()
+                }
+                val changed = posMs != prevPos || durMs != prevDur || playing != prevPlay ||
+                    ended != prevEnd || buffering != prevBuf || rate != prevRate ||
+                    videoWidthState != prevW || videoHeightState != prevH
+                if (changed) invalidateState()
             }
+        }.onFailure {
+            inFlightSince = 0L
+            misses++
         }
     }
 
@@ -122,7 +182,13 @@ class WebVideoPlayer(private val s: BrowserState) : SimpleBasePlayer(Looper.getM
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         playing = playWhenReady
-        if (playWhenReady) ended = false
+        if (playWhenReady) {
+            ended = false
+            val curTab = s.tabs.getOrNull(s.current)
+            if (curTab != null && !MediaCoordinator.isOwner(MediaOwner.BROWSER, curTab.id)) {
+                s.claimMediaFocus(curTab)
+            }
+        }
         lock()
         s.pipCommand("setPlay($playWhenReady)")
         return done()
@@ -131,6 +197,8 @@ class WebVideoPlayer(private val s: BrowserState) : SimpleBasePlayer(Looper.getM
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         posMs = positionMs.coerceAtLeast(0L)
         ended = false
+        seekLockUntil = SystemClock.uptimeMillis() + 450L
+        invalidateState()
         s.pipCommand("seekAbs(" + String.format(Locale.US, "%.3f", posMs / 1000.0) + ")")
         return done()
     }
@@ -149,4 +217,14 @@ class WebVideoPlayer(private val s: BrowserState) : SimpleBasePlayer(Looper.getM
     }
 
     override fun handleRelease(): ListenableFuture<*> = done()
+
+    companion object {
+        private val WEB_COMMANDS: Player.Commands = Player.Commands.Builder().addAll(
+            Player.COMMAND_PLAY_PAUSE,
+            Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM, Player.COMMAND_SEEK_BACK, Player.COMMAND_SEEK_FORWARD,
+            Player.COMMAND_SET_SPEED_AND_PITCH,
+            Player.COMMAND_GET_VOLUME, Player.COMMAND_SET_VOLUME,
+            Player.COMMAND_GET_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_TIMELINE, Player.COMMAND_GET_TRACKS
+        ).build()
+    }
 }

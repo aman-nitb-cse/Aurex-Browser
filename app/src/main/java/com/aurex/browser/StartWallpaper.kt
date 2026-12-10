@@ -179,7 +179,11 @@ internal object StartWallpaper {
         val fallback = if (landscape) portFile(ctx) else landFile(ctx)
         val target = if (primary.isFile && primary.length() > 0L) primary else fallback
         if (!target.isFile || target.length() <= 0L) return null
-        val bmp = runCatching { BitmapFactory.decodeFile(target.absolutePath) }.getOrNull() ?: return null
+        val opts = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.RGB_565
+            if (PerfTier.low) inSampleSize = 2
+        }
+        val bmp = runCatching { BitmapFactory.decodeFile(target.absolutePath, opts) }.getOrNull() ?: return null
         val ib = bmp.asImageBitmap()
         if (landscape) landCache = ib else portCache = ib
         return ib
@@ -314,6 +318,11 @@ internal object StartWallpaper {
             tmp.copyTo(file, overwrite = true)
             tmp.delete()
         }
+    }
+
+    fun trim() {
+        portCache = null
+        landCache = null
     }
 
     fun clear(ctx: Context) {

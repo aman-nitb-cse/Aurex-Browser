@@ -2,6 +2,7 @@ package com.aurex.browser
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -10,12 +11,20 @@ import androidx.media3.datasource.TransferListener
 import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.internal.http2.StreamResetException
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.ProtocolException
+import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.ThreadFactory
@@ -23,10 +32,79 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * High-speed pooled OkHttp DataSource for ExoPlayer / Media3 (replaces legacy HttpURLConnection):
- *  - Reuses warm TCP + TLS sessions across chunks, HLS/DASH segments, audio+video tracks, and quality switches.
- *  - Supports HTTP/2 multiplexing & HTTP/1.1 keep-alive out of the box.
- *  - Cancels in-flight sockets IMMEDIATELY on timeline seek / close (zero scrub stall!).
+ * CDN-optimal DNS resolver for video streaming:
+ *  - Uses Android's local ISP DNS first so YouTube, Cloudflare, Akamai, and streaming CDNs route to the
+ *    nearest low-latency local POP matching the user's real IP (eliminates DoH geo-mismatch 403 & slow POPs).
+ *  - Automatically falls back to [AurexDns] (DoH) if ISP DNS fails or returns a sinkhole/loopback IP
+ *    (0.0.0.0 / 127.x.x.x), so ISP-blocked streaming sites still connect seamlessly.
+ */
+internal object StreamDns : Dns {
+    private data class DnsEntry(val addrs: List<InetAddress>, val expiresAt: Long)
+    private val cache = ConcurrentHashMap<String, DnsEntry>()
+    private const val TTL_MS = 300_000L
+
+    private fun isSinkhole(addr: InetAddress): Boolean {
+        val b = addr.address
+        if (b.size == 4) {
+            val b0 = b[0].toInt() and 0xFF
+            val b1 = b[1].toInt() and 0xFF
+            val b2 = b[2].toInt() and 0xFF
+            val b3 = b[3].toInt() and 0xFF
+            if (b0 == 0 && b1 == 0 && b2 == 0 && b3 == 0) return true
+            if (b0 == 127) return true
+        }
+        return addr.isAnyLocalAddress || addr.isLoopbackAddress
+    }
+
+    /** Prefer IPv4 ahead of IPv6 to eliminate 5-10s IPv6 blackhole stalls on mobile & dual-stack Wi-Fi networks. */
+    private fun preferIpv4(list: List<InetAddress>): List<InetAddress> {
+        if (list.size <= 1) return list
+        val v4 = ArrayList<InetAddress>(list.size)
+        val v6 = ArrayList<InetAddress>(list.size)
+        for (a in list) {
+            if (a is Inet4Address) v4.add(a) else v6.add(a)
+        }
+        if (v4.isEmpty() || v6.isEmpty()) return list
+        v4.addAll(v6)
+        return v4
+    }
+
+    fun clearCache() { cache.clear() }
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        val h = hostname.trim()
+        val key = h.lowercase()
+        if (key == "localhost") return Dns.SYSTEM.lookup(h)
+        val now = android.os.SystemClock.elapsedRealtime()
+        cache[key]?.let { entry ->
+            if (now < entry.expiresAt && entry.addrs.isNotEmpty()) return entry.addrs
+        }
+        val sys = runCatching { Dns.SYSTEM.lookup(h) }.getOrNull()
+        val resolved = when {
+            !sys.isNullOrEmpty() && sys.none { isSinkhole(it) } -> preferIpv4(sys)
+            else -> {
+                val doh = runCatching { AurexDns.lookup(h) }.getOrNull()
+                when {
+                    !doh.isNullOrEmpty() -> preferIpv4(doh)
+                    !sys.isNullOrEmpty() -> preferIpv4(sys)
+                    else -> null
+                }
+            }
+        } ?: throw UnknownHostException("Unable to resolve host: $h")
+        if (cache.size > 128) cache.clear()
+        cache[key] = DnsEntry(resolved, now + TTL_MS)
+        return resolved
+    }
+}
+
+/**
+ * Rock-solid pooled OkHttp DataSource for ExoPlayer / Media3 across ALL streaming websites:
+ *  - Reuses warm TCP + TLS sessions across chunks, HLS/DASH segments, audio+video tracks, and seeks.
+ *  - Handles up to 8 HTTP redirects safely, stripping `Cookie` & `Authorization` when crossing to a
+ *    different host (prevents S3 / BunnyCDN / Cloudflare R2 / Streamtape 400/403 rejections).
+ *  - Automatically falls back to HTTP/1.1 if a CDN drops HTTP/2 with `RST_STREAM` / `ProtocolException`.
+ *  - Transparently reconnects mid-stream (`Range: bytes=curPos-`) on dropped keep-alive sockets.
+ *  - Cancels in-flight sockets IMMEDIATELY on timeline seek / close (zero scrub stall).
  */
 class OkHttpStreamDataSource(
     private val defaultHeaders: Map<String, String> = emptyMap(),
@@ -36,58 +114,156 @@ class OkHttpStreamDataSource(
     private var currentCall: Call? = null
     private var currentResponse: Response? = null
     private var responseStream: InputStream? = null
+    private var activeSpec: DataSpec? = null
     private var opened = false
     private var bytesRemaining = C.LENGTH_UNSET.toLong()
+    private var currentPos = 0L
     private var lastUri: Uri? = null
     private var respHeaders: Map<String, List<String>> = emptyMap()
+    private var useHttp1 = false
+    private var supportsRange = false
+    @Volatile var lastResponseCode: Int = 0
+        private set
 
-    override fun open(dataSpec: DataSpec): Long {
-        lastUri = dataSpec.uri
-        transferInitializing(dataSpec)
+    private fun sameSiteHost(h1: String?, h2: String?): Boolean {
+        val a = h1?.lowercase()?.removePrefix("www.").orEmpty()
+        val b = h2?.lowercase()?.removePrefix("www.").orEmpty()
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        val pa = a.split('.')
+        val pb = b.split('.')
+        if (pa.size >= 2 && pb.size >= 2) {
+            return pa[pa.lastIndex] == pb[pb.lastIndex] && pa[pa.lastIndex - 1] == pb[pb.lastIndex - 1]
+        }
+        return false
+    }
 
-        val rb = Request.Builder().url(dataSpec.uri.toString())
+    private fun buildRequest(
+        targetUrl: String,
+        dataSpec: DataSpec,
+        pos: Long,
+        len: Long,
+        stripSensitive: Boolean = false
+    ): Request {
+        val rb = Request.Builder().url(targetUrl)
         val ua = userAgent?.takeIf { it.isNotBlank() } ?: defaultHeaders["User-Agent"]
         if (!ua.isNullOrBlank()) rb.header("User-Agent", ua)
+        var hasAccept = false
         for ((k, v) in defaultHeaders) {
             if (k.equals("User-Agent", true)) continue
+            if (stripSensitive && (k.equals("Cookie", true) || k.equals("Authorization", true))) continue
+            if (k.equals("Accept", true)) hasAccept = true
             rb.header(k, v)
         }
         for ((k, v) in dataSpec.httpRequestHeaders) {
+            if (stripSensitive && (k.equals("Cookie", true) || k.equals("Authorization", true))) continue
+            if (k.equals("Accept", true)) hasAccept = true
             rb.header(k, v)
         }
+        if (!hasAccept) rb.header("Accept", "*/*")
         if (!dataSpec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP)) {
             rb.header("Accept-Encoding", "identity")
         }
-        if (dataSpec.position > 0L || dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            val start = dataSpec.position.coerceAtLeast(0L)
-            val range = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                "bytes=$start-${start + dataSpec.length - 1L}"
+        if (pos > 0L || len != C.LENGTH_UNSET.toLong()) {
+            val start = pos.coerceAtLeast(0L)
+            val range = if (len != C.LENGTH_UNSET.toLong()) {
+                "bytes=$start-${start + len - 1L}"
             } else {
                 "bytes=$start-"
             }
             rb.header("Range", range)
         }
-        if (dataSpec.httpMethod == DataSpec.HTTP_METHOD_HEAD) {
-            rb.head()
-        } else {
-            rb.get()
-        }
+        if (dataSpec.httpMethod == DataSpec.HTTP_METHOD_HEAD) rb.head() else rb.get()
+        return rb.build()
+    }
 
-        val call = streamClient.newCall(rb.build())
+    private fun executeSingle(req: Request, dataSpec: DataSpec): Response {
+        val client = if (useHttp1) streamClientH1 else streamClient
+        val call = client.newCall(req)
         currentCall = call
-        val response = try {
+        return try {
             call.execute()
         } catch (e: IOException) {
-            closeQuietly()
-            throw HttpDataSource.HttpDataSourceException.createForIOException(
-                e, dataSpec, HttpDataSource.HttpDataSourceException.TYPE_OPEN
-            )
+            val isH2Reset = !useHttp1 && (e is StreamResetException || e is ProtocolException || e is EOFException)
+            if (isH2Reset && !Thread.currentThread().isInterrupted) {
+                useHttp1 = true
+                closeConnectionOnly()
+                val h1Call = streamClientH1.newCall(req)
+                currentCall = h1Call
+                try {
+                    h1Call.execute()
+                } catch (e2: IOException) {
+                    closeQuietly()
+                    throw HttpDataSource.HttpDataSourceException.createForIOException(
+                        e2, dataSpec, HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                    )
+                }
+            } else {
+                closeQuietly()
+                throw HttpDataSource.HttpDataSourceException.createForIOException(
+                    e, dataSpec, HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                )
+            }
         }
+    }
+
+    private fun executeFollowingRedirects(dataSpec: DataSpec, pos: Long, len: Long): Response {
+        var curUrl = dataSpec.uri.toString()
+        val origHost = dataSpec.uri.host
+        var stripSensitive = false
+        for (hop in 0 until 8) {
+            val req = buildRequest(curUrl, dataSpec, pos, len, stripSensitive)
+            val resp = executeSingle(req, dataSpec)
+            val code = resp.code
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                val loc = resp.header("Location")?.trim()
+                val resolved = if (!loc.isNullOrEmpty()) resp.request.url.resolve(loc)?.toString() else null
+                runCatching { resp.close() }
+                if (resolved.isNullOrEmpty()) {
+                    throw HttpDataSource.InvalidResponseCodeException(
+                        code, resp.message, null, resp.headers.toMultimap(), dataSpec, ByteArray(0)
+                    )
+                }
+                val nextHost = runCatching { Uri.parse(resolved).host }.getOrNull()
+                if (!sameSiteHost(origHost, nextHost)) stripSensitive = true
+                curUrl = resolved
+                continue
+            }
+            return resp
+        }
+        closeQuietly()
+        throw HttpDataSource.HttpDataSourceException(
+            "Too many redirects",
+            dataSpec,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            HttpDataSource.HttpDataSourceException.TYPE_OPEN
+        )
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        activeSpec = dataSpec
+        lastUri = dataSpec.uri
+        currentPos = dataSpec.position.coerceAtLeast(0L)
+        lastResponseCode = 0
+        supportsRange = false
+        transferInitializing(dataSpec)
+
+        val response = executeFollowingRedirects(dataSpec, currentPos, dataSpec.length)
         currentResponse = response
         respHeaders = response.headers.toMultimap()
         lastUri = Uri.parse(response.request.url.toString())
 
         val code = response.code
+        lastResponseCode = code
+        if (code == 416) {
+            closeQuietly()
+            throw HttpDataSource.HttpDataSourceException(
+                "Requested range not satisfiable (416)",
+                dataSpec,
+                PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                HttpDataSource.HttpDataSourceException.TYPE_OPEN
+            )
+        }
         if (code < 200 || code > 299) {
             val bodyBytes = runCatching { response.body?.bytes() ?: ByteArray(0) }.getOrDefault(ByteArray(0))
             closeQuietly()
@@ -100,16 +276,28 @@ class OkHttpStreamDataSource(
             closeQuietly()
             throw HttpDataSource.HttpDataSourceException(
                 "Empty HTTP body", dataSpec,
-                androidx.media3.common.PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+                PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN
             )
         }
         val ins = body.byteStream()
         var contentLen = body.contentLength()
-        // If server ignored Range and returned 200 from byte 0, skip cleanly to dataSpec.position
+        supportsRange = code == 206 || response.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+
+        // If server ignored Range and returned 200 from byte 0 on a small offset, skip cleanly;
+        // never synchronously drain huge byte offsets inside open().
         if (code == 200 && dataSpec.position > 0L) {
+            if (dataSpec.position > 1_536L * 1024L) {
+                closeQuietly()
+                throw HttpDataSource.HttpDataSourceException(
+                    "Server ignored Range header at offset ${dataSpec.position}",
+                    dataSpec,
+                    PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+                    HttpDataSource.HttpDataSourceException.TYPE_OPEN
+                )
+            }
             var toSkip = dataSpec.position
-            val scratch = ByteArray(8192)
+            val scratch = ByteArray(16384)
             while (toSkip > 0L) {
                 val r = ins.read(scratch, 0, minOf(toSkip, scratch.size.toLong()).toInt())
                 if (r < 0) break
@@ -117,10 +305,12 @@ class OkHttpStreamDataSource(
             }
             if (contentLen >= 0L) contentLen = (contentLen - dataSpec.position).coerceAtLeast(0L)
         }
+
         responseStream = ins
         bytesRemaining = when {
-            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
+            code == 200 -> if (contentLen >= 0L) contentLen else C.LENGTH_UNSET.toLong()
             contentLen >= 0L -> contentLen
+            dataSpec.length != C.LENGTH_UNSET.toLong() -> dataSpec.length
             else -> C.LENGTH_UNSET.toLong()
         }
         opened = true
@@ -128,20 +318,74 @@ class OkHttpStreamDataSource(
         return bytesRemaining
     }
 
+    /** Seamlessly reconnects at [currentPos] if a keep-alive / HTTP/2 socket drops mid-read. */
+    private fun tryReconnectMidStream(): Boolean {
+        val sp = activeSpec ?: return false
+        if (!supportsRange || sp.httpMethod != DataSpec.HTTP_METHOD_GET) return false
+        if (bytesRemaining == 0L || Thread.currentThread().isInterrupted) return false
+        val targetUrl = (lastUri ?: sp.uri).toString()
+        val strip = !sameSiteHost(sp.uri.host, lastUri?.host)
+        val remLen = if (bytesRemaining == C.LENGTH_UNSET.toLong()) C.LENGTH_UNSET.toLong() else bytesRemaining
+        closeConnectionOnly()
+        useHttp1 = true
+        return runCatching {
+            val req = buildRequest(targetUrl, sp, currentPos, remLen, stripSensitive = strip)
+            val call = streamClientH1.newCall(req)
+            currentCall = call
+            val resp = call.execute()
+            if (resp.code != 206 && !(resp.code == 200 && currentPos == 0L)) {
+                runCatching { resp.close() }
+                return@runCatching false
+            }
+            val b = resp.body ?: run {
+                runCatching { resp.close() }
+                return@runCatching false
+            }
+            currentResponse = resp
+            responseStream = b.byteStream()
+            lastResponseCode = resp.code
+            val cl = b.contentLength()
+            if (bytesRemaining == C.LENGTH_UNSET.toLong() && cl >= 0L) {
+                bytesRemaining = cl
+            }
+            true
+        }.getOrDefault(false)
+    }
+
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (length == 0) return 0
         if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
-        val stream = responseStream ?: return C.RESULT_END_OF_INPUT
-        val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length else minOf(length.toLong(), bytesRemaining).toInt()
-        val n = try {
-            stream.read(buffer, offset, toRead)
-        } catch (e: IOException) {
-            throw IOException("Stream read failed: ${e.message}", e)
+        var retries = 0
+        while (true) {
+            val stream = responseStream ?: return C.RESULT_END_OF_INPUT
+            val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) length else minOf(length.toLong(), bytesRemaining).toInt()
+            val n = try {
+                stream.read(buffer, offset, toRead)
+            } catch (e: IOException) {
+                if (retries < 2 && tryReconnectMidStream()) {
+                    retries++
+                    continue
+                }
+                val sp = activeSpec
+                if (sp != null) {
+                    throw HttpDataSource.HttpDataSourceException.createForIOException(
+                        e, sp, HttpDataSource.HttpDataSourceException.TYPE_READ
+                    )
+                }
+                throw e
+            }
+            if (n < 0) {
+                if (bytesRemaining != C.LENGTH_UNSET.toLong() && bytesRemaining > 0L && retries < 2 && tryReconnectMidStream()) {
+                    retries++
+                    continue
+                }
+                return C.RESULT_END_OF_INPUT
+            }
+            currentPos += n
+            if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= n
+            bytesTransferred(n)
+            return n
         }
-        if (n < 0) return C.RESULT_END_OF_INPUT
-        if (bytesRemaining != C.LENGTH_UNSET.toLong()) bytesRemaining -= n
-        bytesTransferred(n)
-        return n
     }
 
     override fun getUri(): Uri? = lastUri
@@ -155,13 +399,18 @@ class OkHttpStreamDataSource(
         if (wasOpen) transferEnded()
     }
 
-    private fun closeQuietly() {
+    private fun closeConnectionOnly() {
         runCatching { currentCall?.cancel() }
         currentCall = null
         runCatching { responseStream?.close() }
         responseStream = null
         runCatching { currentResponse?.close() }
         currentResponse = null
+    }
+
+    private fun closeQuietly() {
+        closeConnectionOnly()
+        activeSpec = null
     }
 
     class Factory(
@@ -173,8 +422,8 @@ class OkHttpStreamDataSource(
 
     companion object {
         private val streamPool = ConnectionPool(
-            if (PerfTier.low) 6 else 16,
-            3,
+            if (PerfTier.low) 8 else 24,
+            5,
             TimeUnit.MINUTES
         )
 
@@ -182,42 +431,65 @@ class OkHttpStreamDataSource(
             OkHttpClient.Builder()
                 .connectionPool(streamPool)
                 .dispatcher(Dispatcher().apply {
-                    maxRequests = if (PerfTier.low) 16 else 48
-                    maxRequestsPerHost = if (PerfTier.low) 8 else 24
+                    maxRequests = if (PerfTier.low) 16 else 64
+                    maxRequestsPerHost = if (PerfTier.low) 8 else 32
                 })
+                .dns(StreamDns)
                 .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-                .followRedirects(true)
-                .followSslRedirects(true)
+                .followRedirects(false)
+                .followSslRedirects(false)
                 .retryOnConnectionFailure(true)
                 .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .build()
+        }
+
+        /** Dedicated HTTP/1.1 fallback client for CDNs that drop HTTP/2 streams mid-seek. */
+        val streamClientH1: OkHttpClient by lazy {
+            streamClient.newBuilder()
+                .protocols(listOf(Protocol.HTTP_1_1))
+                .build()
+        }
+
+        /** Standard redirect-following client for Innertube API & CDN verification probes. */
+        val apiClient: OkHttpClient by lazy {
+            streamClient.newBuilder()
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(12, TimeUnit.SECONDS)
                 .build()
         }
 
         fun trim() {
             runCatching { streamPool.evictAll() }
+            runCatching { StreamDns.clearCache() }
         }
     }
 }
 
 /**
- * High-speed adaptive chunked + double-buffered read-ahead HTTP DataSource for online streaming:
- *  - Splits open-ended streams on throttled video CDNs (YouTube, Meta, TikTok, Reddit) into fast-start
- *    ranged chunks (1 MB -> 2.5 MB -> 6 MB) to bypass single-stream bandwidth throttling.
- *  - Background read-ahead prefetch triggers at 30% of the current chunk over a warm pooled OkHttp socket
- *    so chunk boundaries have 0 ms stall on 2K/4K streams.
- *  - Transparent per-chunk retry absorbs brief mobile/Wi-Fi hiccups without re-preparing ExoPlayer.
+ * High-speed adaptive chunked + double-buffered read-ahead HTTP DataSource for throttled CDNs:
+ *  - On YouTube (`googlevideo.com` with `clen=`): uses YouTube's native `&range=start-end&rn=N` query
+ *    ranged fetches (NO conflicting HTTP Range header!) -> zero throttling, 0ms seeking to any minute,
+ *    and exact `Content-Length` without `200 OK` Range quirks!
+ *  - On other throttled CDNs (Meta, TikTok, Reddit): splits open-ended streams into ranged chunks
+ *    (512 KB -> 2 MB -> 4 MB) with parallel background read-ahead at 15% of each chunk.
+ *  - Every other streaming website passes straight through [OkHttpStreamDataSource] with zero overhead.
  */
 class ChunkedDataSource(
     private val upstream: DataSource,
     private val prefetchFactory: DataSource.Factory? = null,
-    private val chunkBytes: Long = DEFAULT_CHUNK
+    private val chunkBytes: Long = DEFAULT_CHUNK,
+    private val slowNetwork: Boolean = false
 ) : DataSource {
 
     private val unset = C.LENGTH_UNSET.toLong()
     private var spec: DataSpec? = null
     private var lastUri: Uri? = null
     private var chunked = false
+    private var ytQueryRange = false
     private var upOpen = false
     private var pos = 0L
     private var reqEnd = unset
@@ -241,13 +513,59 @@ class ChunkedDataSource(
         upstream.addTransferListener(transferListener)
     }
 
-    private fun shouldChunkHost(uri: Uri): Boolean {
-        val host = (uri.host ?: "").lowercase()
+    private fun isYoutubeGvs(uri: Uri): Boolean {
+        val h = (uri.host ?: "").lowercase()
+        return h == "googlevideo.com" || h.endsWith(".googlevideo.com")
+    }
+
+    private fun isManifestOrSeg(uri: Uri): Boolean {
         val path = (uri.path ?: "").lowercase()
-        if (path.endsWith(".m3u8") || path.endsWith(".mpd") || path.endsWith(".vtt") || path.endsWith(".srt")) {
-            return false
+        return path.endsWith(".m3u8") || path.endsWith(".mpd") || path.endsWith(".ts") ||
+            path.endsWith(".m4s") || path.endsWith(".cmfv") || path.endsWith(".cmfa") ||
+            path.endsWith(".vtt") || path.endsWith(".srt")
+    }
+
+    private fun shouldChunk(dataSpec: DataSpec): Boolean {
+        if (dataSpec.httpMethod != DataSpec.HTTP_METHOD_GET) return false
+        val uri = dataSpec.uri
+        if (isManifestOrSeg(uri)) return false
+        val host = (uri.host ?: "").lowercase()
+        // For YouTube GVS with `clen=`, use query-range chunking even on bounded seeks so seeking never stalls!
+        if (isYoutubeGvs(uri)) {
+            val clen = uri.getQueryParameter("clen")?.toLongOrNull() ?: -1L
+            if (clen > 0L && uri.getQueryParameter("range") == null) return true
         }
+        if (dataSpec.length != unset && dataSpec.length <= INITIAL_CHUNK) return false
         return THROTTLED_CDNS.any { host == it || host.endsWith(".$it") }
+    }
+
+    private fun buildChunkSpec(base: DataSpec, startPos: Long, len: Long, seq: Int): DataSpec {
+        if (ytQueryRange) {
+            val endByte = (startPos + len - 1L).coerceAtLeast(startPos)
+            val baseStr = base.uri.toString()
+            val sep = if ('?' in baseStr) "&" else "?"
+            val rangedUri = Uri.parse("${baseStr}${sep}range=${startPos}-${endByte}&rn=${seq}")
+            return base.buildUpon()
+                .setUri(rangedUri)
+                .setPosition(0L)
+                .setLength(unset)
+                .build()
+        }
+        return base.buildUpon().setPosition(startPos).setLength(len).build()
+    }
+
+    /** Parses `Content-Range: bytes start-end/total` -> Pair(chunkLen, totalSize). */
+    private fun parseContentRange(headers: Map<String, List<String>>): Pair<Long, Long>? {
+        val cr = headers.entries.firstOrNull { it.key.equals("Content-Range", true) }?.value?.firstOrNull()
+            ?: return null
+        val afterBytes = cr.substringAfter(' ', "").trim()
+        val rangePart = afterBytes.substringBefore('/').trim()
+        val totalPart = afterBytes.substringAfter('/', "").trim()
+        val tot = totalPart.toLongOrNull() ?: unset
+        val start = rangePart.substringBefore('-').trim().toLongOrNull() ?: return null
+        val end = rangePart.substringAfter('-', "").trim().toLongOrNull() ?: return null
+        val len = (end - start + 1L).coerceAtLeast(0L)
+        return len to tot
     }
 
     override fun open(dataSpec: DataSpec): Long {
@@ -256,7 +574,8 @@ class ChunkedDataSource(
         spec = dataSpec
         lastUri = dataSpec.uri
         chunksDone = 0
-        chunked = dataSpec.httpMethod == DataSpec.HTTP_METHOD_GET && shouldChunkHost(dataSpec.uri)
+        ytQueryRange = false
+        chunked = shouldChunk(dataSpec)
         if (!chunked) {
             upOpen = true
             return upstream.open(dataSpec)
@@ -264,14 +583,31 @@ class ChunkedDataSource(
         pos = dataSpec.position
         reqEnd = if (dataSpec.length == unset) unset else pos + dataSpec.length
         total = unset
+        if (isYoutubeGvs(dataSpec.uri) && dataSpec.uri.getQueryParameter("range") == null) {
+            val clen = dataSpec.uri.getQueryParameter("clen")?.toLongOrNull() ?: -1L
+            if (clen > 0L) {
+                total = clen
+                ytQueryRange = true
+            }
+        }
+        if (total != unset && pos >= total) {
+            return 0L
+        }
         openChunkWithRetry()
         if (total == unset) {
+            if (pos == 0L && upOpen) {
+                chunked = false
+                val cl = upstream.responseHeaders.entries
+                    .firstOrNull { it.key.equals("Content-Length", true) }?.value?.firstOrNull()?.trim()?.toLongOrNull()
+                return cl ?: unset
+            }
             runCatching { upstream.close() }
             upOpen = false
             chunked = false
             upOpen = true
             return upstream.open(dataSpec)
         }
+        maybeStartPrefetch(curChunkEnd)
         val end = if (reqEnd == unset) total else minOf(reqEnd, total)
         return (end - pos).coerceAtLeast(0L)
     }
@@ -283,8 +619,10 @@ class ChunkedDataSource(
     }
 
     private fun maxPrefetchBytes(): Long = when {
-        PerfTier.low || prefetchFactory == null -> 0L
-        PerfTier.balanced -> 2L * 1024 * 1024
+        prefetchFactory == null -> 0L
+        slowNetwork -> 512L * 1024
+        PerfTier.low -> 1_024L * 1024
+        PerfTier.balanced -> 2_560L * 1024
         else -> 4L * 1024 * 1024
     }
 
@@ -315,14 +653,21 @@ class ChunkedDataSource(
         val cancelFlag = AtomicBoolean(false)
         prefCancel = cancelFlag
         prefStart = nextPos
-        val reqSpec = s.buildUpon().setPosition(nextPos).setLength(wantLen).build()
+        val useYtQuery = ytQueryRange
+        val seq = chunksDone + 1
+        val reqSpec = buildChunkSpec(s, nextPos, wantLen, seq)
         prefFuture = runCatching {
             prefetchExec.submit<PrefetchedChunk?> {
                 if (cancelFlag.get()) return@submit null
                 val ds = factory.createDataSource()
                 try {
-                    ds.open(reqSpec)
-                    val out = ByteArray(wantLen.toInt())
+                    val openedLen = ds.open(reqSpec)
+                    if (!useYtQuery && ds is OkHttpStreamDataSource && ds.lastResponseCode != 206) {
+                        return@submit null
+                    }
+                    val targetLen = if (openedLen > 0L) minOf(wantLen, openedLen).toInt() else wantLen.toInt()
+                    if (targetLen <= 0) return@submit null
+                    val out = ByteArray(targetLen)
                     var got = 0
                     while (got < out.size && !cancelFlag.get() && !Thread.currentThread().isInterrupted) {
                         val k = ds.read(out, got, out.size - got)
@@ -369,9 +714,12 @@ class ChunkedDataSource(
             } catch (e: IOException) {
                 runCatching { if (upOpen) upstream.close() }
                 upOpen = false
+                if (e is HttpDataSource.InvalidResponseCodeException && e.responseCode in listOf(401, 403, 404, 410, 416)) {
+                    throw e
+                }
                 if (++attempt > MAX_CHUNK_RETRIES || Thread.currentThread().isInterrupted) throw e
                 try {
-                    Thread.sleep(180L * (1L shl (attempt - 1)))
+                    Thread.sleep(160L * (1L shl (attempt - 1)))
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     throw e
@@ -386,16 +734,23 @@ class ChunkedDataSource(
         if (reqEnd != unset) len = minOf(len, reqEnd - pos)
         if (total != unset) len = minOf(len, total - pos)
         val safeLen = len.coerceAtLeast(1L)
-        val d = s.buildUpon().setPosition(pos).setLength(safeLen).build()
-        upstream.open(d)
+        val d = buildChunkSpec(s, pos, safeLen, chunksDone)
+        val openedLen = upstream.open(d)
         upOpen = true
         gotInChunk = false
         curChunkStart = pos
-        curChunkEnd = pos + safeLen
-        if (total == unset) {
-            val cr = upstream.responseHeaders.entries
-                .firstOrNull { it.key.equals("Content-Range", true) }?.value?.firstOrNull()
-            cr?.substringAfterLast('/')?.trim()?.toLongOrNull()?.let { total = it }
+        if (ytQueryRange) {
+            val actualLen = openedLen.takeIf { it > 0L } ?: safeLen
+            curChunkEnd = pos + minOf(actualLen, safeLen)
+        } else {
+            val parsedCr = parseContentRange(upstream.responseHeaders)
+            if (parsedCr != null) {
+                if (total == unset && parsedCr.second != unset) total = parsedCr.second
+                val actualLen = parsedCr.first.takeIf { it > 0L } ?: openedLen.takeIf { it > 0L } ?: safeLen
+                curChunkEnd = pos + actualLen
+            } else {
+                curChunkEnd = pos + (openedLen.takeIf { it > 0L } ?: safeLen)
+            }
         }
     }
 
@@ -412,7 +767,7 @@ class ChunkedDataSource(
                     System.arraycopy(mb, memPos, buffer, offset, take)
                     memPos += take
                     pos += take
-                    if (memPos >= (memLen * 3) / 10) maybeStartPrefetch(curChunkEnd)
+                    if (memPos >= (memLen * 15) / 100) maybeStartPrefetch(curChunkEnd)
                     return take
                 }
                 clearMemBuf()
@@ -426,9 +781,9 @@ class ChunkedDataSource(
                 openChunkWithRetry()
             }
 
-            // Start prefetching chunk N+1 at 30% of chunk N for zero-stall transitions!
+            // Trigger chunk N+1 prefetch at 15% of chunk N for zero-stall chunk boundaries!
             val chunkLen = (curChunkEnd - curChunkStart).coerceAtLeast(1L)
-            if (prefFuture == null && (pos - curChunkStart) * 10L >= chunkLen * 3L) {
+            if (prefFuture == null && (pos - curChunkStart) * 20L >= chunkLen * 3L) {
                 maybeStartPrefetch(curChunkEnd)
             }
 
@@ -439,7 +794,7 @@ class ChunkedDataSource(
                 upOpen = false
                 if (++ioRetries > MAX_CHUNK_RETRIES || Thread.currentThread().isInterrupted) throw e
                 try {
-                    Thread.sleep(180L * (1L shl (ioRetries - 1)))
+                    Thread.sleep(160L * (1L shl (ioRetries - 1)))
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     throw e
@@ -450,6 +805,21 @@ class ChunkedDataSource(
                 runCatching { upstream.close() }
                 upOpen = false
                 if (!gotInChunk && !((reqEnd != unset && pos >= reqEnd) || pos >= total)) {
+                    if (++ioRetries <= MAX_CHUNK_RETRIES && !Thread.currentThread().isInterrupted) {
+                        try { Thread.sleep(150L * ioRetries) } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            throw IOException("Empty range response at byte $pos")
+                        }
+                        continue
+                    }
+                    val sp = spec
+                    if (sp != null) {
+                        throw HttpDataSource.HttpDataSourceException.createForIOException(
+                            IOException("Empty range response at byte $pos"),
+                            sp,
+                            HttpDataSource.HttpDataSourceException.TYPE_READ
+                        )
+                    }
                     throw IOException("Empty range response at byte $pos")
                 }
                 chunksDone++
@@ -462,7 +832,7 @@ class ChunkedDataSource(
         }
     }
 
-    override fun getUri(): Uri? = if (chunked) (upstream.uri ?: lastUri) else upstream.uri
+    override fun getUri(): Uri? = if (chunked) (spec?.uri ?: lastUri) else upstream.uri
 
     override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
 
@@ -475,10 +845,9 @@ class ChunkedDataSource(
     }
 
     companion object {
-        /** Fast 1 MB first chunk -> 2.5 MB second -> 6 MB steady-state for instant first frame & zero throttling. */
-        const val INITIAL_CHUNK = 1_024L * 1024
-        const val SECOND_CHUNK = 2_560L * 1024
-        const val DEFAULT_CHUNK = 6L * 1024 * 1024
+        const val INITIAL_CHUNK = 256L * 1024
+        const val SECOND_CHUNK = 1_536L * 1024
+        const val DEFAULT_CHUNK = 4L * 1024 * 1024
         private const val MAX_CHUNK_RETRIES = 3
 
         private val THROTTLED_CDNS = arrayOf(
@@ -490,10 +859,10 @@ class ChunkedDataSource(
         )
 
         private val prefetchExec by lazy {
-            Executors.newFixedThreadPool(2, ThreadFactory { r ->
+            Executors.newFixedThreadPool(if (PerfTier.low) 1 else 3, ThreadFactory { r ->
                 Thread(r, "aurex-stream-prefetch").apply {
                     isDaemon = true
-                    priority = Thread.NORM_PRIORITY - 1
+                    priority = Thread.NORM_PRIORITY + 1
                 }
             })
         }

@@ -14,13 +14,13 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 
 class MainActivity : ComponentActivity() {
@@ -174,6 +174,8 @@ class MainActivity : ComponentActivity() {
      */
     private fun enterAudioMode() {
         if (!::state.isInitialized || !state.backgroundPlay) return
+        cancelPendingPipOrientRuns()
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         audioMode = true
         state.allowMediaResume()
         aurexWeb()?.let { it.backgroundMediaActive = true; it.pipLowPower = true; it.armBackgroundTransition() }
@@ -200,12 +202,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun stopForPipClose() {
+        cancelPendingPipOrientRuns()
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         val cur = state.tabs.getOrNull(state.current)
         (cur?.web as? AurexWebView)?.backgroundMediaActive = false
         cur?.web?.evaluateJavascript(
             "window.__aurexBgTransitionUntil=0;window.__aurexExplicitUserPause=true;window.__lqNoBg=true;setTimeout(function(){window.__lqNoBg=false},6000)", null
         )
         state.pipCommand("pause()")
+        state.restoreBrowserTabAfterPipClose()
         if (!state.backgroundPlay) BrowserMediaService.live?.dismissNow()
     }
 
@@ -258,6 +263,8 @@ class MainActivity : ComponentActivity() {
      * and tears down any floating Browser Android System PiP window so it NEVER floats over Aurex Player!
      */
     internal fun dismissSystemPipForTakeover() {
+        cancelPendingPipOrientRuns()
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         suppressAutoPipImmediately()
         audioMode = false
         pendingExpandLocalPipToPlayer = false
@@ -296,6 +303,27 @@ class MainActivity : ComponentActivity() {
                 }
             }, 180L)
         }
+    }
+
+    /** Called when Aurex Player (`MediaHubActivity`) opens while MainActivity is in System PiP hosting an online video. */
+    internal fun handoffOnlinePipToMediaHub(): Boolean {
+        if (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode || !::state.isInitialized) return false
+        if (LocalVideoPip.active && !LocalVideoPip.audioOnly) return false
+        val curTab = state.tabs.getOrNull(state.current) ?: return false
+        if (curTab.incognito || (!state.inlinePlayer && !curTab.videoPlaying)) return false
+        val dv = window?.decorView
+        val rect = if (dv != null && dv.width > 40 && dv.height > 40) {
+            val loc = IntArray(2)
+            dv.getLocationOnScreen(loc)
+            if (loc[0] != 0 || loc[1] != 0) Rect(loc[0], loc[1], loc[0] + dv.width, loc[1] + dv.height) else null
+        } else null
+        if (!OnlineVideoPip.attach(applicationContext, state, curTab, preservedScreenRect = rect, silent = true)) return false
+        state.pipMode = false
+        state.pipEntering = false
+        state.inlinePlayer = false
+        state.inlineReturnToHub = false
+        runCatching { moveTaskToBack(true) }
+        return true
     }
 
     /** Called when Aurex Player (`MediaHubActivity`) opens while MainActivity is in System PiP hosting `LocalVideoPip`. */
@@ -361,16 +389,19 @@ class MainActivity : ComponentActivity() {
             }
             if (r - l != or2 - ol || b - t != ob - ot) updatePipParams()
         }
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.auto(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT
-            ),
-            navigationBarStyle = SystemBarStyle.auto(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT
-            )
-        )
+        val preSp = getSharedPreferences("liquid", Context.MODE_PRIVATE)
+        val preMode = preSp.getInt("themeMode", ThemeModes.AUTO)
+        val preDark = when (preMode) {
+            ThemeModes.LIGHT -> false
+            ThemeModes.DARK -> true
+            else -> (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        }
+        val barStyle = if (preDark) {
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        }
+        enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -382,12 +413,28 @@ class MainActivity : ComponentActivity() {
         }
 
         state = BrowserState(this)
+        SystemNavBarHelper.apply(this, state.effectiveDarkTheme(), hideGesturePill = true)
+        val startForPlayer = intent?.getBooleanExtra(EXTRA_PLAYER_TRANSITION, false) == true ||
+            intent?.getStringExtra(EXTRA_OPEN) == "resume_video"
+        if (startForPlayer || state.effectiveDarkTheme()) {
+            window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+            WindowCompat.getInsetsController(window, window.decorView).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+        }
+        if (startForPlayer) applyPlayerOpenTransition()
         state.initialize(webUrlOf(intent))
-        if (savedInstanceState == null) handleNotifTap(intent)
+        if (savedInstanceState == null || startForPlayer) handleNotifTap(intent)
         requestHighRefreshRate()
         window.decorView.post {
             requestHighRefreshRate()
             StartupTimer.markFirstFrame(this)
+            window.decorView.postDelayed({
+                if (!isFinishing && !isDestroyed && ::state.isInitialized) {
+                    state.prewarmWebViewEngine()
+                }
+            }, if (PerfTier.low) 850L else 380L)
             CrashVault.consumeLastCrashSummary(this)?.let { crashInfo ->
                 if (::state.isInitialized) {
                     AppLog.warn("CrashRecovery", "Recovered from previous crash: $crashInfo")
@@ -407,7 +454,11 @@ class MainActivity : ComponentActivity() {
             this, pipReceiver, pipFilter, ContextCompat.RECEIVER_NOT_EXPORTED
         )
 
-        setContent {
+        val scrollBridge = ViewerScrollBridge()
+        val mainComposeView = androidx.compose.ui.platform.ComposeView(this)
+        mainComposeView.setViewCompositionStrategy(androidx.compose.ui.platform.ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        mainComposeView.setContent {
+                androidx.compose.runtime.CompositionLocalProvider(LocalViewerScrollBridge provides scrollBridge) {
             val targetAccent = Color(state.effectiveAccent)
             // A moving accent re-themes the whole tree on every frame, which is what made tab
             // switches and page loads stutter. Land on the colour in a single frame instead.
@@ -451,41 +502,283 @@ class MainActivity : ComponentActivity() {
                 LangOverlayHost()
             }
         }
+            }
+        setContentView(ViewerScrollCaptureHost(this, scrollBridge, mainComposeView))
     }
 
     override fun onDestroy() {
+        cancelPendingPipOrientRuns()
         if (live === this) live = null
         runCatching { unregisterReceiver(pipReceiver) }
         if (::state.isInitialized) state.release()
         super.onDestroy()
     }
 
+    private var pendingBrowserUrlAfterPip: String? = null
+
+    /** Desired fullscreen orientation for the currently active InlinePlayer video (UNSPECIFIED for normal browser tabs). */
+    private fun desiredInlineFullscreenOrient(): Int {
+        if (!::state.isInitialized || !state.inlinePlayer) {
+            return android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        val cur = state.tabs.getOrNull(state.current)
+        val tUrl = cur?.url.orEmpty()
+        val vw = cur?.videoWidth ?: 0
+        val vh = cur?.videoHeight ?: 0
+        val isShort = tUrl.contains("/shorts/", ignoreCase = true) || tUrl.contains("/reel/", ignoreCase = true)
+        val wantLand = state.autoLandscape && (if (vw > 0 && vh > 0) vw >= vh else !isShort)
+        return if (wantLand) {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    /**
+     * Pre-arms the target fullscreen orientation while the Activity is safely settled inside PiP (pinned tasks
+     * NEVER rotate the screen behind PiP, so Hub/Launcher stay Portrait, while tapping Expand exits PiP
+     * DIRECTLY into Landscape in ONE atomic OS transition — zero PiP -> Portrait -> Landscape two-step!).
+     */
+    private val pipPrearmOrientRun = Runnable {
+        if (!isFinishing && !isDestroyed && Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode) {
+            val hostingLocalPip = LocalVideoPip.active && !LocalVideoPip.audioOnly && !LocalVideoPip.expandingToFull
+            requestedOrientation = if (hostingLocalPip) {
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                desiredInlineFullscreenOrient()
+            }
+        }
+    }
+    private var pipExpandOrientRun: Runnable? = null
+    private var pipExpandClearVeilRun: Runnable? = null
+    private var pendingEnterPipAfterPortrait = false
+    private var pendingEnterPipFailsafeRun: Runnable? = null
+    private var pendingLaunchOrientRun: Runnable? = null
+    private var switchingFromPipAtMs: Long = 0L
+    private var lastPipExitAtMs: Long = 0L
+
+    private fun cancelPendingPipOrientRuns() {
+        val dv = window?.decorView ?: return
+        dv.removeCallbacks(pipPrearmOrientRun)
+        pipExpandOrientRun?.let { dv.removeCallbacks(it) }
+        pipExpandOrientRun = null
+        pipExpandClearVeilRun?.let { dv.removeCallbacks(it) }
+        pipExpandClearVeilRun = null
+        pendingEnterPipAfterPortrait = false
+        pendingEnterPipFailsafeRun?.let { dv.removeCallbacks(it) }
+        pendingEnterPipFailsafeRun = null
+        pendingLaunchOrientRun?.let { dv.removeCallbacks(it) }
+        pendingLaunchOrientRun = null
+    }
+
+    private fun dispatchPreparedInlinePipNow() {
+        pendingEnterPipAfterPortrait = false
+        pendingEnterPipFailsafeRun?.let { window?.decorView?.removeCallbacks(it) }
+        pendingEnterPipFailsafeRun = null
+        if (isFinishing || isDestroyed || (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode)) return
+        if (!::state.isInitialized || !state.inlinePlayer) return
+        val params = buildPipParams(freshHint = true)
+        pipEnterRequestedAtMs = android.os.SystemClock.uptimeMillis()
+        val ok = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+        if (!ok) {
+            state.pipEntering = false
+            pipEnterRequestedAtMs = 0L
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (pendingEnterPipAfterPortrait && newConfig.orientation == Configuration.ORIENTATION_PORTRAIT) {
+            pendingEnterPipAfterPortrait = false
+            pendingEnterPipFailsafeRun?.let { window?.decorView?.removeCallbacks(it) }
+            pendingEnterPipFailsafeRun = null
+            window?.decorView?.post { dispatchPreparedInlinePipNow() }
+            return
+        }
+        // Only clear PiP-expand settling when FULLSCREEN decorView dimensions actually match target orientation!
+        if (::state.isInitialized && state.inlinePipExpandSettling && state.inlinePlayer &&
+            (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode)
+        ) {
+            val dv = window?.decorView
+            val dm = resources.displayMetrics
+            val minDim = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(320)
+            val maxDim = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(480)
+            val fullBounds = dv != null && minOf(dv.width, dv.height) >= (minDim * 0.88f).toInt() && maxOf(dv.width, dv.height) >= (maxDim * 0.78f).toInt()
+            val wantLand = desiredInlineFullscreenOrient() == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            val nowLand = dv != null && dv.width > dv.height
+            if (fullBounds && wantLand == nowLand) {
+                cancelPendingPipOrientRuns()
+                state.inlinePipExpandSettling = false
+                aurexWeb()?.reattachVideoSurface(forceVisibilityBounce = true)
+                state.pipCommand("revive(false)")
+            }
+        }
+    }
+
+    /**
+     * Verifies ACTUAL post-EXIT_PIP fullscreen decorView dimensions (`dv.width > dv.height`) once HyperOS
+     * finishes expanding from PiP:
+     *  - If OS atomic PiP -> Landscape already succeeded: clears immediately (0ms extra rotation!)
+     *  - If HyperOS expanded into Portrait instead: cleanly triggers `UNSPECIFIED -> targetOrient` AFTER
+     *    `EXIT_PIP` settles -> 0% stuck-in-Portrait AND 0% 6-second half-screen deadlock!
+     */
+    private fun waitForPipExitSettledThenRotate(targetOrient: Int, minWaitMs: Long = 520L) {
+        val dv = window?.decorView ?: return
+        pipExpandOrientRun?.let { dv.removeCallbacks(it) }
+        pipExpandClearVeilRun?.let { dv.removeCallbacks(it) }
+        pipExpandClearVeilRun = null
+        val wantLand = targetOrient == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        val startMs = android.os.SystemClock.uptimeMillis()
+        val dm = resources.displayMetrics
+        val minDim = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(320)
+        val maxDim = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(480)
+        val checkRun = object : Runnable {
+            override fun run() {
+                if (pipExpandOrientRun !== this) return
+                if (isFinishing || isDestroyed || (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode) || !state.inlinePlayer) {
+                    pipExpandOrientRun = null
+                    state.inlinePipExpandSettling = false
+                    return
+                }
+                val elapsed = android.os.SystemClock.uptimeMillis() - startMs
+                val w = dv.width
+                val h = dv.height
+                val fullBounds = minOf(w, h) >= (minDim * 0.88f).toInt() && maxOf(w, h) >= (maxDim * 0.78f).toInt()
+                val realLand = w > h
+                // Fast-path: if fullscreen bounds already match desired orientation, finish right away!
+                if (fullBounds && realLand == wantLand && elapsed >= 180L) {
+                    pipExpandOrientRun = null
+                    if (requestedOrientation != targetOrient) requestedOrientation = targetOrient
+                    state.inlinePipExpandSettling = false
+                    aurexWeb()?.reattachVideoSurface(forceVisibilityBounce = true)
+                    state.pipCommand("revive(false)")
+                    return
+                }
+                val settled = (elapsed >= minWaitMs && fullBounds && hasWindowFocus()) || elapsed >= (minWaitMs + 600L)
+                if (!settled) {
+                    dv.postDelayed(this, 50L)
+                    return
+                }
+                pipExpandOrientRun = null
+                val stillNeedsFlip = (dv.width > dv.height) != wantLand
+                if (stillNeedsFlip && requestedOrientation == targetOrient) {
+                    // Pre-armed orientation was ignored by OEM during EXIT_PIP: toggle once to force clean rotation!
+                    requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+                requestedOrientation = targetOrient
+                val clearDelay = if (stillNeedsFlip) 180L else 40L
+                val clearRun = Runnable {
+                    pipExpandClearVeilRun = null
+                    state.inlinePipExpandSettling = false
+                    aurexWeb()?.reattachVideoSurface(forceVisibilityBounce = true)
+                    state.pipCommand("revive(false)")
+                }
+                pipExpandClearVeilRun = clearRun
+                dv.postDelayed(clearRun, clearDelay)
+            }
+        }
+        pipExpandOrientRun = checkRun
+        dv.postDelayed(checkRun, 180L)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        val isBrowserOpenIntent =
+        val openExtra = intent.getStringExtra(EXTRA_OPEN)
+        val isPlayerLaunch = intent.getBooleanExtra(EXTRA_PLAYER_TRANSITION, false) ||
+            openExtra == "resume_video" || openExtra == "reclaim_online_pip"
+        val incomingUrl = webUrlOf(intent)
+        val isBrowserOpenIntent = !isPlayerLaunch && (
             (intent.action == Intent.ACTION_MAIN && intent.hasCategory(Intent.CATEGORY_LAUNCHER)) ||
-            webUrlOf(intent) != null ||
+            incomingUrl != null ||
             intent.hasExtra(EXTRA_OPEN)
-        if (isBrowserOpenIntent && (isInPictureInPictureMode || pendingExpandLocalPipToPlayer || LocalVideoPip.expandingFromSystemPip || (LocalVideoPip.active && !LocalVideoPip.audioOnly))) {
-            // User explicitly tapped Aurex Browser icon / link / notification (NOT PiP Expand): stay in Browser!
-            returningToBrowserFromPip = true
-            returningToBrowserAtMs = android.os.SystemClock.uptimeMillis()
-            pendingExpandLocalPipToPlayer = false
-            window?.decorView?.removeCallbacks(pendingLocalPipCloseRun)
-            window?.decorView?.removeCallbacks(clearBlackoutFailsafe)
-            if (::state.isInitialized) state.playerHandoffBlackout = false
-            LocalVideoPip.markExpandingFromSystemPip(false)
-        }
-        webUrlOf(intent)?.let { url ->
-            if (::state.isInitialized) {
-                state.openPanelRequest = null
-                state.closePanelsTick++
-                val onlyHome = state.tabs.size == 1 && state.tabs[0].isHome && !state.tabs[0].incognito
-                if (onlyHome) state.load(state.tabs[0], url) else state.newTab(url)
+        )
+        var handledUrlViaPipAbsorb = false
+        if (isBrowserOpenIntent) {
+            val onlinePipActive = ::state.isInitialized && (
+                isInPictureInPictureMode ||
+                (state.inlinePlayer && (state.inlineReturnToHub || state.browserReturnTabId >= 0)) ||
+                state.promotedFromMiniPip
+            )
+            val localPipActive = isInPictureInPictureMode || pendingExpandLocalPipToPlayer ||
+                LocalVideoPip.expandingFromSystemPip || (LocalVideoPip.active && !LocalVideoPip.audioOnly)
+            if (onlinePipActive || localPipActive) {
+                // User explicitly tapped Aurex Browser icon / link (NOT System PiP Expand): unlock landscape lock immediately!
+                cancelPendingPipOrientRuns()
+                requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                returningToBrowserFromPip = true
+                returningToBrowserAtMs = android.os.SystemClock.uptimeMillis()
+                pendingExpandLocalPipToPlayer = false
+                window?.decorView?.removeCallbacks(pendingLocalPipCloseRun)
+                window?.decorView?.removeCallbacks(clearBlackoutFailsafe)
+                if (::state.isInitialized) state.playerHandoffBlackout = false
+                LocalVideoPip.markExpandingFromSystemPip(false)
+                if (::state.isInitialized && !(LocalVideoPip.active && !LocalVideoPip.audioOnly) &&
+                    (state.inlinePlayer || state.promotedFromMiniPip || state.browserReturnTabId >= 0)
+                ) {
+                    if (isInPictureInPictureMode) {
+                        // Wait for onPictureInPictureModeChanged(false) which runs right after this intent
+                        pendingBrowserUrlAfterPip = incomingUrl
+                        if (incomingUrl != null) handledUrlViaPipAbsorb = true
+                    } else {
+                        // onPictureInPictureModeChanged(false) already ran before onNewIntent, or user tapped Browser while inlinePlayer was up!
+                        returningToBrowserFromPip = false
+                        state.absorbOnlinePipIntoBrowser(openedExternalUrl = incomingUrl)
+                        if (incomingUrl != null) handledUrlViaPipAbsorb = true
+                    }
+                }
             }
         }
+        if (!handledUrlViaPipAbsorb) {
+            incomingUrl?.let { url ->
+                if (::state.isInitialized) {
+                    state.openPanelRequest = null
+                    state.closePanelsTick++
+                    if (state.inlinePlayer) state.exitInlinePlayer(allowReturnToHub = false)
+                    val matchingTab = state.tabs.firstOrNull { t -> !t.incognito && state.sameVideoOrPage(t.url, url) }
+                    if (matchingTab != null) {
+                        state.selectTab(matchingTab)
+                    } else {
+                        val onlyHome = state.tabs.size == 1 && state.tabs[0].isHome && !state.tabs[0].incognito
+                        if (onlyHome) state.load(state.tabs[0], url) else state.newTab(url)
+                    }
+                }
+            }
+        }
+        if (intent.getBooleanExtra(EXTRA_PLAYER_TRANSITION, false)) {
+            intent.removeExtra(EXTRA_PLAYER_TRANSITION)
+            window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+            WindowCompat.getInsetsController(window, window.decorView).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+            applyPlayerOpenTransition()
+        }
         handleNotifTap(intent)
+    }
+
+    private fun applyPlayerOpenTransition(orientChanges: Boolean = true) {
+        if (PerfTier.low) return
+        val enterRes = if (orientChanges) R.anim.aurex_player_land_enter else R.anim.aurex_player_port_enter
+        val exitRes = if (orientChanges) R.anim.aurex_player_land_exit else R.anim.aurex_player_port_exit
+        if (Build.VERSION.SDK_INT >= 34) {
+            runCatching {
+                overrideActivityTransition(
+                    OVERRIDE_TRANSITION_OPEN,
+                    enterRes,
+                    exitRes,
+                    android.graphics.Color.BLACK
+                )
+            }
+            window?.decorView?.postDelayed({
+                if (!isDestroyed && Build.VERSION.SDK_INT >= 34) {
+                    runCatching { clearOverrideActivityTransition(OVERRIDE_TRANSITION_OPEN) }
+                }
+            }, 320L)
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { overridePendingTransition(enterRes, exitRes) }
+        }
     }
 
     /** A tap on the download card opens the Downloads list; a tap on the player card opens the page where the video plays. */
@@ -497,9 +790,127 @@ class MainActivity : ComponentActivity() {
             "downloads" -> state.openPanelRequest = Panel.Downloads
             "media" -> state.showMediaPage()
             "player_settings" -> {
-                if (state.inlinePlayer) state.exitInlinePlayer()
+                if (state.inlinePlayer) state.exitInlinePlayer(allowReturnToHub = false)
                 state.settingsTab = 20
                 state.openPanelRequest = Panel.Settings
+            }
+            "reclaim_online_pip" -> {
+                val hasPrefLand = i.hasExtra(EXTRA_RESUME_PREFER_LANDSCAPE)
+                val rPrefLand = if (hasPrefLand) i.getBooleanExtra(EXTRA_RESUME_PREFER_LANDSCAPE, false) else null
+                i.removeExtra(EXTRA_RESUME_PREFER_LANDSCAPE)
+                returningToBrowserFromPip = false
+                returningToBrowserAtMs = 0L
+                pendingBrowserUrlAfterPip = null
+                pendingExpandLocalPipToPlayer = false
+                cancelPendingPipOrientRuns()
+                state.autoLandscape = PlayerPrefs.autoLandscape(this)
+                state.pipMode = false
+                state.pipEntering = false
+                state.inlinePipExpandSettling = false
+                val curIsLandReclaim = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val wantLandReclaim = rPrefLand != null && state.autoLandscape && rPrefLand
+                val orientChangesReclaim = (rPrefLand != null) && (wantLandReclaim != curIsLandReclaim)
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+                applyPlayerOpenTransition(orientChanges = orientChangesReclaim)
+                if (rPrefLand != null) {
+                    val targetOrient = if (wantLandReclaim) {
+                        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    } else {
+                        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
+                    if (wantLandReclaim && !curIsLandReclaim) {
+                        // Let the smooth OLED crossfade cover Aurex Player BEFORE rotating to landscape (zero sideways swipe!)
+                        val launchRun = Runnable {
+                            pendingLaunchOrientRun = null
+                            if (!isFinishing && !isDestroyed && !isInPictureInPictureMode && state.inlinePlayer) {
+                                requestedOrientation = targetOrient
+                            }
+                        }
+                        pendingLaunchOrientRun = launchRun
+                        window?.decorView?.postDelayed(launchRun, 115L)
+                    } else {
+                        requestedOrientation = targetOrient
+                    }
+                }
+                state.reclaimOnlinePipToInlinePlayer(preferLandscape = rPrefLand)
+            }
+            "resume_video" -> {
+                val rUrl = i.getStringExtra(EXTRA_RESUME_VIDEO_URL).orEmpty().trim()
+                val rPos = i.getLongExtra(EXTRA_RESUME_VIDEO_MS, 0L).coerceAtLeast(0L)
+                val hasDesk = i.hasExtra(EXTRA_RESUME_VIDEO_DESKTOP)
+                val rDesk = if (hasDesk) i.getBooleanExtra(EXTRA_RESUME_VIDEO_DESKTOP, false) else null
+                val rSpeed = i.getFloatExtra(EXTRA_RESUME_VIDEO_SPEED, 1f).coerceIn(0.5f, 3.0f)
+                val rFull = i.getBooleanExtra(EXTRA_RESUME_VIDEO_FULLSCREEN, true)
+                val rHub = i.getBooleanExtra(EXTRA_RESUME_RETURN_TO_HUB, false)
+                val hasPrefLand = i.hasExtra(EXTRA_RESUME_PREFER_LANDSCAPE)
+                val rPrefLand = if (hasPrefLand) i.getBooleanExtra(EXTRA_RESUME_PREFER_LANDSCAPE, false) else null
+                i.removeExtra(EXTRA_RESUME_VIDEO_URL)
+                i.removeExtra(EXTRA_RESUME_VIDEO_MS)
+                i.removeExtra(EXTRA_RESUME_VIDEO_DESKTOP)
+                i.removeExtra(EXTRA_RESUME_VIDEO_SPEED)
+                i.removeExtra(EXTRA_RESUME_VIDEO_FULLSCREEN)
+                i.removeExtra(EXTRA_RESUME_RETURN_TO_HUB)
+                i.removeExtra(EXTRA_RESUME_PREFER_LANDSCAPE)
+                if (rUrl.startsWith("http://", true) || rUrl.startsWith("https://", true)) {
+                    returningToBrowserFromPip = false
+                    returningToBrowserAtMs = 0L
+                    pendingBrowserUrlAfterPip = null
+                    pendingExpandLocalPipToPlayer = false
+                    val nowUp = android.os.SystemClock.uptimeMillis()
+                    val exitingPipNow = (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode) ||
+                        (nowUp - switchingFromPipAtMs) < 1_500L ||
+                        (nowUp - lastPipExitAtMs) < 700L
+                    cancelPendingPipOrientRuns()
+                    state.autoLandscape = PlayerPrefs.autoLandscape(this)
+                    state.pipMode = false
+                    state.pipEntering = false
+                    state.inlinePipExpandSettling = exitingPipNow
+                    if (rFull && rPrefLand != null) {
+                        val wantLandNow = state.autoLandscape && rPrefLand
+                        val targetOrient = if (wantLandNow) {
+                            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        } else {
+                            android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        }
+                        if (exitingPipNow) {
+                            // Switching from another video in PiP: wait for EXIT_PIP to settle before rotating
+                            // -> 100% eliminates the 6-second half-screen sideways deadlock & floating box glitch!
+                            waitForPipExitSettledThenRotate(targetOrient, minWaitMs = 520L)
+                        } else {
+                            val curIsLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                            if (wantLandNow && !curIsLand) {
+                                // Fresh launch from Hub: let the 120ms OLED fade cover the Hub BEFORE rotating to landscape
+                                val launchRun = Runnable {
+                                    pendingLaunchOrientRun = null
+                                    if (!isFinishing && !isDestroyed && !isInPictureInPictureMode && state.inlinePlayer) {
+                                        requestedOrientation = targetOrient
+                                    }
+                                }
+                                pendingLaunchOrientRun = launchRun
+                                window?.decorView?.postDelayed(launchRun, 115L)
+                            } else {
+                                requestedOrientation = targetOrient
+                            }
+                        }
+                    }
+                    val curIsLandResume = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                    val wantLandResume = rFull && rPrefLand != null && state.autoLandscape && rPrefLand
+                    window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+                    applyPlayerOpenTransition(orientChanges = wantLandResume != curIsLandResume)
+                    state.openAndResumeVideoInBrowser(
+                        videoPageUrl = rUrl,
+                        startMs = rPos,
+                        desktopMode = rDesk,
+                        playbackRate = rSpeed,
+                        autoFullscreen = rFull,
+                        returnToHub = rHub,
+                        preferLandscape = rPrefLand
+                    )
+                }
             }
         }
     }
@@ -558,8 +969,9 @@ class MainActivity : ComponentActivity() {
         PipSupport.applyMeta(builder, current?.title, current?.url?.let { hostOf(it) })
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val isPortNow = resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE
             builder.setAutoEnterEnabled(!suppressPip && !LocalVideoPip.expandingToFull && current != null && autoPipReady(current))
-            builder.setSeamlessResizeEnabled(state.inlinePlayer)
+            builder.setSeamlessResizeEnabled(state.inlinePlayer && isPortNow)
         }
         return builder.build()
     }
@@ -636,15 +1048,37 @@ class MainActivity : ComponentActivity() {
         if (inline) { if (current == null) return false }
         else if (current?.videoPlaying != true) return false
         if (isInPictureInPictureMode) return true
+        suppressPip = false
         state.allowMediaResume()
         aurexWeb()?.armBackgroundTransition(5_200L, forcePlaying = true)
-        if (!inline) state.pipCommand("armTransition(5200);p.enter&&p.enter(true);p.resume&&p.resume()")
-        // Controls fade out first so the system animates a clean, video-only frame into the window.
+        if (inline) state.pipCommand("armTransition(5200)")
+        else state.pipCommand("armTransition(5200);p.enter&&p.enter(true);p.resume&&p.resume()")
+        // Hide controls immediately so Compose renders a pure video frame BEFORE entering PiP!
         state.pipEntering = true
-        val ok = runCatching { enterPictureInPictureMode(buildPipParams(freshHint = true)) }.getOrDefault(false)
+        if (inline) {
+            val isPhoneLandscape = resources.configuration.smallestScreenWidthDp < 600 &&
+                resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            pipEnterRequestedAtMs = android.os.SystemClock.uptimeMillis()
+            if (isPhoneLandscape) {
+                // Pre-align to Portrait BEFORE enterPictureInPictureMode() -> 0° delta with Portrait Hub/Launcher!
+                // Eliminates 45° diagonal tilt, sideways Aurex Player flash, and off-screen PiP drops on HyperOS!
+                pendingEnterPipAfterPortrait = true
+                requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                val failRun = Runnable {
+                    if (pendingEnterPipAfterPortrait) dispatchPreparedInlinePipNow()
+                }
+                pendingEnterPipFailsafeRun = failRun
+                window?.decorView?.postDelayed(failRun, 340L)
+            } else {
+                window?.decorView?.post { dispatchPreparedInlinePipNow() }
+            }
+            return true
+        }
+        val params = buildPipParams(freshHint = true)
+        val ok = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
         if (ok) pipEnterRequestedAtMs = android.os.SystemClock.uptimeMillis()
         else state.pipEntering = false
-        if (!ok && !inline) state.pipCommand("exit()")
+        if (!ok) state.pipCommand("exit()")
         return ok
     }
 
@@ -802,6 +1236,17 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun absorbOnlinePipToMediaHub(): Boolean {
+            val act = live ?: return false
+            return if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                act.handoffOnlinePipToMediaHub()
+            } else {
+                var ok = false
+                act.runOnUiThread { ok = act.handoffOnlinePipToMediaHub() }
+                ok
+            }
+        }
+
         fun absorbLocalPipToMediaHub(): Boolean {
             val act = live ?: return false
             return if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
@@ -816,6 +1261,57 @@ class MainActivity : ComponentActivity() {
         const val AUTO_PIP_STABLE_MS = 600L
         /** String extra of a notification tap: "downloads" (download card) or "media" (player card). */
         const val EXTRA_OPEN = "aurex_open"
+        const val EXTRA_RESUME_VIDEO_URL = "aurex_resume_video_url"
+        const val EXTRA_RESUME_VIDEO_MS = "aurex_resume_video_ms"
+        const val EXTRA_RESUME_VIDEO_DESKTOP = "aurex_resume_video_desktop"
+        const val EXTRA_RESUME_VIDEO_SPEED = "aurex_resume_video_speed"
+        const val EXTRA_RESUME_VIDEO_FULLSCREEN = "aurex_resume_video_fullscreen"
+        const val EXTRA_RESUME_RETURN_TO_HUB = "aurex_resume_return_hub"
+        const val EXTRA_RESUME_PREFER_LANDSCAPE = "aurex_resume_prefer_landscape"
+        const val EXTRA_PLAYER_TRANSITION = "aurex_player_transition"
+
+        /**
+         * Synchronously prepares MainActivity when switching from one video in System PiP to a DIFFERENT video:
+         * pauses & veils the old PiP video immediately so it never flashes during EXIT_PIP, and arms safe post-exit rotation.
+         */
+        fun prepareSwitchFromPip(wantLand: Boolean): Boolean {
+            val act = live ?: return false
+            if (Build.VERSION.SDK_INT < 26 || !act.isInPictureInPictureMode) return false
+            if (!act::state.isInitialized) return false
+            val prep = {
+                act.switchingFromPipAtMs = android.os.SystemClock.uptimeMillis()
+                act.cancelPendingPipOrientRuns()
+                act.state.pauseCurrentForPipSwitch()
+                val targetOrient = if (wantLand && PlayerPrefs.autoLandscape(act)) {
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+                act.requestedOrientation = targetOrient
+            }
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) prep()
+            else act.runOnUiThread(prep)
+            return true
+        }
+
+        /** Smoothly expands an already-floating System PiP using Android's native Shell PiP-expand transition. */
+        fun expandSystemPipIfHosting(ctx: android.content.Context, url: String): Boolean {
+            val act = live ?: return false
+            if (Build.VERSION.SDK_INT < 26 || !act.isInPictureInPictureMode) return false
+            if (!act::state.isInitialized) return false
+            val cur = act.state.tabs.getOrNull(act.state.current) ?: return false
+            if (!act.state.sameVideoOrPage(cur.url, url)) return false
+            val i = Intent(ctx, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+            }
+            runCatching { ctx.startActivity(i) }
+            return true
+        }
+
         const val ACTION_PIP_PLAY_PAUSE = "com.aurex.browser.BROWSER_PIP_PLAY_PAUSE"
         const val ACTION_PIP_AUDIO      = "com.aurex.browser.BROWSER_PIP_AUDIO"
         const val ACTION_PIP_CLOSE      = "com.aurex.browser.BROWSER_PIP_CLOSE"
@@ -862,8 +1358,12 @@ class MainActivity : ComponentActivity() {
                 runCatching { moveTaskToBack(true) }
                 return
             }
+            cancelPendingPipOrientRuns()
             state.pipMode = true
             state.pipEntering = false
+            state.inlinePipExpandSettling = false
+            // Wait 320ms for PiP shrink to settle, then pre-arm desired fullscreen orientation for direct PiP -> Landscape!
+            window?.decorView?.postDelayed(pipPrearmOrientRun, 320L)
             if (hasLocalPipVideo) {
                 // LocalVideoPip owns System PiP: keep browser tabs cool without injecting WebView PiP CSS!
                 returningToBrowserFromPip = false
@@ -907,6 +1407,9 @@ class MainActivity : ComponentActivity() {
                 }, delayMs)
             }
         } else {
+            lastPipExitAtMs = android.os.SystemClock.uptimeMillis()
+            val hadFreshSwitch = (lastPipExitAtMs - switchingFromPipAtMs) < 1_500L
+            cancelPendingPipOrientRuns()
             state.pipMode = false
             state.pipEntering = false
             if (dismissingPipForTakeover) {
@@ -987,22 +1490,56 @@ class MainActivity : ComponentActivity() {
 
             val closedWithX = lifecycle.currentState == Lifecycle.State.CREATED
             if (closedWithX) {
+                pendingBrowserUrlAfterPip = null
+                returningToBrowserFromPip = false
                 if (LocalVideoPip.active) LocalVideoPip.close()
                 stopForPipClose()
+                return
             }
-            if (state.inlinePlayer && !closedWithX) {
-                if (wasPlaying) {
-                    aurexWeb()?.prepareForPip()
-                    state.pipCommand("resume()")
-                    window?.decorView?.postDelayed({
-                        if (!isInPictureInPictureMode && state.inlinePlayer) state.pipCommand("resume()")
-                    }, 300L)
+            val recentBrowserReturn = returningToBrowserFromPip ||
+                (android.os.SystemClock.uptimeMillis() - returningToBrowserAtMs) < 900L
+            if (recentBrowserReturn) {
+                returningToBrowserFromPip = false
+                val extU = pendingBrowserUrlAfterPip
+                pendingBrowserUrlAfterPip = null
+                // User tapped Aurex Browser icon (or web link) while System PiP was floating:
+                // convert cleanly into Internal Mini-PiP over their Browser tab (or end PiP if same website is open)!
+                state.absorbOnlinePipIntoBrowser(openedExternalUrl = extU)
+                return
+            }
+            if (state.inlinePlayer) {
+                state.autoLandscape = PlayerPrefs.autoLandscape(this)
+                val targetOrient = desiredInlineFullscreenOrient()
+                val wantLand = targetOrient == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                val dv = window?.decorView
+                val dm = resources.displayMetrics
+                val minDim = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(320)
+                val maxDim = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(480)
+                val alreadyFull = dv != null && minOf(dv.width, dv.height) >= (minDim * 0.88f).toInt() && maxOf(dv.width, dv.height) >= (maxDim * 0.78f).toInt()
+                val alreadyCorrectOrient = alreadyFull && ((dv.width > dv.height) == wantLand)
+                if (!hadFreshSwitch && alreadyCorrectOrient) {
+                    // Real fullscreen bounds ALREADY match target orientation (direct PiP -> Landscape succeeded)!
+                    state.inlinePipExpandSettling = false
+                    if (requestedOrientation != targetOrient) requestedOrientation = targetOrient
+                    aurexWeb()?.reattachVideoSurface(forceVisibilityBounce = true)
+                } else {
+                    // Never trust a 16:9 PiP window's stale newConfig.orientation! Verify actual post-EXIT_PIP bounds!
+                    state.inlinePipExpandSettling = true
+                    waitForPipExitSettledThenRotate(targetOrient, minWaitMs = 520L)
+                }
+                if (!hadFreshSwitch) {
+                    state.pipCommand("revive(false)")
+                    if (wasPlaying) state.pipCommand("resume()")
                 }
                 return
             }
+            // Normal browser video (or promoted Mini-PiP expanded via System PiP Expand): play inside its webpage player!
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            state.promotedFromMiniPip = false
+            state.browserReturnTabId = -1
             state.inlinePlayer = false
             state.pipCommand("exit()")
-            if (!closedWithX && wasPlaying) {
+            if (wasPlaying) {
                 window?.decorView?.postDelayed({
                     if (!isInPictureInPictureMode && !state.inlinePlayer) state.pipCommand("resume()")
                 }, 320L)
@@ -1057,7 +1594,13 @@ class MainActivity : ComponentActivity() {
                 state.playerHandoffBlackout = false
             }
             // Immediately convert any active External System PiP of Aurex Player into Internal In-App PiP!
-            if (!PlayerActivity.absorbToInternalPip()) MediaHubActivity.absorbLocalPipToBrowser()
+            if (!PlayerActivity.absorbToInternalPip()) {
+                MediaHubActivity.absorbLocalPipToBrowser()
+                MediaHubActivity.absorbOnlinePipToBrowser()
+            }
+            if (::state.isInitialized && OnlineVideoPip.active && !OnlineVideoPip.expandingToFull && !state.inlinePlayer) {
+                OnlineVideoPip.handoffToBrowser(state)
+            }
         }
         if (::state.isInitialized) state.pipEntering = false
         if (audioMode && ::state.isInitialized) {
@@ -1068,10 +1611,18 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (::state.isInitialized) {
+            SystemNavBarHelper.apply(this, state.effectiveDarkTheme(), hideGesturePill = true, updateWindowBg = false)
             BrowserState.markLive(state)
             state.pipMode = isInPictureInPictureMode
             state.onAppForegrounded()
             PlayerSync.onHostResumed()
+            if (state.inlinePlayer && !isInPictureInPictureMode) {
+                aurexWeb()?.let { w ->
+                    w.visibility = android.view.View.VISIBLE
+                    w.reattachVideoSurface()
+                }
+                state.pipCommand("revive(false)")
+            }
             PerfTier.refreshSystemMotion(this)
             Haptics.refreshSystemSetting(this)
             // Defer non-visual housekeeping off Frame 0 so app-switch & PiP transitions stay locked at 120 FPS!
@@ -1083,6 +1634,13 @@ class MainActivity : ComponentActivity() {
                     state.pruneUnusedSitePermissions()
                 }
             }, 650L)
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::state.isInitialized && (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode)) {
+            SystemNavBarHelper.apply(this, state.effectiveDarkTheme(), hideGesturePill = true, updateWindowBg = false)
         }
     }
 
@@ -1167,7 +1725,7 @@ class MainActivity : ComponentActivity() {
         // webpages never burn CPU/battery or heat the phone while minimized or screen-off.
         if (::state.isInitialized) {
             val inPip = Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode
-            val keepBgMedia = inPip || audioMode || (state.backgroundPlay && state.tabs.any { it.videoPlaying || it.audioPlaying || (it.web as? AurexWebView)?.backgroundMediaActive == true })
+            val keepBgMedia = inPip || audioMode || OnlineVideoPip.active || (state.backgroundPlay && state.tabs.any { it.videoPlaying || it.audioPlaying || (it.web as? AurexWebView)?.backgroundMediaActive == true })
             state.onAppBackgrounded(keepMedia = keepBgMedia)
         }
     }

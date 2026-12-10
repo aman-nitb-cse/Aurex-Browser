@@ -17,7 +17,6 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,6 +24,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -33,12 +33,10 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
@@ -48,6 +46,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -71,6 +71,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -87,6 +88,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -94,6 +96,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -114,6 +118,8 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalDensity
@@ -130,6 +136,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import java.text.DateFormat
@@ -158,6 +165,17 @@ class MediaHubActivity : ComponentActivity() {
                 act.runOnUiThread {
                     if (!act.isDestroyed && act.vaultUnlocked) act.setVaultUnlockedState(false)
                 }
+            }
+        }
+
+        fun absorbOnlinePipToBrowser(): Boolean {
+            val act = live ?: return false
+            return if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                act.handoffOnlinePipToBrowser()
+            } else {
+                var ok = false
+                act.runOnUiThread { ok = act.handoffOnlinePipToBrowser() }
+                ok
             }
         }
 
@@ -218,43 +236,53 @@ class MediaHubActivity : ComponentActivity() {
     private var pipEnterRequestedAtMs = 0L
     private var lastPipKey = ""
 
+    private fun hasActiveLocalVideoPip(): Boolean =
+        LocalVideoPip.active && !LocalVideoPip.audioOnly && !LocalVideoPip.expandingToFull
+
+    private fun hasActiveOnlineVideoPip(): Boolean =
+        OnlineVideoPip.active && !OnlineVideoPip.audioOnly && !OnlineVideoPip.expandingToFull
+
     private val pendingPipCloseRun = Runnable {
         if (!isDestroyed && !isFinishing &&
             (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode) &&
             !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
-            LocalVideoPip.active && !LocalVideoPip.audioOnly && !audioModeFromPip && !dismissingPipForTakeover
+            !audioModeFromPip && !dismissingPipForTakeover
         ) {
-            LocalVideoPip.close()
+            if (LocalVideoPip.active && !LocalVideoPip.audioOnly) LocalVideoPip.close()
+            else if (OnlineVideoPip.active && !OnlineVideoPip.audioOnly) OnlineVideoPip.close()
         }
     }
 
     private val pipReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode) return
-            if (!LocalVideoPip.active || LocalVideoPip.audioOnly) return
+            val isLocalPip = LocalVideoPip.active && !LocalVideoPip.audioOnly
+            val isOnlinePip = !isLocalPip && OnlineVideoPip.active && !OnlineVideoPip.audioOnly
+            if (!isLocalPip && !isOnlinePip) return
             when (intent?.action) {
                 MainActivity.ACTION_PIP_PLAY_PAUSE -> {
                     if (!PipSupport.acceptTap(MainActivity.ACTION_PIP_PLAY_PAUSE)) return
                     Haptics.fireDetached(Hx.TAP)
-                    LocalVideoPip.togglePlay()
+                    if (isLocalPip) LocalVideoPip.togglePlay() else OnlineVideoPip.togglePlay()
                     updatePipParams(force = true)
                 }
                 MainActivity.ACTION_PIP_AUDIO -> {
                     if (!PipSupport.acceptTap(MainActivity.ACTION_PIP_AUDIO)) return
                     Haptics.fireDetached(Hx.TAP)
-                    LocalVideoPip.enterAudioOnly()
+                    if (isLocalPip) LocalVideoPip.enterAudioOnly() else OnlineVideoPip.enterAudioOnly()
                     audioModeFromPip = true
                     moveTaskToBack(true)
                 }
                 MainActivity.ACTION_PIP_NEXT -> {
                     if (!PipSupport.acceptTap(MainActivity.ACTION_PIP_NEXT)) return
-                    if (!LocalVideoPip.hasNext) return
+                    val canNext = if (isLocalPip) LocalVideoPip.hasNext else OnlineVideoPip.hasNext
+                    if (!canNext) return
                     Haptics.fireDetached(Hx.TAP)
-                    LocalVideoPip.playNext()
+                    if (isLocalPip) LocalVideoPip.playNext() else OnlineVideoPip.playNext()
                     updatePipParams(force = true)
                 }
                 MainActivity.ACTION_PIP_CLOSE -> {
-                    LocalVideoPip.close()
+                    if (isLocalPip) LocalVideoPip.close() else OnlineVideoPip.close()
                     moveTaskToBack(true)
                 }
             }
@@ -262,17 +290,25 @@ class MediaHubActivity : ComponentActivity() {
     }
 
     private fun canAutoPipLocalVideo(): Boolean =
-        autoPipEnabled && !suppressPip && !LocalVideoPip.expandingToFull &&
-            LocalVideoPip.active && !LocalVideoPip.audioOnly && LocalVideoPip.isPlaying
+        autoPipEnabled && !suppressPip && (
+            (hasActiveLocalVideoPip() && LocalVideoPip.isPlaying) ||
+            (hasActiveOnlineVideoPip() && OnlineVideoPip.isPlaying)
+        )
 
     private fun buildPipParams(): PictureInPictureParams {
-        val ar = LocalVideoPip.aspectRatio.coerceIn(0.45f, 2.35f)
+        val useOnline = !hasActiveLocalVideoPip() && hasActiveOnlineVideoPip()
+        val ar = (if (useOnline) OnlineVideoPip.aspectRatio else LocalVideoPip.aspectRatio).coerceIn(0.45f, 2.35f)
         val wHint = (ar * 1000f).toInt().coerceAtLeast(450)
+        val playingNow = if (useOnline) OnlineVideoPip.isPlaying else LocalVideoPip.isPlaying
+        val nextNow = if (useOnline) OnlineVideoPip.hasNext else LocalVideoPip.hasNext
+        val srcRect = if (useOnline) OnlineVideoPip.savedScreenRect else LocalVideoPip.savedScreenRect
+        val metaTitle = if (useOnline) OnlineVideoPip.title else LocalVideoPip.title
+        val metaSub = if (useOnline) OnlineVideoPip.hostLabel.ifBlank { "Aurex Player" } else "Aurex Player"
         val b = PictureInPictureParams.Builder()
             .setAspectRatio(PipSupport.aspect(wHint, 1000))
-            .setActions(PipSupport.buildActions(this, LocalVideoPip.isPlaying, false, LocalVideoPip.hasNext))
-        LocalVideoPip.savedScreenRect?.takeIf { it.width() > 40 && it.height() > 40 }?.let { b.setSourceRectHint(it) }
-        PipSupport.applyMeta(b, LocalVideoPip.title, "Aurex Player")
+            .setActions(PipSupport.buildActions(this, playingNow, false, nextNow))
+        srcRect?.takeIf { it.width() > 40 && it.height() > 40 }?.let { b.setSourceRectHint(it) }
+        PipSupport.applyMeta(b, metaTitle, metaSub)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             b.setAutoEnterEnabled(canAutoPipLocalVideo())
             b.setSeamlessResizeEnabled(true)
@@ -283,7 +319,8 @@ class MediaHubActivity : ComponentActivity() {
     private fun updatePipParams(force: Boolean = false) {
         if (Build.VERSION.SDK_INT < 26 || isDestroyed) return
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
-        val key = "${LocalVideoPip.active}|${LocalVideoPip.audioOnly}|${LocalVideoPip.isPlaying}|${LocalVideoPip.hasNext}|${canAutoPipLocalVideo()}|${LocalVideoPip.rectVersion}"
+        val key = "${LocalVideoPip.active}|${LocalVideoPip.audioOnly}|${LocalVideoPip.isPlaying}|${LocalVideoPip.hasNext}|${LocalVideoPip.rectVersion}|" +
+            "${OnlineVideoPip.active}|${OnlineVideoPip.audioOnly}|${OnlineVideoPip.isPlaying}|${OnlineVideoPip.hasNext}|${OnlineVideoPip.rectVersion}|${canAutoPipLocalVideo()}"
         if (!force && key == lastPipKey) return
         lastPipKey = key
         runCatching { setPictureInPictureParams(buildPipParams()) }
@@ -299,6 +336,15 @@ class MediaHubActivity : ComponentActivity() {
                 updatePipParams(force = true)
             }
         }, 1_400L)
+    }
+
+    internal fun handoffOnlinePipToBrowser(): Boolean {
+        if (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode) return false
+        if (!OnlineVideoPip.active || OnlineVideoPip.audioOnly) return false
+        dismissingPipForTakeover = true
+        pipModeState = false
+        runCatching { moveTaskToBack(true) }
+        return true
     }
 
     internal fun handoffLocalPipToBrowser(): Boolean {
@@ -321,8 +367,8 @@ class MediaHubActivity : ComponentActivity() {
 
     internal fun dismissOrphanPip() {
         if (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode) {
-            val hasLocal = LocalVideoPip.active && !LocalVideoPip.audioOnly && !LocalVideoPip.expandingToFull
-            if (!hasLocal) {
+            val hasAny = hasActiveLocalVideoPip() || hasActiveOnlineVideoPip()
+            if (!hasAny) {
                 dismissingPipForTakeover = true
                 pipModeState = false
                 runCatching { moveTaskToBack(true) }
@@ -359,10 +405,26 @@ class MediaHubActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (!PerfTier.low && Build.VERSION.SDK_INT >= 34) {
+            runCatching {
+                overrideActivityTransition(
+                    OVERRIDE_TRANSITION_OPEN,
+                    R.anim.aurex_player_land_close_enter,
+                    R.anim.aurex_player_land_close_exit,
+                    android.graphics.Color.BLACK
+                )
+            }
+            window?.decorView?.postDelayed({
+                if (!isDestroyed && Build.VERSION.SDK_INT >= 34) {
+                    runCatching { clearOverrideActivityTransition(OVERRIDE_TRANSITION_OPEN) }
+                }
+            }, 300L)
+        }
         if (Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode) {
             // User explicitly tapped Aurex Player launcher icon -> stay inside Aurex Player Hub with In-App PiP!
             returningToHubFromPip = true
-            LocalVideoPip.markSilentReuse()
+            if (LocalVideoPip.active) LocalVideoPip.markSilentReuse()
+            if (OnlineVideoPip.active) OnlineVideoPip.markSilentReuse()
         }
     }
 
@@ -445,7 +507,8 @@ class MediaHubActivity : ComponentActivity() {
         pipEnterRequestedAtMs = 0L
         pipModeState = isInPictureInPictureMode
         if (isInPictureInPictureMode) {
-            if (!LocalVideoPip.active || LocalVideoPip.audioOnly || LocalVideoPip.expandingToFull) {
+            val anyLivePip = hasActiveLocalVideoPip() || hasActiveOnlineVideoPip()
+            if (!anyLivePip) {
                 dismissingPipForTakeover = true
                 pipModeState = false
                 runCatching { moveTaskToBack(true) }
@@ -469,14 +532,21 @@ class MediaHubActivity : ComponentActivity() {
             }
             if (returningToHubFromPip) {
                 returningToHubFromPip = false
-                LocalVideoPip.markSilentReuse()
+                if (LocalVideoPip.active) LocalVideoPip.markSilentReuse()
+                if (OnlineVideoPip.active) OnlineVideoPip.markSilentReuse()
                 updatePipParams(force = true)
                 return
             }
             if (LocalVideoPip.active && !LocalVideoPip.audioOnly) {
                 if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                    // User expanded System PiP -> open fullscreen Aurex Video Player!
                     LocalVideoPip.openFullPlayer(this, seamlessCut = true)
+                } else {
+                    window?.decorView?.removeCallbacks(pendingPipCloseRun)
+                    window?.decorView?.postDelayed(pendingPipCloseRun, 340L)
+                }
+            } else if (OnlineVideoPip.active && !OnlineVideoPip.audioOnly) {
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    OnlineVideoPip.openFullPlayer(this, seamlessCut = true)
                 } else {
                     window?.decorView?.removeCallbacks(pendingPipCloseRun)
                     window?.decorView?.postDelayed(pendingPipCloseRun, 340L)
@@ -519,17 +589,9 @@ class MediaHubActivity : ComponentActivity() {
         }
     }
 
-    private fun applyVaultSecureFlag(secure: Boolean) {
-        if (secure) {
-            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-        } else {
-            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-        }
-    }
-
     private fun setVaultUnlockedState(open: Boolean) {
         vaultUnlocked = open
-        applyVaultSecureFlag(open)
+        window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         if (!open) VideoVault.clearThumbCache()
     }
 
@@ -613,6 +675,9 @@ class MediaHubActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (resources.configuration.smallestScreenWidthDp < 600) {
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
         live = this
         PerfTier.init(applicationContext)
         Haptics.init(applicationContext)
@@ -629,17 +694,24 @@ class MediaHubActivity : ComponentActivity() {
         androidx.core.content.ContextCompat.registerReceiver(
             this, pipReceiver, pipFilter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED
         )
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.auto(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT
-            ),
-            navigationBarStyle = SystemBarStyle.auto(
-                android.graphics.Color.TRANSPARENT,
-                android.graphics.Color.TRANSPARENT
-            )
-        )
-        setContent {
+        val hubInitDark = when (themeModeState) {
+            ThemeModes.LIGHT -> false
+            ThemeModes.DARK -> true
+            else -> (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        }
+        val hubBarStyle = if (hubInitDark) {
+            SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        }
+        enableEdgeToEdge(statusBarStyle = hubBarStyle, navigationBarStyle = hubBarStyle)
+        SystemNavBarHelper.apply(this, hubInitDark, hideGesturePill = true)
+        val scrollBridge = ViewerScrollBridge()
+        val hubComposeView = androidx.compose.ui.platform.ComposeView(this)
+        hubComposeView.setViewCompositionStrategy(androidx.compose.ui.platform.ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+        hubComposeView.setContent {
+                androidx.compose.runtime.CompositionLocalProvider(LocalViewerScrollBridge provides scrollBridge) {
             AurexTheme(
                 accent = Color(0xFF0A84FF),
                 glass = glassState,
@@ -654,7 +726,12 @@ class MediaHubActivity : ComponentActivity() {
                     LocalVideoPip.audioOnly,
                     LocalVideoPip.isPlaying,
                     LocalVideoPip.hasNext,
-                    LocalVideoPip.rectVersion
+                    LocalVideoPip.rectVersion,
+                    OnlineVideoPip.active,
+                    OnlineVideoPip.audioOnly,
+                    OnlineVideoPip.isPlaying,
+                    OnlineVideoPip.hasNext,
+                    OnlineVideoPip.rectVersion
                 ) {
                     updatePipParams()
                 }
@@ -673,6 +750,37 @@ class MediaHubActivity : ComponentActivity() {
                                     if (tv.tag !== pipExo) {
                                         tv.tag = pipExo
                                         runCatching { pipExo.setVideoTextureView(tv) }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                } else if (pipModeState && OnlineVideoPip.active && !OnlineVideoPip.audioOnly) {
+                    val pipWeb = OnlineVideoPip.webView
+                    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                        if (pipWeb != null) {
+                            AndroidView(
+                                factory = { c ->
+                                    android.widget.FrameLayout(c).apply {
+                                        setBackgroundColor(android.graphics.Color.BLACK)
+                                    }
+                                },
+                                update = { fl ->
+                                    if (fl.getChildAt(0) !== pipWeb) {
+                                        fl.removeAllViews()
+                                        (pipWeb.parent as? android.view.ViewGroup)?.removeView(pipWeb)
+                                        fl.addView(pipWeb, android.view.ViewGroup.LayoutParams(-1, -1))
+                                        runCatching {
+                                            pipWeb.backgroundMediaActive = true
+                                            pipWeb.onResume()
+                                            pipWeb.resumeTimers()
+                                            pipWeb.ensureSeamlessPlayAfterAttach(wasPlaying = OnlineVideoPip.wantPlaying || OnlineVideoPip.isPlaying)
+                                            pipWeb.evaluateJavascript(
+                                                "(function(){try{var p=window.__lqPip;if(p){p.enter&&p.enter(true);p.revive&&p.revive(false);}}catch(e){}})()",
+                                                null
+                                            )
+                                        }
                                     }
                                 },
                                 modifier = Modifier.fillMaxSize()
@@ -732,15 +840,18 @@ class MediaHubActivity : ComponentActivity() {
                 }
             }
         }
+            }
+        setContentView(ViewerScrollCaptureHost(this, scrollBridge, hubComposeView))
     }
 
     override fun finish() {
-        super.finish()
         if (android.os.Build.VERSION.SDK_INT >= 34) {
-            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit)
-        } else {
+            runCatching { overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit) }
+        }
+        super.finish()
+        if (android.os.Build.VERSION.SDK_INT < 34) {
             @Suppress("DEPRECATION")
-            overridePendingTransition(R.anim.aurex_fast_enter, R.anim.aurex_fast_exit)
+            runCatching { overridePendingTransition(R.anim.aurex_fast_enter, R.anim.aurex_fast_exit) }
         }
     }
 
@@ -756,6 +867,17 @@ class MediaHubActivity : ComponentActivity() {
         if (live === this) live = null
         window?.decorView?.removeCallbacks(pendingPipCloseRun)
         runCatching { unregisterReceiver(pipReceiver) }
+        if (OnlineVideoPip.active && !OnlineVideoPip.expandingToFull) {
+            if (isFinishing) {
+                if (!BrowserState.handoffOnlinePipIfLive()) {
+                    OnlineVideoPip.close(pauseVideo = true, dismissCard = true)
+                }
+            } else {
+                OnlineVideoPip.webView?.let { w ->
+                    runCatching { (w.parent as? android.view.ViewGroup)?.removeView(w) }
+                }
+            }
+        }
         VideoVault.clearShareCache(this)
         super.onDestroy()
     }
@@ -776,11 +898,15 @@ class MediaHubActivity : ComponentActivity() {
         playingFromVault = false
         sharingFromVault = false
         pipModeState = Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode
-        val absorbed = PlayerActivity.absorbToInternalPip() || MainActivity.absorbLocalPipToMediaHub()
-        if (!absorbed && LocalVideoPip.active && !LocalVideoPip.audioOnly) {
-            LocalVideoPip.markSilentReuse()
+        val absorbed = PlayerActivity.absorbToInternalPip() ||
+            MainActivity.absorbLocalPipToMediaHub() ||
+            MainActivity.absorbOnlinePipToMediaHub()
+        if (!absorbed) {
+            if (LocalVideoPip.active && !LocalVideoPip.audioOnly) LocalVideoPip.markSilentReuse()
+            if (OnlineVideoPip.active && !OnlineVideoPip.audioOnly) OnlineVideoPip.markSilentReuse()
         }
         syncPrefs()
+        syncHubNavBar()
         updatePipParams(force = true)
         PerfTier.refreshSystemMotion(this)
         Haptics.refreshSystemSetting(this)
@@ -793,11 +919,27 @@ class MediaHubActivity : ComponentActivity() {
                 return
             }
         }
-        // Defer MediaStore rescan off the first resume frames (skip while viewing Private Vault for 0ms return!).
+        // Keep process-wide cache silently synced in background (zero Frame-0 jump or sudden video pop-in!).
         if (!vaultUnlocked) {
-            window?.decorView?.postDelayed({
-                if (!isFinishing && !isDestroyed && !vaultUnlocked) scanTick++
-            }, 220L)
+            MediaHubStore.startLiveSync(this)
+            MediaHubStore.requestBackgroundSync(this, force = false)
+        }
+    }
+
+    private fun syncHubNavBar() {
+        val isDark = when (themeModeState) {
+            ThemeModes.LIGHT -> false
+            ThemeModes.DARK -> true
+            else -> (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        }
+        SystemNavBarHelper.apply(this, isDark, hideGesturePill = true, updateWindowBg = false)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && (Build.VERSION.SDK_INT < 26 || !isInPictureInPictureMode)) {
+            syncHubNavBar()
         }
     }
 }
@@ -834,6 +976,9 @@ private fun MediaHubScreen(
     var activeTab by remember { mutableStateOf(MediaHubTab.VIDEOS) }
     var videoSubMode by remember { mutableIntStateOf(0) } // 0 = Folders, 1 = All videos, 2 = Playlists
     var audioSubMode by remember { mutableIntStateOf(0) } // 0 = Folders, 1 = Songs, 2 = Playlists
+    var openContinueWatching by remember { mutableStateOf(false) }
+    var cwFilter by remember { mutableIntStateOf(0) } // 0 = All, 1 = Online, 2 = Local
+    var actionEntryFromCw by remember { mutableStateOf(false) }
     var openVideoFolderKey by remember { mutableStateOf<String?>(null) }
     var openVideoPlaylistId by remember { mutableStateOf<String?>(null) }
     var openAudioFolderKey by remember { mutableStateOf<String?>(null) }
@@ -845,14 +990,16 @@ private fun MediaHubScreen(
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
-    var videos by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
-    var audios by remember { mutableStateOf<List<MediaEntry>>(emptyList()) }
-    var scanning by remember { mutableStateOf(true) }
+    val videos = MediaHubStore.cachedVideos
+    val audios = MediaHubStore.cachedAudios
+    var scanning by remember { mutableStateOf(!MediaHubStore.hasCachedScan) }
 
     var favUris by remember { mutableStateOf(MediaHubStore.favoriteUris(ctx)) }
     var videoPlaylists by remember { mutableStateOf(MediaHubStore.playlists(ctx, isVideo = true)) }
     var audioPlaylists by remember { mutableStateOf(MediaHubStore.playlists(ctx, isVideo = false)) }
     var recentUris by remember { mutableStateOf(MediaHubStore.recentUris(ctx)) }
+    var recentTsMap by remember { mutableStateOf(MediaHubStore.recentTimestamps(ctx)) }
+    var onlineWatchList by remember { mutableStateOf(MediaHubStore.cachedOnlineWatch.ifEmpty { MediaHubStore.onlineWatchHistory(ctx) }) }
     var progressTick by remember { mutableIntStateOf(0) }
 
     // Multi-selection state (Hold-to-Select + drag scroll up/down via DragSelect!)
@@ -876,13 +1023,15 @@ private fun MediaHubScreen(
 
     val hasVideoPerm = remember(permTick) { MediaHubStore.hasVideoPermission(ctx) }
     val hasAudioPerm = remember(permTick) { MediaHubStore.hasAudioPermission(ctx) }
-    val hasInstantDelete = remember(permTick) { MediaHubStore.hasInstantDeleteAccess() }
 
     // Clear selection whenever user switches tabs, sub-views, or folders
-    LaunchedEffect(activeTab, vaultUnlocked, videoSubMode, audioSubMode, openVideoFolderKey, openVideoPlaylistId, openAudioFolderKey, openAudioPlaylistId) {
+    LaunchedEffect(activeTab, vaultUnlocked, openContinueWatching, cwFilter, videoSubMode, audioSubMode, openVideoFolderKey, openVideoPlaylistId, openAudioFolderKey, openAudioPlaylistId) {
         selectedIds = emptySet()
         if (activeTab != MediaHubTab.VIDEOS && vaultUnlocked) {
             onSetVaultUnlocked(false)
+        }
+        if (activeTab != MediaHubTab.VIDEOS && openContinueWatching) {
+            openContinueWatching = false
         }
     }
 
@@ -921,19 +1070,56 @@ private fun MediaHubScreen(
     }
 
     LaunchedEffect(scanTick) {
-        scanning = true
-        val res = MediaHubStore.scan(ctx)
-        videos = res.videos
-        audios = res.audios
+        if (!MediaHubStore.hasCachedScan) scanning = true
+        if (!MediaHubStore.hasCachedScan || scanTick > 0) {
+            MediaHubStore.scan(ctx)
+        } else {
+            MediaHubStore.startLiveSync(ctx)
+        }
         favUris = MediaHubStore.favoriteUris(ctx)
         videoPlaylists = MediaHubStore.playlists(ctx, isVideo = true)
         audioPlaylists = MediaHubStore.playlists(ctx, isVideo = false)
         recentUris = MediaHubStore.recentUris(ctx)
+        recentTsMap = MediaHubStore.recentTimestamps(ctx)
+        onlineWatchList = MediaHubStore.onlineWatchHistory(ctx)
         progressTick++
         scanning = false
     }
+    LaunchedEffect(MediaHubStore.hasCachedScan) {
+        if (MediaHubStore.hasCachedScan) scanning = false
+    }
     LaunchedEffect(MediaHubStore.favoritesVersion) {
         favUris = MediaHubStore.favoriteUris(ctx)
+    }
+    LaunchedEffect(MediaHubStore.recentVersion) {
+        recentUris = MediaHubStore.recentUris(ctx)
+        recentTsMap = MediaHubStore.recentTimestamps(ctx)
+        progressTick++
+    }
+    // Sync Continue Watching & recent progress immediately on EVERY onResume() (zero wait or scroll-to-refresh!)
+    LaunchedEffect(permTick) {
+        recentUris = MediaHubStore.recentUris(ctx)
+        recentTsMap = MediaHubStore.recentTimestamps(ctx)
+        onlineWatchList = MediaHubStore.onlineWatchHistory(ctx)
+        progressTick++
+    }
+    LaunchedEffect(MediaHubStore.onlineHistoryVersion) {
+        onlineWatchList = MediaHubStore.cachedOnlineWatch.ifEmpty { MediaHubStore.onlineWatchHistory(ctx) }
+    }
+    LaunchedEffect(onlineWatchList) {
+        if (onlineWatchList.isEmpty()) return@LaunchedEffect
+        val onlineNow = NetworkAdvisor.isOnline(ctx)
+        val slowNow = !onlineNow || NetworkAdvisor.isSlowOrDataSaver(ctx)
+        if (onlineNow && !slowNow) {
+            onlineWatchList.take(if (PerfTier.low) 2 else 4).forEach { item ->
+                if (item.host.isNotBlank()) AurexDns.prewarm(item.host)
+            }
+        }
+        MediaThumbCache.prefetchOnlineThumbs(
+            ctx,
+            onlineWatchList.take(if (PerfTier.low) 4 else 8).map { it.pageUrl },
+            diskOnly = slowNow
+        )
     }
 
     // One-time Home screen shortcut popup ("Aurex Player" + given logo)
@@ -1004,25 +1190,56 @@ private fun MediaHubScreen(
         MediaHubStore.sortEntries(base, sortMode, sortAsc)
     }
 
-    val continueWatching = remember(videos, recentUris, progressTick) {
-        if (videos.isEmpty()) emptyList()
-        else {
-            val ordered = ArrayList<Pair<MediaEntry, Long>>()
-            val seen = HashSet<String>()
-            for (u in recentUris) {
-                val item = videoByUri[u] ?: continue
-                if (seen.add(u)) ordered.add(item to MediaHubStore.savedProgressMs(ctx, item))
+    val allContinueWatching = remember(videos, recentUris, recentTsMap, onlineWatchList, progressTick) {
+        val merged = ArrayList<ContinueWatchItem>()
+        val seenLocal = HashSet<String>()
+        val legacyBaseMs = System.currentTimeMillis() - 72L * 3_600_000L
+        recentUris.forEachIndexed { idx, u ->
+            val item = videoByUri[u] ?: return@forEachIndexed
+            if (seenLocal.add(u)) {
+                val playedTs = recentTsMap[u] ?: 0L
+                val effectiveTs = if (playedTs > 0L) playedTs else (legacyBaseMs - idx * 60_000L)
+                merged.add(ContinueWatchItem.Local(item, MediaHubStore.savedProgressMs(ctx, item), effectiveTs))
             }
-            for (v in videos) {
-                if (v.uri in seen) continue
-                val pos = MediaHubStore.savedProgressMs(ctx, v)
-                if (pos > 4_000L) {
-                    seen.add(v.uri)
-                    ordered.add(v to pos)
-                }
-            }
-            ordered.take(8)
         }
+        for (v in videos) {
+            if (v.uri in seenLocal) continue
+            val pos = MediaHubStore.savedProgressMs(ctx, v)
+            if (pos > 4_000L) {
+                seenLocal.add(v.uri)
+                val playedTs = recentTsMap[v.uri] ?: 0L
+                val effectiveTs = if (playedTs > 0L) playedTs else minOf(v.dateModifiedSec * 1000L, legacyBaseMs)
+                merged.add(ContinueWatchItem.Local(v, pos, effectiveTs))
+            }
+        }
+        for (o in onlineWatchList) {
+            merged.add(ContinueWatchItem.Online(o))
+        }
+        merged.sortByDescending { it.sortAtMs }
+        merged
+    }
+    val continueWatching = remember(allContinueWatching) { allContinueWatching.take(12) }
+    val filteredContinueWatching = remember(allContinueWatching, cwFilter, q, sortMode, sortAsc) {
+        val byKind = when (cwFilter) {
+            1 -> allContinueWatching.filterIsInstance<ContinueWatchItem.Online>()
+            2 -> allContinueWatching.filterIsInstance<ContinueWatchItem.Local>()
+            else -> allContinueWatching
+        }
+        val bySearch = if (q.isEmpty()) byKind else byKind.filter { cw ->
+            when (cw) {
+                is ContinueWatchItem.Online ->
+                    cw.item.title.contains(q, true) || cw.item.host.contains(q, true) || friendlySiteName(cw.item.host).contains(q, true)
+                is ContinueWatchItem.Local ->
+                    cw.entry.title.contains(q, true) || cw.entry.folderName.contains(q, true)
+            }
+        }
+        val cmp = when (sortMode) {
+            MediaSort.NEWEST -> compareBy<ContinueWatchItem> { it.sortAtMs }
+            MediaSort.NAME -> compareBy<ContinueWatchItem> { it.displayTitle.lowercase() }
+            MediaSort.DURATION -> compareBy<ContinueWatchItem> { it.totalDurationMs }
+            MediaSort.SIZE -> compareBy<ContinueWatchItem> { (it as? ContinueWatchItem.Local)?.entry?.sizeBytes ?: 0L }
+        }
+        if (sortAsc) bySearch.sortedWith(cmp) else bySearch.sortedWith(cmp.reversed())
     }
 
     val filteredAudios = remember(audios, q, sortMode, sortAsc) {
@@ -1077,18 +1294,30 @@ private fun MediaHubScreen(
         else -> emptyList()
     }
     val inVault = activeTab == MediaHubTab.VIDEOS && vaultUnlocked
-    val selectedEntries = remember(inVault, activeSelectableList, selectedIds) {
-        if (inVault || selectedIds.isEmpty()) emptyList() else activeSelectableList.filter { it.selectId in selectedIds }
+    val inContinueWatching = activeTab == MediaHubTab.VIDEOS && !vaultUnlocked && openContinueWatching
+    val selectedEntries = remember(inVault, inContinueWatching, activeSelectableList, selectedIds) {
+        if (inVault || inContinueWatching || selectedIds.isEmpty()) emptyList() else activeSelectableList.filter { it.selectId in selectedIds }
     }
     val selectedVaultItems = remember(inVault, vaultVideos, selectedIds) {
         if (!inVault || selectedIds.isEmpty()) emptyList() else vaultVideos.filter { it.selectId in selectedIds }
     }
-    val selecting = if (inVault) selectedVaultItems.isNotEmpty() else selectedEntries.isNotEmpty()
-    val selectedCount = if (inVault) selectedVaultItems.size else selectedEntries.size
-    val allSelected = if (inVault) {
-        selecting && vaultVideos.isNotEmpty() && selectedVaultItems.size == vaultVideos.size
-    } else {
-        selecting && activeSelectableList.isNotEmpty() && selectedEntries.size == activeSelectableList.size
+    val selectedCwItems = remember(inContinueWatching, filteredContinueWatching, selectedIds) {
+        if (!inContinueWatching || selectedIds.isEmpty()) emptyList() else filteredContinueWatching.filter { it.selectId in selectedIds }
+    }
+    val selecting = when {
+        inVault -> selectedVaultItems.isNotEmpty()
+        inContinueWatching -> selectedCwItems.isNotEmpty()
+        else -> selectedEntries.isNotEmpty()
+    }
+    val selectedCount = when {
+        inVault -> selectedVaultItems.size
+        inContinueWatching -> selectedCwItems.size
+        else -> selectedEntries.size
+    }
+    val allSelected = when {
+        inVault -> selecting && vaultVideos.isNotEmpty() && selectedVaultItems.size == vaultVideos.size
+        inContinueWatching -> selecting && filteredContinueWatching.isNotEmpty() && selectedCwItems.size == filteredContinueWatching.size
+        else -> selecting && activeSelectableList.isNotEmpty() && selectedEntries.size == activeSelectableList.size
     }
 
     fun toggleSelect(id: Int) {
@@ -1125,11 +1354,12 @@ private fun MediaHubScreen(
         else -> null
     }
 
-    val insideDrillDown = (activeTab == MediaHubTab.VIDEOS && (vaultUnlocked || openVideoFolderKey != null || openVideoPlaylistId != null)) ||
+    val insideDrillDown = (activeTab == MediaHubTab.VIDEOS && (vaultUnlocked || openContinueWatching || openVideoFolderKey != null || openVideoPlaylistId != null)) ||
         (activeTab == MediaHubTab.AUDIO && (openAudioFolderKey != null || openAudioPlaylistId != null))
 
     val headerTitle = when {
         activeTab == MediaHubTab.VIDEOS && vaultUnlocked -> "Hidden videos"
+        activeTab == MediaHubTab.VIDEOS && openContinueWatching -> "Continue watching"
         activeTab == MediaHubTab.VIDEOS && openVideoFolder != null -> openVideoFolder.name
         activeTab == MediaHubTab.VIDEOS && openVideoPlaylistObj != null -> openVideoPlaylistObj.name
         activeTab == MediaHubTab.AUDIO && openAudioFolder != null -> openAudioFolder.name
@@ -1140,6 +1370,11 @@ private fun MediaHubScreen(
     val headerSubtitle = when {
         activeTab == MediaHubTab.VIDEOS && vaultUnlocked ->
             "${vaultVideos.size} ${if (vaultVideos.size == 1) "private video" else "private videos"} · Locked"
+        activeTab == MediaHubTab.VIDEOS && openContinueWatching -> {
+            val onCnt = allContinueWatching.count { it is ContinueWatchItem.Online }
+            val locCnt = allContinueWatching.size - onCnt
+            "${filteredContinueWatching.size} ${if (filteredContinueWatching.size == 1) "video" else "videos"} · $onCnt online · $locCnt local"
+        }
         activeTab == MediaHubTab.VIDEOS && openVideoFolder != null ->
             "${openFolderVideos.size} ${if (openFolderVideos.size == 1) "video" else "videos"} · ${formatBytes(openVideoFolder.totalSize)}"
         activeTab == MediaHubTab.VIDEOS && openVideoPlaylistObj != null ->
@@ -1157,6 +1392,41 @@ private fun MediaHubScreen(
     }
 
     val tabAccent = if (activeTab == MediaHubTab.AUDIO) MusicRed else style.accent
+
+    // Debounce video launches (420 ms) so rapid double-taps never spawn duplicate player transitions.
+    var lastVideoLaunchAtMs by remember { mutableLongStateOf(0L) }
+    fun guardVideoLaunch(block: () -> Unit) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastVideoLaunchAtMs < 240L) return
+        lastVideoLaunchAtMs = now
+        block()
+    }
+
+    fun copyOnlineLink(item: OnlineWatchItem, fireHaptic: Boolean = true) {
+        val link = item.pageUrl.ifBlank { item.streamUrl }.trim()
+        if (link.isNotBlank()) {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("URL", link))
+            if (fireHaptic) Haptics.fire(view, Hx.SUCCESS)
+            onToast("Link copied")
+        }
+    }
+
+    fun copyLocalVideoLink(entry: MediaEntry, fireHaptic: Boolean = true) {
+        val dlUrl = DownloadManager.current?.items?.firstOrNull { dl ->
+            dl.publicUri == entry.uri ||
+                (entry.path != null && dl.file.absolutePath == entry.path)
+        }?.url?.takeIf { it.startsWith("http://", true) || it.startsWith("https://", true) }
+        if (!dlUrl.isNullOrBlank()) {
+            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            cm?.setPrimaryClip(android.content.ClipData.newPlainText("URL", dlUrl))
+            if (fireHaptic) Haptics.fire(view, Hx.SUCCESS)
+            onToast("Link copied")
+        } else {
+            if (fireHaptic) Haptics.fire(view, Hx.TICK)
+            onToast("No web link for local video")
+        }
+    }
 
     BackHandler {
         when {
@@ -1184,6 +1454,10 @@ private fun MediaHubScreen(
                 Haptics.fire(view, Hx.WINDOW_CLOSE)
                 onSetVaultUnlocked(false)
             }
+            activeTab == MediaHubTab.VIDEOS && openContinueWatching -> {
+                Haptics.fire(view, Hx.TAP)
+                openContinueWatching = false
+            }
             activeTab == MediaHubTab.VIDEOS && openVideoFolderKey != null -> {
                 Haptics.fire(view, Hx.TAP); openVideoFolderKey = null
             }
@@ -1205,7 +1479,11 @@ private fun MediaHubScreen(
         GlassBackdropHost(backdrop = backdrop, modifier = Modifier.fillMaxSize()) {
             AppBackground()
             val topPad = 70.dp
-            val miniAudioUp = !selecting && !searchOpen && (AudioEngine.hasTrack || (LocalVideoPip.active && LocalVideoPip.audioOnly))
+            val miniAudioUp = !selecting && !searchOpen && (
+        AudioEngine.hasTrack ||
+        (LocalVideoPip.active && LocalVideoPip.audioOnly) ||
+        (OnlineVideoPip.active && OnlineVideoPip.audioOnly)
+    )
             val bottomPad = when {
                 selecting -> 116.dp
                 miniAudioUp -> 178.dp
@@ -1214,8 +1492,8 @@ private fun MediaHubScreen(
             val isWide = LocalConfiguration.current.screenWidthDp >= 600
             val folderCols = if (isWide) 3 else 2
 
-            val navState = remember(activeTab, vaultUnlocked, openVideoFolderKey, openVideoPlaylistId, openAudioFolderKey, openAudioPlaylistId) {
-                listOf(activeTab.name, if (vaultUnlocked) "vault" else "", openVideoFolderKey.orEmpty(), openVideoPlaylistId.orEmpty(), openAudioFolderKey.orEmpty(), openAudioPlaylistId.orEmpty()).joinToString("|")
+            val navState = remember(activeTab, vaultUnlocked, openContinueWatching, openVideoFolderKey, openVideoPlaylistId, openAudioFolderKey, openAudioPlaylistId) {
+                listOf(activeTab.name, if (vaultUnlocked) "vault" else "", if (openContinueWatching) "cw" else "", openVideoFolderKey.orEmpty(), openVideoPlaylistId.orEmpty(), openAudioFolderKey.orEmpty(), openAudioPlaylistId.orEmpty()).joinToString("|")
             }
 
             AnimatedContent(
@@ -1287,9 +1565,130 @@ private fun MediaHubScreen(
                             },
                             onDelete = { item -> confirmDeleteVaultItems = listOf(item) }
                         )
+                    } else if (openContinueWatching) {
+                        val cwListState = rememberLazyListState()
+                        RegisterLazyListForScrollCapture(cwListState)
+                        LaunchedEffect(cwFilter, sortMode, sortAsc) { cwListState.scrollToItem(0) }
+                        val onlineCount = remember(allContinueWatching) { allContinueWatching.count { it is ContinueWatchItem.Online } }
+                        val localCount = allContinueWatching.size - onlineCount
+                        fun refreshCwState() {
+                            recentUris = MediaHubStore.recentUris(ctx)
+                            recentTsMap = MediaHubStore.recentTimestamps(ctx)
+                            onlineWatchList = MediaHubStore.onlineWatchHistory(ctx)
+                            progressTick++
+                        }
+                        val cwIds = remember(filteredContinueWatching) { filteredContinueWatching.map { it.selectId } }
+                        LazyColumn(
+                            state = cwListState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                                .edgeSwipeBack(enabled = !selecting && !dragSel.active) {
+                                    Haptics.fire(view, Hx.TAP)
+                                    openContinueWatching = false
+                                }
+                                .liquidOverscrollJelly()
+                                .liquidScrollTrack(scrollTrack)
+                                .dragSelect(
+                                    ds = dragSel,
+                                    listState = cwListState,
+                                    ids = { cwIds },
+                                    selection = { selectedIds },
+                                    onSelection = { selectedIds = it }
+                                ),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 64.dp, bottom = bottomPad),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            item(key = "cwControls") {
+                                GlassSegmented(
+                                    options = listOf("All (${allContinueWatching.size})", "Online ($onlineCount)", "Local ($localCount)"),
+                                    selected = cwFilter,
+                                    onSelect = { cwFilter = it },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            if (filteredContinueWatching.isEmpty()) {
+                                item(key = "cwEmpty") {
+                                    EmptyState(
+                                        icon = AppleIcons.History,
+                                        title = if (q.isNotEmpty()) "No matching history" else "Nothing in Continue watching",
+                                        subtitle = when {
+                                            q.isNotEmpty() -> "Try a different title, site, or folder name."
+                                            cwFilter == 1 -> "Online videos watched in normal tabs appear here for 7 days."
+                                            cwFilter == 2 -> "Local videos you play or pause will appear here."
+                                            else -> "Videos you watch in Aurex Player or Browser appear here."
+                                        }
+                                    )
+                                }
+                            } else {
+                                items(filteredContinueWatching, key = { it.itemKey }) { cw ->
+                                    val isSel = cw.selectId in selectedIds
+                                    SwipeActionRow(
+                                        enabled = (swipeDeleteOn || swipeShareOn) && !selecting && !dragSel.active,
+                                        deleteOn = swipeDeleteOn,
+                                        shareOn = swipeShareOn,
+                                        canShare = true,
+                                        deleteIcon = AppleIcons.Delete,
+                                        deleteDesc = "Remove from history",
+                                        onDelete = {
+                                            when (cw) {
+                                                is ContinueWatchItem.Online -> MediaHubStore.removeOnlineWatch(ctx, cw.item.key)
+                                                is ContinueWatchItem.Local -> MediaHubStore.removeLocalRecent(ctx, cw.entry)
+                                            }
+                                            refreshCwState()
+                                            onToast("Removed from Continue watching")
+                                        },
+                                        onShare = {
+                                            when (cw) {
+                                                is ContinueWatchItem.Online -> MediaHubStore.shareOnlineLinks(ctx, listOf(cw.item))
+                                                is ContinueWatchItem.Local -> MediaHubStore.shareEntries(ctx, listOf(cw.entry))
+                                            }
+                                        },
+                                        onShareBlocked = {},
+                                        cornerDp = VerticalCardRadius,
+                                        modifier = Modifier
+                                            .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
+                                            .trackRow(cw.selectId, dragSel)
+                                    ) {
+                                        ContinueWatchingHistoryRow(
+                                            cw = cw,
+                                            accent = style.accent,
+                                            selecting = selecting,
+                                            selected = isSel,
+                                            scrollTrack = scrollTrack,
+                                            onTap = {
+                                                if (selecting) {
+                                                    toggleSelect(cw.selectId)
+                                                } else {
+                                                    when (cw) {
+                                                        is ContinueWatchItem.Online -> guardVideoLaunch { MediaHubStore.launchOnlineWatch(ctx, cw.item) }
+                                                        is ContinueWatchItem.Local -> guardVideoLaunch {
+                                                            MediaHubStore.launchVideo(ctx, cw.entry)
+                                                            refreshCwState()
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            onMore = {
+                                                when (cw) {
+                                                    is ContinueWatchItem.Online -> copyOnlineLink(cw.item)
+                                                    is ContinueWatchItem.Local -> {
+                                                        actionEntryFromCw = true
+                                                        actionEntry = cw.entry
+                                                    }
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     } else if (openVideoFolderKey != null || openVideoPlaylistId != null) {
                         val list = if (openVideoFolderKey != null) openFolderVideos else openVideoPlaylistItems
                         val listState = rememberLazyListState()
+                        val vidSubIds = remember(list) { list.map { it.selectId } }
+                        RegisterLazyListForScrollCapture(listState)
                         LaunchedEffect(sortMode, sortAsc) { listState.scrollToItem(0) }
                         LazyColumn(
                             state = listState,
@@ -1302,28 +1701,13 @@ private fun MediaHubScreen(
                                 .dragSelect(
                                     ds = dragSel,
                                     listState = listState,
-                                    ids = { list.map { it.selectId } },
+                                    ids = { vidSubIds },
                                     selection = { selectedIds },
                                     onSelection = { selectedIds = it }
                                 ),
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topPad, bottom = bottomPad),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 64.dp, bottom = bottomPad),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            if (list.isNotEmpty() && !selecting) {
-                                item(key = "vidSubPlayBar") {
-                                    AudioQuickPlayRow(
-                                        accentColor = style.accent,
-                                        onPlayAll = {
-                                            MediaHubStore.launchVideoQueue(ctx, list, 0)
-                                            recentUris = MediaHubStore.recentUris(ctx)
-                                        },
-                                        onShuffle = {
-                                            MediaHubStore.launchVideoQueue(ctx, list.shuffled(), 0)
-                                            recentUris = MediaHubStore.recentUris(ctx)
-                                        }
-                                    )
-                                }
-                            }
                             if (list.isEmpty()) {
                                 item(key = "emptyVidSub") {
                                     EmptyState(
@@ -1346,7 +1730,7 @@ private fun MediaHubScreen(
                                         onDelete = { requestDelete(listOf(entry), skipConfirm = true) },
                                         onShare = { MediaHubStore.shareEntries(ctx, listOf(entry)) },
                                         onShareBlocked = {},
-                                        cornerDp = 20.dp,
+                                        cornerDp = VerticalCardRadius,
                                         modifier = Modifier
                                             .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
                                             .trackRow(entry.selectId, dragSel)
@@ -1360,7 +1744,7 @@ private fun MediaHubScreen(
                                             scrollTrack = scrollTrack,
                                             onTap = {
                                                 if (selecting) toggleSelect(entry.selectId)
-                                                else {
+                                                else guardVideoLaunch {
                                                     MediaHubStore.launchVideoQueue(ctx, list, idx)
                                                     recentUris = MediaHubStore.recentUris(ctx)
                                                 }
@@ -1374,6 +1758,7 @@ private fun MediaHubScreen(
                     } else {
                         // ── Videos Root (Long-Pull Down to Unlock Private Video Vault + Continue Watching + Folders / All videos / Playlists) ──
                         val rootVidState = rememberLazyListState()
+                        RegisterLazyListForScrollCapture(rootVidState)
                         LaunchedEffect(sortMode, sortAsc) { rootVidState.scrollToItem(0) }
                         val density = LocalDensity.current
                         // True discreet Long-Pull: ~160dp finger drag before hint appears, ~310dp full pull to arm unlock!
@@ -1385,7 +1770,7 @@ private fun MediaHubScreen(
                             vaultPullPx = 0f
                             vaultArmed = false
                         }
-                        val vaultPullAnim by animateFloatAsState(
+                        val vaultPullAnimState = animateFloatAsState(
                             targetValue = vaultPullPx,
                             animationSpec = AurexMotion.SpringSnappy,
                             label = "vaultPullPx"
@@ -1457,26 +1842,24 @@ private fun MediaHubScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
-                                    if (vaultPullAnim > 0.5f) {
-                                        translationY = (vaultPullAnim * 0.42f).coerceAtMost(72f * density.density)
+                                    val vp = vaultPullAnimState.value
+                                    if (vp > 0.5f) {
+                                        translationY = (vp * 0.42f).coerceAtMost(72f * density.density)
                                     }
                                 }
                                 .statusBarsPadding()
                                 .navigationBarsPadding()
                                 .liquidScrollTrack(scrollTrack)
-                                .then(
-                                    if (videoSubMode == 1) {
-                                        Modifier.dragSelect(
-                                            ds = dragSel,
-                                            listState = rootVidState,
-                                            ids = { filteredVideos.map { it.selectId } },
-                                            selection = { selectedIds },
-                                            onSelection = { selectedIds = it }
-                                        )
-                                    } else Modifier
+                                .dragSelect(
+                                    ds = dragSel,
+                                    listState = rootVidState,
+                                    ids = remember(filteredVideos) { val ids = filteredVideos.map { it.selectId }; { ids } },
+                                    selection = { selectedIds },
+                                    onSelection = { selectedIds = it },
+                                    enabled = videoSubMode == 1
                                 ),
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topPad, bottom = bottomPad),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                            verticalArrangement = Arrangement.spacedBy(VerticalCardGap)
                         ) {
                             if (!hasVideoPerm) {
                                 item(key = "vidPermCard") {
@@ -1488,32 +1871,82 @@ private fun MediaHubScreen(
                                     )
                                 }
                             }
-                            if (q.isEmpty() && !selecting && continueWatching.isNotEmpty()) {
+                            if (q.isEmpty() && (!selecting || dragSel.active) && continueWatching.isNotEmpty()) {
                                 item(key = "continueWatching") {
-                                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(
-                                            "Continue watching",
-                                            color = TextSecondary,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            letterSpacing = 0.2.sp,
-                                            modifier = Modifier.padding(start = 4.dp)
+                                    val cwHeadKey = continueWatching.firstOrNull()?.itemKey
+                                    val cwHeadAt = continueWatching.firstOrNull()?.sortAtMs ?: 0L
+                                    // Fresh LazyListState(0, 0) when the newest video changes: lastKnownFirstItemKey is null on Frame 0,
+                                    // so LazyRow never anchors to the previous first item and never hides new videos off-screen to the left.
+                                    val cwRowState = remember(cwHeadKey) { LazyListState(0, 0) }
+                                    LaunchedEffect(cwHeadKey, cwHeadAt, permTick) {
+                                        if (cwHeadKey != null) {
+                                            cwRowState.scrollToItem(0, 0)
+                                            withFrameNanos { }
+                                            if (cwRowState.firstVisibleItemIndex != 0 || cwRowState.firstVisibleItemScrollOffset != 0) {
+                                                cwRowState.scrollToItem(0, 0)
+                                            }
+                                        }
+                                    }
+                                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        AurexSectionHeader(
+                                            title = "Continue watching",
+                                            actionLabel = "Show all",
+                                            onAction = {
+                                                cwFilter = 0
+                                                openContinueWatching = true
+                                            },
+                                            modifier = Modifier.padding(horizontal = 2.dp)
                                         )
                                         LazyRow(
+                                            state = cwRowState,
                                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                                             contentPadding = PaddingValues(horizontal = 2.dp)
                                         ) {
-                                            items(continueWatching, key = { it.first.uri }) { (entry, posMs) ->
-                                                ContinueWatchingCard(
-                                                    entry = entry,
-                                                    progressMs = posMs,
-                                                    accent = style.accent,
-                                                    onPlay = {
-                                                        MediaHubStore.launchVideo(ctx, entry)
-                                                        recentUris = MediaHubStore.recentUris(ctx)
+                                            items(continueWatching, key = { it.itemKey }) { cw ->
+                                                SwipeUpDeleteCard(
+                                                    itemKey = cw.itemKey,
+                                                    onDelete = {
+                                                        when (cw) {
+                                                            is ContinueWatchItem.Online -> {
+                                                                MediaHubStore.removeOnlineWatch(ctx, cw.item.key)
+                                                                onlineWatchList = MediaHubStore.onlineWatchHistory(ctx)
+                                                            }
+                                                            is ContinueWatchItem.Local -> {
+                                                                MediaHubStore.removeLocalRecent(ctx, cw.entry)
+                                                                recentUris = MediaHubStore.recentUris(ctx)
+                                                                recentTsMap = MediaHubStore.recentTimestamps(ctx)
+                                                                progressTick++
+                                                            }
+                                                        }
+                                                        onToast("Removed from Continue watching")
                                                     },
-                                                    onMore = { actionEntry = entry }
-                                                )
+                                                    modifier = Modifier.animateItem(
+                                                        placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f)
+                                                    )
+                                                ) {
+                                                    when (cw) {
+                                                        is ContinueWatchItem.Local -> ContinueWatchingCard(
+                                                            entry = cw.entry,
+                                                            progressMs = cw.posMs,
+                                                            accent = style.accent,
+                                                            onPlay = {
+                                                                guardVideoLaunch {
+                                                                    MediaHubStore.launchVideo(ctx, cw.entry)
+                                                                    recentUris = MediaHubStore.recentUris(ctx)
+                                                                    recentTsMap = MediaHubStore.recentTimestamps(ctx)
+                                                                }
+                                                            },
+                                                            onHold = { copyLocalVideoLink(cw.entry, fireHaptic = false) }
+                                                        )
+                                                        is ContinueWatchItem.Online -> OnlineContinueWatchingCard(
+                                                            item = cw.item,
+                                                            accent = style.accent,
+                                                            onPlay = { guardVideoLaunch { MediaHubStore.launchOnlineWatch(ctx, cw.item) } },
+                                                            onOpenWebsite = { MediaHubStore.openOnlineWebsite(ctx, cw.item) },
+                                                            onHold = { copyOnlineLink(cw.item, fireHaptic = false) }
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1584,7 +2017,7 @@ private fun MediaHubScreen(
                                                 onDelete = { requestDelete(listOf(entry), skipConfirm = true) },
                                                 onShare = { MediaHubStore.shareEntries(ctx, listOf(entry)) },
                                                 onShareBlocked = {},
-                                                cornerDp = 20.dp,
+                                                cornerDp = VerticalCardRadius,
                                                 modifier = Modifier
                                                     .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
                                                     .trackRow(entry.selectId, dragSel)
@@ -1598,7 +2031,7 @@ private fun MediaHubScreen(
                                                     scrollTrack = scrollTrack,
                                                     onTap = {
                                                         if (selecting) toggleSelect(entry.selectId)
-                                                        else {
+                                                        else guardVideoLaunch {
                                                             MediaHubStore.launchVideoQueue(ctx, filteredVideos, idx)
                                                             recentUris = MediaHubStore.recentUris(ctx)
                                                         }
@@ -1660,7 +2093,7 @@ private fun MediaHubScreen(
                                                 onDelete = { deletePlaylistTarget = true to pl },
                                                 onShare = {},
                                                 onShareBlocked = {},
-                                                cornerDp = 18.dp,
+                                                cornerDp = VerticalCardRadius,
                                                 modifier = Modifier.animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
                                             ) {
                                                 CustomPlaylistRow(
@@ -1686,18 +2119,23 @@ private fun MediaHubScreen(
                                 }
                             }
                         }
-                        // Discreet Long-Pull Private Video Vault indicator (invisible on slight pulls; appears only past 52% deep pull!)
-                        val pullFrac = (vaultPullAnim / vaultTriggerPx).coerceIn(0f, 1f)
+                        // Discreet Long-Pull Private Video Vault indicator (0 recompositions when idle!)
                         val revealStart = 0.52f
-                        if (pullFrac > revealStart) {
-                            val armedVis = pullFrac >= 0.98f
+                        val showVaultPill by remember(vaultTriggerPx) {
+                            derivedStateOf { (vaultPullAnimState.value / vaultTriggerPx) > revealStart }
+                        }
+                        if (showVaultPill) {
+                            val armedVis by remember(vaultTriggerPx) {
+                                derivedStateOf { (vaultPullAnimState.value / vaultTriggerPx) >= 0.98f }
+                            }
                             Row(
                                 Modifier
                                     .align(Alignment.TopCenter)
                                     .statusBarsPadding()
                                     .padding(top = 64.dp)
                                     .graphicsLayer {
-                                        val vis = ((pullFrac - revealStart) / (1f - revealStart)).coerceIn(0f, 1f)
+                                        val pf = (vaultPullAnimState.value / vaultTriggerPx).coerceIn(0f, 1f)
+                                        val vis = ((pf - revealStart) / (1f - revealStart)).coerceIn(0f, 1f)
                                         alpha = vis
                                         translationY = (vis * 24f).coerceAtMost(24f)
                                         val sc = 0.88f + 0.12f * vis
@@ -1713,10 +2151,10 @@ private fun MediaHubScreen(
                                     Modifier
                                         .size(24.dp)
                                         .clip(CircleShape)
-                                        .background(
-                                            if (armedVis) style.accent else style.accent.copy(alpha = 0.18f + 0.35f * pullFrac),
-                                            CircleShape
-                                        ),
+                                        .drawBehind {
+                                            val pf = (vaultPullAnimState.value / vaultTriggerPx).coerceIn(0f, 1f)
+                                            drawCircle(if (armedVis) style.accent else style.accent.copy(alpha = 0.18f + 0.35f * pf))
+                                        },
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
@@ -1742,6 +2180,7 @@ private fun MediaHubScreen(
                     if (openAudioFolderKey != null || openAudioPlaylistId != null) {
                         val trackList = if (openAudioFolderKey != null) openFolderAudios else openAudioPlaylistTracks
                         val audSubState = rememberLazyListState()
+                        RegisterLazyListForScrollCapture(audSubState)
                         LaunchedEffect(sortMode, sortAsc) { audSubState.scrollToItem(0) }
                         LazyColumn(
                             state = audSubState,
@@ -1754,14 +2193,14 @@ private fun MediaHubScreen(
                                 .dragSelect(
                                     ds = dragSel,
                                     listState = audSubState,
-                                    ids = { trackList.map { it.selectId } },
+                                    ids = remember(trackList) { val ids = trackList.map { it.selectId }; { ids } },
                                     selection = { selectedIds },
                                     onSelection = { selectedIds = it }
                                 ),
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topPad, bottom = bottomPad),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            if (trackList.isNotEmpty() && !selecting) {
+                            if (trackList.isNotEmpty() && (!selecting || dragSel.active)) {
                                 item(key = "audSubPlayBar") {
                                     AudioQuickPlayRow(
                                         onPlayAll = { MediaHubStore.launchAudioQueue(ctx, trackList, 0, shuffle = false) },
@@ -1794,7 +2233,7 @@ private fun MediaHubScreen(
                                         onDelete = { requestDelete(listOf(entry), skipConfirm = true) },
                                         onShare = { MediaHubStore.shareEntries(ctx, listOf(entry)) },
                                         onShareBlocked = {},
-                                        cornerDp = 18.dp,
+                                        cornerDp = VerticalCardRadius,
                                         modifier = Modifier
                                             .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
                                             .trackRow(entry.selectId, dragSel)
@@ -1818,6 +2257,7 @@ private fun MediaHubScreen(
                         }
                     } else {
                         val rootAudState = rememberLazyListState()
+                        RegisterLazyListForScrollCapture(rootAudState)
                         LaunchedEffect(sortMode, sortAsc) { rootAudState.scrollToItem(0) }
                         LazyColumn(
                             state = rootAudState,
@@ -1827,19 +2267,16 @@ private fun MediaHubScreen(
                                 .navigationBarsPadding()
                                 .liquidOverscrollJelly()
                                 .liquidScrollTrack(scrollTrack)
-                                .then(
-                                    if (audioSubMode == 1) {
-                                        Modifier.dragSelect(
-                                            ds = dragSel,
-                                            listState = rootAudState,
-                                            ids = { filteredAudios.map { it.selectId } },
-                                            selection = { selectedIds },
-                                            onSelection = { selectedIds = it }
-                                        )
-                                    } else Modifier
+                                .dragSelect(
+                                    ds = dragSel,
+                                    listState = rootAudState,
+                                    ids = remember(filteredAudios) { val ids = filteredAudios.map { it.selectId }; { ids } },
+                                    selection = { selectedIds },
+                                    onSelection = { selectedIds = it },
+                                    enabled = audioSubMode == 1
                                 ),
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = topPad, bottom = bottomPad),
-                            verticalArrangement = Arrangement.spacedBy(11.dp)
+                            verticalArrangement = Arrangement.spacedBy(VerticalCardGap)
                         ) {
                             if (!hasAudioPerm) {
                                 item(key = "audPermCard") {
@@ -1879,7 +2316,7 @@ private fun MediaHubScreen(
 
                                 }
                                 1 -> {
-                                    if (filteredAudios.isNotEmpty() && !selecting) {
+                                    if (filteredAudios.isNotEmpty() && (!selecting || dragSel.active)) {
                                         item(key = "audPlayBar") {
                                             AudioQuickPlayRow(
                                                 onPlayAll = { MediaHubStore.launchAudioQueue(ctx, filteredAudios, 0, shuffle = false) },
@@ -1911,7 +2348,7 @@ private fun MediaHubScreen(
                                                 onDelete = { requestDelete(listOf(entry), skipConfirm = true) },
                                                 onShare = { MediaHubStore.shareEntries(ctx, listOf(entry)) },
                                                 onShareBlocked = {},
-                                                cornerDp = 18.dp,
+                                                cornerDp = VerticalCardRadius,
                                                 modifier = Modifier
                                                     .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
                                                     .trackRow(entry.selectId, dragSel)
@@ -1993,7 +2430,7 @@ private fun MediaHubScreen(
                                                 onDelete = { deletePlaylistTarget = false to pl },
                                                 onShare = {},
                                                 onShareBlocked = {},
-                                                cornerDp = 18.dp,
+                                                cornerDp = VerticalCardRadius,
                                                 modifier = Modifier.animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
                                             ) {
                                                 CustomPlaylistRow(
@@ -2043,23 +2480,27 @@ private fun MediaHubScreen(
                 label = "mhHeaderMorph"
             ) { isSelMode ->
                 if (isSelMode) {
-                    MediaSelectionTopBar(
+                    val selTotal = when {
+                        inVault -> vaultVideos.size
+                        inContinueWatching -> filteredContinueWatching.size
+                        else -> activeSelectableList.size
+                    }
+                    UnifiedSelectionHeader(
                         count = selectedCount,
+                        total = selTotal,
                         allSelected = allSelected,
                         accent = tabAccent,
+                        onCancel = { selectedIds = emptySet() },
                         onToggleSelectAll = {
-                            Haptics.fire(view, Hx.TICK)
                             selectedIds = if (allSelected) {
                                 emptySet()
                             } else if (inVault) {
                                 vaultVideos.map { it.selectId }.toSet()
+                            } else if (inContinueWatching) {
+                                filteredContinueWatching.map { it.selectId }.toSet()
                             } else {
                                 activeSelectableList.map { it.selectId }.toSet()
                             }
-                        },
-                        onClose = {
-                            Haptics.fire(view, Hx.TICK)
-                            selectedIds = emptySet()
                         }
                     )
                 } else {
@@ -2073,6 +2514,10 @@ private fun MediaHubScreen(
                                 activeTab == MediaHubTab.VIDEOS && vaultUnlocked -> {
                                     Haptics.fire(view, Hx.WINDOW_CLOSE)
                                     onSetVaultUnlocked(false)
+                                }
+                                activeTab == MediaHubTab.VIDEOS && openContinueWatching -> {
+                                    Haptics.fire(view, Hx.TAP)
+                                    openContinueWatching = false
                                 }
                                 activeTab == MediaHubTab.VIDEOS && openVideoFolderKey != null -> openVideoFolderKey = null
                                 activeTab == MediaHubTab.VIDEOS && openVideoPlaylistId != null -> openVideoPlaylistId = null
@@ -2109,10 +2554,15 @@ private fun MediaHubScreen(
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
 
-            // In-App Floating Video PiP inside Aurex Player (identical to Aurex Browser!)
-            if (!selecting && LocalVideoPip.active && !LocalVideoPip.audioOnly) {
+            // Unified In-App Floating Video PiP: NEVER unmount on batch-select so playback stays 100% seamless!
+            val pipBottomClear = if (selecting) 104.dp else 92.dp
+            if (LocalVideoPip.active && !LocalVideoPip.audioOnly) {
                 key(LocalVideoPip.attachToken) {
-                    LocalVideoPipOverlay(bottomClearDp = 92.dp)
+                    LocalVideoPipOverlay(bottomClearDp = pipBottomClear)
+                }
+            } else if (OnlineVideoPip.active && !OnlineVideoPip.audioOnly) {
+                key(OnlineVideoPip.attachToken) {
+                    OnlineVideoPipOverlay(bottomClearDp = pipBottomClear)
                 }
             }
 
@@ -2120,54 +2570,73 @@ private fun MediaHubScreen(
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .imePadding()
+                    .comfortableNavOrImePadding()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val isLocalVidAudio = LocalVideoPip.active && LocalVideoPip.audioOnly
+                val isOnlineVidAudio = !isLocalVidAudio && OnlineVideoPip.active && OnlineVideoPip.audioOnly
                 AnimatedVisibility(
-                    visible = !selecting && !searchOpen && (AudioEngine.hasTrack || (LocalVideoPip.active && LocalVideoPip.audioOnly)),
+                    visible = !selecting && !searchOpen && (AudioEngine.hasTrack || isLocalVidAudio || isOnlineVidAudio),
                     enter = fadeIn(tween(120, easing = AurexMotion.EaseApple)) +
                         slideInVertically(AurexMotion.SlideInSpring) { it / 2 } +
                         scaleIn(AurexMotion.SpringBloom, initialScale = 0.95f),
                     exit = fadeOut(tween(85, easing = AurexMotion.EaseExit)) +
                         slideOutVertically(tween(85, easing = AurexMotion.EaseExit)) { it / 2 }
                 ) {
-                    val isVidAudio = LocalVideoPip.active && LocalVideoPip.audioOnly
                     MediaNowPlayingMiniBar(
-                        isVideoAudio = isVidAudio,
+                        isVideoAudio = isLocalVidAudio || isOnlineVidAudio,
+                        isOnlineVideoAudio = isOnlineVidAudio,
                         onOpen = {
                             Haptics.fire(view, Hx.WINDOW_OPEN)
-                            if (isVidAudio) {
-                                LocalVideoPip.openFullPlayer(ctx)
-                            } else {
-                                val openIntent = Intent(ctx, AudioPlayerActivity::class.java)
-                                    .putExtra(AudioPlayerActivity.EXTRA_OPEN_CURRENT, true)
-                                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                                val opts = android.app.ActivityOptions.makeCustomAnimation(
-                                    ctx, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit
-                                ).toBundle()
-                                runCatching { ctx.startActivity(openIntent, opts) }
-                                    .onFailure { runCatching { ctx.startActivity(openIntent) } }
+                            when {
+                                isLocalVidAudio -> LocalVideoPip.openFullPlayer(ctx)
+                                isOnlineVidAudio -> OnlineVideoPip.openFullPlayer(ctx)
+                                else -> {
+                                    val openIntent = Intent(ctx, AudioPlayerActivity::class.java)
+                                        .putExtra(AudioPlayerActivity.EXTRA_OPEN_CURRENT, true)
+                                        .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                    val opts = android.app.ActivityOptions.makeCustomAnimation(
+                                        ctx, R.anim.aurex_fast_enter, R.anim.aurex_fast_exit
+                                    ).toBundle()
+                                    runCatching { ctx.startActivity(openIntent, opts) }
+                                        .onFailure { runCatching { ctx.startActivity(openIntent) } }
+                                }
                             }
                         },
                         onRestorePip = {
                             Haptics.fire(view, Hx.WINDOW_OPEN)
-                            LocalVideoPip.restoreVideoPip()
+                            if (isOnlineVidAudio) OnlineVideoPip.restoreVideoPip() else LocalVideoPip.restoreVideoPip()
                         },
                         onToggle = {
-                            val willPlay = if (isVidAudio) !LocalVideoPip.isPlaying else !AudioEngine.isPlaying
+                            val willPlay = when {
+                                isLocalVidAudio -> !LocalVideoPip.isPlaying
+                                isOnlineVidAudio -> !OnlineVideoPip.isPlaying
+                                else -> !AudioEngine.isPlaying
+                            }
                             Haptics.fire(view, if (willPlay) Hx.TOGGLE_ON else Hx.TOGGLE_OFF)
-                            if (isVidAudio) LocalVideoPip.togglePlay() else AudioEngine.togglePlayPause()
+                            when {
+                                isLocalVidAudio -> LocalVideoPip.togglePlay()
+                                isOnlineVidAudio -> OnlineVideoPip.togglePlay()
+                                else -> AudioEngine.togglePlayPause()
+                            }
                         },
                         onNext = {
                             Haptics.fire(view, Hx.TICK)
-                            if (isVidAudio) LocalVideoPip.playNext() else AudioEngine.skipNext()
+                            when {
+                                isLocalVidAudio -> LocalVideoPip.playNext()
+                                isOnlineVidAudio -> OnlineVideoPip.playNext()
+                                else -> AudioEngine.skipNext()
+                            }
                         },
                         onClose = {
                             Haptics.fire(view, Hx.WINDOW_CLOSE)
-                            if (isVidAudio) LocalVideoPip.close() else AudioEngine.stopAndClear(ctx)
+                            when {
+                                isLocalVidAudio -> LocalVideoPip.close()
+                                isOnlineVidAudio -> OnlineVideoPip.close()
+                                else -> AudioEngine.stopAndClear(ctx)
+                            }
                         }
                     )
                 }
@@ -2183,11 +2652,6 @@ private fun MediaHubScreen(
                 if (isSelMode && inVault) {
                     VaultBulkActionBar(
                         accent = style.accent,
-                        onPlay = {
-                            val targets = selectedVaultItems
-                            selectedIds = emptySet()
-                            if (targets.isNotEmpty()) onLaunchVaultPlayer(targets, 0)
-                        },
                         onUnhide = {
                             val targets = selectedVaultItems
                             selectedIds = emptySet()
@@ -2232,6 +2696,52 @@ private fun MediaHubScreen(
                             if (targets.isNotEmpty()) confirmDeleteVaultItems = targets
                         }
                     )
+                } else if (isSelMode && inContinueWatching) {
+                    val selLocal = selectedCwItems.filterIsInstance<ContinueWatchItem.Local>().map { it.entry }
+                    val selOnline = selectedCwItems.filterIsInstance<ContinueWatchItem.Online>().map { it.item }
+                    val allLocal = selectedCwItems.isNotEmpty() && selOnline.isEmpty()
+                    ContinueWatchingBulkActionBar(
+                        accent = style.accent,
+                        showHide = allLocal,
+                        showCopy = !allLocal && selOnline.isNotEmpty(),
+                        onCopyOrHide = {
+                            selectedIds = emptySet()
+                            if (allLocal) {
+                                onHideVideos(selLocal)
+                            } else if (selOnline.isNotEmpty()) {
+                                val links = selOnline.mapNotNull { it.pageUrl.ifBlank { it.streamUrl }.takeIf { u -> u.isNotBlank() } }.joinToString("\n")
+                                if (links.isNotBlank()) {
+                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("URL", links))
+                                    Haptics.fire(view, Hx.SUCCESS)
+                                    onToast(if (selOnline.size == 1) "Link copied" else "${selOnline.size} links copied")
+                                }
+                            }
+                        },
+                        onShare = {
+                            selectedIds = emptySet()
+                            when {
+                                selOnline.isNotEmpty() && selLocal.isEmpty() -> MediaHubStore.shareOnlineLinks(ctx, selOnline)
+                                selLocal.isNotEmpty() && selOnline.isEmpty() -> MediaHubStore.shareEntries(ctx, selLocal)
+                                selOnline.isNotEmpty() -> MediaHubStore.shareOnlineLinks(ctx, selOnline)
+                            }
+                        },
+                        onRemove = {
+                            val totalRemoved = selectedCwItems.size
+                            if (selOnline.isNotEmpty()) MediaHubStore.removeOnlineWatches(ctx, selOnline.map { it.key }.toSet())
+                            if (selLocal.isNotEmpty()) MediaHubStore.removeLocalRecents(ctx, selLocal)
+                            recentUris = MediaHubStore.recentUris(ctx)
+                            recentTsMap = MediaHubStore.recentTimestamps(ctx)
+                            onlineWatchList = MediaHubStore.onlineWatchHistory(ctx)
+                            progressTick++
+                            selectedIds = emptySet()
+                            Haptics.fire(view, Hx.WARN)
+                            onToast(
+                                if (totalRemoved == 1) "Removed from Continue watching"
+                                else "Removed $totalRemoved items from Continue watching"
+                            )
+                        }
+                    )
                 } else if (isSelMode) {
                     val inPl = insideCustomPlaylistObj
                     MediaBulkActionBar(
@@ -2242,18 +2752,6 @@ private fun MediaHubScreen(
                             val targets = selectedEntries
                             selectedIds = emptySet()
                             onHideVideos(targets)
-                        },
-                        onPlay = {
-                            val targets = selectedEntries
-                            selectedIds = emptySet()
-                            if (targets.isNotEmpty()) {
-                                if (targets.first().isVideo) {
-                                    MediaHubStore.launchVideoQueue(ctx, targets, 0)
-                                    recentUris = MediaHubStore.recentUris(ctx)
-                                } else {
-                                    MediaHubStore.launchAudioQueue(ctx, targets, 0, shuffle = false)
-                                }
-                            }
                         },
                         onPlaylist = {
                             val targets = selectedEntries
@@ -2398,12 +2896,12 @@ private fun MediaHubScreen(
                 }
             }
 
-            // ── Clean Floating Item Action Menu (NO duplicate Share/Delete when swipe is enabled!) ──
+            // ── Clean Floating Item Action Menu (local files; NO popup window on Continue Watching online cards!) ──
             var shownActionEntry by remember { mutableStateOf<MediaEntry?>(null) }
-            if (actionEntry != null) shownActionEntry = actionEntry
+    if (actionEntry != null) shownActionEntry = actionEntry
             LiquidFloatingWindow(
                 visible = actionEntry != null,
-                onDismiss = { actionEntry = null },
+                onDismiss = { actionEntry = null; actionEntryFromCw = false },
                 fromTop = false,
                 anchorOffset = 82.dp
             ) {
@@ -2435,6 +2933,30 @@ private fun MediaHubScreen(
                             }
                         }
                         if (entry.isVideo) {
+                            val savedPos = MediaHubStore.savedProgressMs(ctx, entry)
+                            if (savedPos > 4_000L) {
+                                MediaActionRow(AppleIcons.Refresh, "Play from start (0:00)", TextPrimary) {
+                                    actionEntry = null
+                                    actionEntryFromCw = false
+                                    MediaHubStore.resetLocalProgress(ctx, listOf(entry))
+                                    progressTick++
+                                    MediaHubStore.launchVideo(ctx, entry)
+                                    recentUris = MediaHubStore.recentUris(ctx)
+                                    recentTsMap = MediaHubStore.recentTimestamps(ctx)
+                                }
+                            }
+                            if (actionEntryFromCw || savedPos > 4_000L || entry.uri in recentUris) {
+                                MediaActionRow(AppleIcons.History, "Remove from Continue watching", WarnText) {
+                                    actionEntry = null
+                                    actionEntryFromCw = false
+                                    MediaHubStore.removeLocalRecent(ctx, entry)
+                                    recentUris = MediaHubStore.recentUris(ctx)
+                                    recentTsMap = MediaHubStore.recentTimestamps(ctx)
+                                    progressTick++
+                                    Haptics.fire(view, Hx.WARN)
+                                    onToast("Removed from Continue watching")
+                                }
+                            }
                             MediaActionRow(AppleIcons.MusicNote, "Play as audio", MusicRed) {
                                 actionEntry = null
                                 MediaHubStore.launchVideoAsAudio(ctx, entry)
@@ -2682,7 +3204,7 @@ private fun MediaHubScreen(
                 visible = toastText != null,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
+                    .comfortableNavBarsPadding()
                     .padding(bottom = 84.dp, start = 24.dp, end = 24.dp),
                 enter = fadeIn(tween(145, easing = AurexMotion.EaseApple)) +
                     slideInVertically(AurexMotion.SlideInSpring) { it / 2 } +
@@ -2710,6 +3232,8 @@ private fun MediaHubScreen(
             }
         }
     }
+
+
 }
 
 // ── Top Floating Glass Header & Selection Header ─────────────────────────────
@@ -2730,13 +3254,7 @@ private fun MediaHubTopBar(
     LaunchedEffect(Unit) {
         if (!PerfTier.low) enter.animateTo(1f, spring(dampingRatio = 0.85f, stiffness = 460f))
     }
-    val spinAnim = rememberInfiniteTransition(label = "mhScanSpin")
-    val spinDeg by spinAnim.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart),
-        label = "mhScanDeg"
-    )
+    // Refresh spin transition is strictly isolated inside SpinningRefreshIconButton (0 Hz idle!)
 
     Row(
         modifier
@@ -2745,14 +3263,14 @@ private fun MediaHubTopBar(
                 alpha = enter.value.coerceIn(0f, 1f)
                 translationY = -8.dp.toPx() * (1f - enter.value)
             }
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         if (showBack) {
             Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
                 GlassIconButton(
                     AppleIcons.ArrowBack, "Back",
-                    onClick = onBack, size = 42.dp, iconSize = 19.dp, filled = false
+                    onClick = onBack, size = 44.dp, iconSize = 20.dp, filled = false
                 )
             }
         } else {
@@ -2761,26 +3279,26 @@ private fun MediaHubTopBar(
                 contentDescription = "Aurex Player",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(42.dp)
+                    .size(44.dp)
                     .clip(CircleShape)
                     .border(0.75.dp, Color.White.copy(alpha = 0.28f), CircleShape)
             )
         }
-        Spacer(Modifier.width(11.dp))
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 title,
                 color = TextPrimary,
-                fontSize = 22.sp,
+                fontSize = 24.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.2).sp,
+                letterSpacing = 0.2.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
                 subtitle,
                 color = TextSecondary,
-                fontSize = 12.sp,
+                fontSize = 12.5.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -2794,21 +3312,14 @@ private fun MediaHubTopBar(
         ) {
             GlassIconButton(
                 AppleIcons.SwapVert, "Sort",
-                onClick = onSort, size = 38.dp, iconSize = 18.dp, filled = false
+                onClick = onSort, size = 40.dp, iconSize = 19.dp, filled = false
             )
-            GlassIconButton(
-                AppleIcons.Refresh, "Refresh",
-                onClick = onRefresh,
-                size = 38.dp,
-                iconSize = 18.dp,
-                filled = false,
-                modifier = if (scanning) Modifier.graphicsLayer { rotationZ = spinDeg } else Modifier
-            )
+            SpinningRefreshIconButton(scanning = scanning, onClick = onRefresh)
             GlassIconButton(
                 AppleIcons.Settings, "Player settings",
                 onClick = onSettings,
-                size = 38.dp,
-                iconSize = 18.dp,
+                size = 40.dp,
+                iconSize = 19.dp,
                 filled = false
             )
         }
@@ -2816,40 +3327,27 @@ private fun MediaHubTopBar(
 }
 
 @Composable
-private fun MediaSelectionTopBar(
-    count: Int,
-    allSelected: Boolean,
-    accent: Color,
-    onToggleSelectAll: () -> Unit,
-    onClose: () -> Unit
-) {
-    Row(
+private fun SpinningRefreshIconButton(scanning: Boolean, onClick: () -> Unit) {
+    val spinMod = if (scanning) {
+        val spinAnim = rememberInfiniteTransition(label = "mhScanSpin")
+        val spinDegState = spinAnim.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing), RepeatMode.Restart),
+            label = "mhScanDeg"
+        )
+        Modifier.graphicsLayer { rotationZ = spinDegState.value }
+    } else {
         Modifier
-            .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(Modifier.liquidGlass(CircleShape, 1.02f, 0f, reactive = false)) {
-            GlassIconButton(
-                AppleIcons.Close, "Cancel selection",
-                onClick = onClose, size = 42.dp, iconSize = 18.dp, filled = false
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        Text(
-            "$count selected",
-            color = TextPrimary,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.2).sp,
-            modifier = Modifier.weight(1f)
-        )
-        GlassPillButton(
-            text = if (allSelected) "Deselect all" else "Select all",
-            onClick = onToggleSelectAll,
-            accentColor = if (allSelected) accent else null
-        )
     }
+    GlassIconButton(
+        AppleIcons.Refresh, "Refresh",
+        onClick = onClick,
+        size = 40.dp,
+        iconSize = 19.dp,
+        filled = false,
+        modifier = spinMod
+    )
 }
 
 // ── Bottom Dock & Multi-Select Bulk Action Bar ───────────────────────────────
@@ -2860,57 +3358,22 @@ private fun MediaBulkActionBar(
     inCustomPlaylist: Boolean,
     canHide: Boolean = false,
     onHide: () -> Unit = {},
-    onPlay: () -> Unit,
     onPlaylist: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit
 ) {
-    Row(
-        Modifier
-            .widthIn(max = 520.dp)
-            .fillMaxWidth()
-            .liquidGlass(Capsule, 1.14f, 0.05f, reactive = false)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        BulkActionBtn(AppleIcons.PlayArrow, "Play", accent, Modifier.weight(1f), onPlay)
-        BulkActionBtn(
+    UnifiedSelectionActionBar {
+        UnifiedSelectionAction(
             if (inCustomPlaylist) AppleIcons.Remove else AppleIcons.QueueMusic,
             if (inCustomPlaylist) "Remove" else "Playlist",
             if (inCustomPlaylist) WarnText else TextPrimary,
-            Modifier.weight(1f),
-            onPlaylist
+            onClick = onPlaylist
         )
         if (canHide) {
-            BulkActionBtn(AppleIcons.Lock, "Hide", accent, Modifier.weight(1f), onHide)
+            UnifiedSelectionAction(AppleIcons.Lock, "Hide", accent, onClick = onHide)
         }
-        BulkActionBtn(AppleIcons.Share, "Share", TextPrimary, Modifier.weight(1f), onShare)
-        BulkActionBtn(AppleIcons.Delete, "Delete", BadText, Modifier.weight(1f), onDelete)
-    }
-}
-
-@Composable
-private fun BulkActionBtn(
-    icon: ImageVector,
-    label: String,
-    tint: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    GlowPress(
-        onClick = onClick,
-        shape = Capsule,
-        modifier = modifier
-    ) {
-        Column(
-            Modifier.fillMaxWidth().padding(vertical = 5.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Icon(icon, label, tint = tint, modifier = Modifier.size(19.dp))
-            Text(label, color = tint, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-        }
+        UnifiedSelectionAction(AppleIcons.Share, "Share", TextPrimary, onClick = onShare)
+        UnifiedSelectionAction(AppleIcons.Delete, "Delete", BadText, onClick = onDelete)
     }
 }
 
@@ -2994,7 +3457,7 @@ private fun MediaHubBottomDock(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val slidePos by animateFloatAsState(
+                val slidePosState = animateFloatAsState(
                     targetValue = if (activeTab == MediaHubTab.VIDEOS) 0f else 1f,
                     animationSpec = AurexMotion.SpringFluid,
                     label = "mhTabSlide"
@@ -3016,7 +3479,7 @@ private fun MediaHubBottomDock(
                         Modifier
                             .width(slotW)
                             .fillMaxHeight()
-                            .graphicsLayer { translationX = slotW.toPx() * slidePos }
+                            .graphicsLayer { translationX = slotW.toPx() * slidePosState.value }
                             .clip(Capsule)
                             .background(pillTint.copy(alpha = if (dark) 0.24f else 0.16f), Capsule)
                             .border(0.75.dp, pillTint.copy(alpha = 0.42f), Capsule)
@@ -3171,19 +3634,584 @@ private fun PermissionPromptCard(
 
 // ── Video Cards & Selectable Rows ────────────────────────────────────────────
 
+private sealed class ContinueWatchItem {
+    abstract val itemKey: String
+    abstract val sortAtMs: Long
+    abstract val displayTitle: String
+    abstract val totalDurationMs: Long
+    val selectId: Int get() = itemKey.hashCode()
+
+    data class Local(val entry: MediaEntry, val posMs: Long, override val sortAtMs: Long) : ContinueWatchItem() {
+        override val itemKey: String get() = "loc:${entry.uri}"
+        override val displayTitle: String get() = entry.title
+        override val totalDurationMs: Long get() = entry.durationMs
+    }
+
+    data class Online(val item: OnlineWatchItem) : ContinueWatchItem() {
+        override val itemKey: String get() = "web:${item.key}"
+        override val sortAtMs: Long get() = item.watchedAtMs
+        override val displayTitle: String get() = item.title
+        override val totalDurationMs: Long get() = item.durationMs
+    }
+}
+
+private fun formatRelativeWatchedTime(tsMs: Long): String {
+    if (tsMs <= 0L) return ""
+    val diff = (System.currentTimeMillis() - tsMs).coerceAtLeast(0L)
+    val mins = diff / 60_000L
+    val hours = diff / 3_600_000L
+    val days = diff / 86_400_000L
+    return when {
+        mins < 2L -> "Just now"
+        mins < 60L -> "${mins}m ago"
+        hours < 24L -> "${hours}h ago"
+        days == 1L -> "Yesterday"
+        days < 7L -> "${days}d ago"
+        else -> "${days / 7}w ago"
+    }
+}
+
+@Composable
+private fun ContinueWatchingBulkActionBar(
+    accent: Color,
+    showHide: Boolean,
+    showCopy: Boolean,
+    onCopyOrHide: () -> Unit,
+    onShare: () -> Unit,
+    onRemove: () -> Unit
+) {
+    UnifiedSelectionActionBar {
+        if (showHide) {
+            UnifiedSelectionAction(AppleIcons.Lock, "Hide", accent, onClick = onCopyOrHide)
+        } else if (showCopy) {
+            UnifiedSelectionAction(AppleIcons.ContentCopy, "Copy", TextPrimary, onClick = onCopyOrHide)
+        }
+        UnifiedSelectionAction(AppleIcons.Share, "Share", TextPrimary, onClick = onShare)
+        UnifiedSelectionAction(AppleIcons.Delete, "Remove", BadText, onClick = onRemove)
+    }
+}
+
+@Composable
+private fun ContinueWatchingHistoryRow(
+    cw: ContinueWatchItem,
+    accent: Color,
+    selecting: Boolean,
+    selected: Boolean,
+    scrollTrack: GlassScrollState,
+    onTap: () -> Unit,
+    onMore: () -> Unit
+) {
+    val dark = LocalPalette.current.dark
+    val ctx = LocalContext.current
+    val cardShape = VerticalCardShape
+    val isOnline = cw is ContinueWatchItem.Online
+    val posMs = when (cw) {
+        is ContinueWatchItem.Online -> cw.item.positionMs
+        is ContinueWatchItem.Local -> cw.posMs
+    }
+    val durMs = cw.totalDurationMs
+    val frac = if (durMs > 0L && posMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0.03f, 0.98f) else 0f
+    val durLabel = MediaHubStore.formatDuration(durMs)
+    val leftLabel = if (posMs > 5_000L && durMs > posMs) "${MediaHubStore.formatDuration(durMs - posMs)} left" else ""
+    val agoLabel = remember(cw.sortAtMs) { formatRelativeWatchedTime(cw.sortAtMs) }
+
+    val onlineItem = (cw as? ContinueWatchItem.Online)?.item
+    var ytBmp by remember(onlineItem?.pageUrl) {
+        mutableStateOf(onlineItem?.pageUrl?.let { u -> YtThumb.idOf(u)?.let { MediaThumbCache.peek("yt:$it") } })
+    }
+    LaunchedEffect(onlineItem?.pageUrl) {
+        val pg = onlineItem?.pageUrl ?: return@LaunchedEffect
+        if (ytBmp == null && YtThumb.idOf(pg) != null) {
+            ytBmp = MediaThumbCache.loadOnlineThumb(ctx, pg)
+        }
+    }
+    val onlineImgBmp = remember(ytBmp) { ytBmp?.takeIf { !it.isRecycled }?.asImageBitmap() }
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .liquidScrollCard(scrollTrack, edgeScale = 0.022f)
+            .groupedSurface(cardShape, reactive = false)
+            .selectableCardHighlight(selected = selected, accent = accent)
+            .tapOrHold(
+                onHold = {},
+                holdEnabled = false,
+                tapKind = if (selecting) (if (selected) Hx.TOGGLE_OFF else Hx.TOGGLE_ON) else Hx.TAP,
+                onTap = onTap
+            )
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SelectableDotSlot(selecting = selecting, selected = selected, accent = accent, endSpace = 10.dp)
+            Box(
+                Modifier
+                    .width(110.dp)
+                    .aspectRatio(16f / 10f)
+                    .clip(RoundedCornerShape(13.dp))
+                    .background(
+                        Brush.linearGradient(
+                            listOf(
+                                accent.copy(alpha = 0.24f),
+                                Color(0xFF131826),
+                                Color(0xFF0A0D16)
+                            )
+                        )
+                    )
+            ) {
+                when (cw) {
+                    is ContinueWatchItem.Local -> {
+                        MediaThumbnail(cw.entry, AppleIcons.Video, accent, Modifier.fillMaxSize())
+                        val resBadge = MediaHubStore.resTag(cw.entry.width, cw.entry.height)
+                        if (resBadge.isNotEmpty()) {
+                            Text(
+                                resBadge,
+                                color = Color.White,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(4.dp)
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(accent.copy(alpha = 0.85f))
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    is ContinueWatchItem.Online -> {
+                        val siteLabel = remember(cw.item.host) { friendlySiteName(cw.item.host) }
+                        if (onlineImgBmp != null) {
+                            Image(
+                                bitmap = onlineImgBmp,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                SiteBadge(cw.item.host.ifBlank { "Web" }, 34.dp, siteLabel)
+                            }
+                        }
+                        Box(
+                            Modifier
+                                .align(Alignment.TopStart)
+                                .padding(4.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(accent.copy(alpha = 0.88f))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Text("WEB", color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Black, letterSpacing = 0.3.sp)
+                        }
+                    }
+                }
+                if (durLabel.isNotEmpty()) {
+                    Text(
+                        durLabel,
+                        color = Color.White,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(4.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color.Black.copy(alpha = 0.68f))
+                            .padding(horizontal = 4.dp, vertical = 1.5.dp)
+                    )
+                }
+                if (frac > 0f) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(Color.White.copy(alpha = 0.24f))
+                    ) {
+                        Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(accent))
+                    }
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    cw.displayTitle,
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    lineHeight = 18.sp
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (isOnline) {
+                        Icon(AppleIcons.Language, null, tint = accent, modifier = Modifier.size(11.5.dp))
+                    }
+                    val sourceLabel = when (cw) {
+                        is ContinueWatchItem.Online -> friendlySiteName(cw.item.host)
+                        is ContinueWatchItem.Local -> cw.entry.folderName
+                    }
+                    val metaText = listOfNotNull(
+                        sourceLabel.takeIf { it.isNotBlank() },
+                        leftLabel.takeIf { it.isNotBlank() },
+                        agoLabel.takeIf { it.isNotBlank() }
+                    ).joinToString(" · ")
+                    Text(
+                        metaText,
+                        color = TextSecondary,
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            if (!selecting) {
+                GlassIconButton(
+                    if (isOnline) AppleIcons.ContentCopy else AppleIcons.MoreVert,
+                    if (isOnline) "Copy link" else "More",
+                    onClick = onMore,
+                    size = 36.dp,
+                    iconSize = if (isOnline) 16.dp else 17.dp,
+                    tint = TextSecondary,
+                    filled = false
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Smooth 120 FPS swipe-UP-only dismiss wrapper for Continue Watching carousel cards:
+ *  - Horizontal drag -> yields cleanly to the parent LazyRow.
+ *  - Downward drag -> yields cleanly to parent LazyColumn / Private Vault pull-down.
+ *  - Long-press -> yields cleanly to card's Hold-to-Copy-Link gesture.
+ *  - Upward drag past threshold (or quick upward flick) -> glides card out & removes from history.
+ */
+@Composable
+private fun SwipeUpDeleteCard(
+    itemKey: Any,
+    onDelete: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val onDeleteNow by rememberUpdatedState(onDelete)
+    val density = LocalDensity.current
+    val threshPx = with(density) { 46.dp.toPx() }
+    val flickMinPx = with(density) { 20.dp.toPx() }
+    val cardShape = VerticalCardShape
+
+    val offsetY = remember(itemKey) { Animatable(0f) }
+    var liveY by remember(itemKey) { mutableFloatStateOf(0f) }
+    var dragging by remember(itemKey) { mutableStateOf(false) }
+    var armed by remember(itemKey) { mutableStateOf(false) }
+    var closing by remember(itemKey) { mutableStateOf(false) }
+
+    val curY = if (dragging) liveY else offsetY.value
+    val swipeFrac = ((-curY) / threshPx).coerceIn(0f, 1f)
+    val armedPopState = animateFloatAsState(
+        if (armed) 1.22f else 1f,
+        spring(dampingRatio = 0.48f, stiffness = 540f),
+        label = "cwSwipeUpPop"
+    )
+
+    Box(
+        modifier
+            .pointerInput(itemKey) {
+                val slop = viewConfiguration.touchSlop * 0.90f
+                val longPressMs = viewConfiguration.longPressTimeoutMillis
+                val tracker = VelocityTracker()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (closing) return@awaitEachGesture
+                    val downTime = down.uptimeMillis
+                    tracker.resetTracking()
+                    tracker.addPosition(downTime, down.position)
+                    var started = false
+                    var accX = 0f
+                    var accY = 0f
+                    armed = false
+
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!ch.pressed) {
+                            if (started) ch.consume()
+                            break
+                        }
+                        val delta = ch.positionChange()
+                        tracker.addPosition(ch.uptimeMillis, ch.position)
+
+                        if (!started) {
+                            if (ch.isConsumed) break
+                            if (ch.uptimeMillis - downTime >= longPressMs) break
+                            accX += delta.x
+                            accY += delta.y
+                            if (abs(accX) > slop && abs(accX) >= abs(accY)) break
+                            if (accY > slop && accY >= abs(accX)) break
+                            if (accY < -slop && (-accY) > abs(accX) * 1.30f) {
+                                started = true
+                                dragging = true
+                                ch.consume()
+                                Haptics.fire(view, Hx.PRESS)
+                                scope.launch { offsetY.stop() }
+                                liveY = accY.coerceIn(-210f, 0f)
+                            }
+                        } else {
+                            ch.consume()
+                            val next = (liveY + delta.y).coerceIn(-210f, 0f)
+                            liveY = next
+                            val nowArmed = (-next) >= threshPx
+                            if (nowArmed != armed) {
+                                armed = nowArmed
+                                Haptics.fire(view, if (nowArmed) Hx.THRESHOLD else Hx.TICK)
+                            }
+                        }
+                    }
+
+                    if (started && !closing) {
+                        val finalY = liveY
+                        val vy = tracker.calculateVelocity().y
+                        val flickUp = finalY <= -flickMinPx && vy <= -550f
+                        val shouldDelete = (-finalY) >= threshPx || flickUp
+                        dragging = false
+                        armed = false
+                        if (shouldDelete) {
+                            closing = true
+                            Haptics.fire(view, Hx.WARN)
+                            scope.launch {
+                                offsetY.snapTo(finalY)
+                                offsetY.animateTo(-250f, tween(145, easing = FastOutLinearInEasing))
+                                onDeleteNow()
+                            }
+                        } else {
+                            scope.launch {
+                                offsetY.snapTo(finalY)
+                                liveY = 0f
+                                offsetY.animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 520f))
+                            }
+                        }
+                    }
+                }
+            }
+    ) {
+        if (swipeFrac > 0.06f) {
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .clip(cardShape)
+                    .background(Bad.copy(alpha = 0.16f + 0.24f * swipeFrac), cardShape),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+                Row(
+                    Modifier
+                        .padding(bottom = 14.dp)
+                        .graphicsLayer {
+                            val sc = (0.78f + 0.22f * swipeFrac) * armedPopState.value
+                            scaleX = sc
+                            scaleY = sc
+                            alpha = (swipeFrac * 1.35f).coerceIn(0f, 1f)
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(AppleIcons.Delete, "Remove from history", tint = Color.White, modifier = Modifier.size(16.dp))
+                    Text("Remove", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        Box(
+            Modifier.graphicsLayer {
+                if (curY != 0f) {
+                    translationY = curY
+                    val sc = 1f - 0.03f * swipeFrac
+                    scaleX = sc
+                    scaleY = sc
+                    alpha = (1f - 0.45f * swipeFrac).coerceIn(0.35f, 1f)
+                }
+            }
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun OnlineContinueWatchingCard(
+    item: OnlineWatchItem,
+    accent: Color,
+    onPlay: () -> Unit,
+    onOpenWebsite: () -> Unit,
+    onHold: () -> Unit
+) {
+    val frac = if (item.durationMs > 0L && item.positionMs > 0L) {
+        (item.positionMs.toFloat() / item.durationMs.toFloat()).coerceIn(0.03f, 0.98f)
+    } else 0f
+    val ctx = LocalContext.current
+    val cardShape = VerticalCardShape
+    val topShape = RoundedCornerShape(topStart = VerticalCardRadius, topEnd = VerticalCardRadius)
+    val bottomShape = RoundedCornerShape(bottomStart = VerticalCardRadius, bottomEnd = VerticalCardRadius)
+    var ytBmp by remember(item.pageUrl) {
+        mutableStateOf(YtThumb.idOf(item.pageUrl)?.let { MediaThumbCache.peek("yt:$it") })
+    }
+    LaunchedEffect(item.pageUrl) {
+        if (ytBmp == null && YtThumb.idOf(item.pageUrl) != null) {
+            ytBmp = MediaThumbCache.loadOnlineThumb(ctx, item.pageUrl)
+        }
+    }
+    val imgBmp = remember(ytBmp) { ytBmp?.takeIf { !it.isRecycled }?.asImageBitmap() }
+    val siteLabel = remember(item.host) { friendlySiteName(item.host) }
+
+    Column(
+        Modifier
+            .width(184.dp)
+            .groupedSurface(cardShape, reactive = false)
+    ) {
+        // Thumbnail tap -> play video directly in player (long-press -> Copy video link)
+        GlowPress(
+            onClick = onPlay,
+            onLongClick = onHold,
+            longPressHaptic = Hx.SUCCESS,
+            shape = topShape,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(topShape)
+                .background(
+                    Brush.linearGradient(
+                        listOf(
+                            accent.copy(alpha = 0.28f),
+                            Color(0xFF131826),
+                            Color(0xFF0A0D16)
+                        )
+                    )
+                )
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                if (imgBmp != null) {
+                    Image(
+                        bitmap = imgBmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        SiteBadge(item.host.ifBlank { "Web" }, 44.dp, siteLabel)
+                    }
+                }
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color.Black.copy(alpha = 0.14f),
+                                0.55f to Color.Transparent,
+                                1f to Color.Black.copy(alpha = 0.76f)
+                            )
+                        )
+                )
+                Box(
+                    Modifier
+                        .align(Alignment.Center)
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.54f), CircleShape)
+                        .border(0.8.dp, Color.White.copy(alpha = 0.38f), CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(AppleIcons.PlayArrow, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                val dur = MediaHubStore.formatDuration(item.durationMs)
+                if (dur.isNotEmpty()) {
+                    Text(
+                        dur,
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.65f))
+                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
+                if (frac > 0f) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(Color.White.copy(alpha = 0.25f))
+                    ) {
+                        Box(Modifier.fillMaxWidth(frac).fillMaxHeight().background(accent))
+                    }
+                }
+            }
+        }
+        // Name / site tap -> open website in Aurex Browser (long-press -> Copy video link)
+        GlowPress(
+            onClick = onOpenWebsite,
+            onLongClick = onHold,
+            longPressHaptic = Hx.SUCCESS,
+            shape = bottomShape,
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(bottomShape)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
+                Text(
+                    item.title,
+                    color = TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 1.dp)
+                )
+                Spacer(Modifier.height(2.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(AppleIcons.Language, null, tint = accent, modifier = Modifier.size(11.dp))
+                    Text(
+                        if (item.positionMs > 5_000L && item.durationMs > item.positionMs)
+                            "$siteLabel · ${MediaHubStore.formatDuration(item.durationMs - item.positionMs)} left"
+                        else siteLabel,
+                        color = TextSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ContinueWatchingCard(
     entry: MediaEntry,
     progressMs: Long,
     accent: Color,
     onPlay: () -> Unit,
-    onMore: () -> Unit
+    onHold: () -> Unit
 ) {
     val frac = if (entry.durationMs > 0L && progressMs > 0L) (progressMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0.03f, 0.98f) else 0f
-    val cardShape = RoundedCornerShape(18.dp)
+    val cardShape = VerticalCardShape
     GlowPress(
         onClick = onPlay,
-        onLongClick = onMore,
+        onLongClick = onHold,
+        longPressHaptic = Hx.SUCCESS,
         shape = cardShape,
         modifier = Modifier
             .width(184.dp)
@@ -3255,15 +4283,21 @@ private fun ContinueWatchingCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    if (progressMs > 5_000L && entry.durationMs > progressMs)
-                        "${MediaHubStore.formatDuration(entry.durationMs - progressMs)} left"
-                    else entry.folderName,
-                    color = TextSecondary,
-                    fontSize = 10.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(AppleIcons.FolderZip, null, tint = TextTertiary, modifier = Modifier.size(11.dp))
+                    Text(
+                        if (progressMs > 5_000L && entry.durationMs > progressMs)
+                            "${MediaHubStore.formatDuration(entry.durationMs - progressMs)} left"
+                        else entry.folderName,
+                        color = TextSecondary,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
         }
     }
@@ -3277,7 +4311,7 @@ private fun VideoFolderCard(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    val cardShape = RoundedCornerShape(20.dp)
+    val cardShape = VerticalCardShape
     GlowPress(
         onClick = onClick,
         shape = cardShape,
@@ -3357,18 +4391,13 @@ private fun VideoMediaRow(
     val frac = if (entry.durationMs > 0L && progressMs > 0L) (progressMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0.03f, 0.98f) else 0f
     val resBadge = MediaHubStore.resTag(entry.width, entry.height)
     val dur = MediaHubStore.formatDuration(entry.durationMs)
-    val cardShape = RoundedCornerShape(20.dp)
+    val cardShape = VerticalCardShape
     Box(
         Modifier
             .fillMaxWidth()
             .liquidScrollCard(scrollTrack, edgeScale = 0.022f)
             .groupedSurface(cardShape, reactive = false)
-            .then(
-                if (selected) Modifier
-                    .background(accent.copy(alpha = if (dark) 0.16f else 0.10f), cardShape)
-                    .border(1.2.dp, accent.copy(alpha = 0.65f), cardShape)
-                else Modifier
-            )
+            .selectableCardHighlight(selected = selected, accent = accent)
             .tapOrHold(
                 onHold = {},
                 holdEnabled = false,
@@ -3380,16 +4409,7 @@ private fun VideoMediaRow(
             Modifier.fillMaxWidth().padding(start = 10.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AnimatedVisibility(
-                visible = selecting,
-                enter = fadeIn(tween(150)) + expandHorizontally(spring(dampingRatio = 0.85f, stiffness = 500f)),
-                exit = fadeOut(tween(100)) + shrinkHorizontally(tween(150))
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SelectDot(selected, accent)
-                    Spacer(Modifier.width(10.dp))
-                }
-            }
+            SelectableDotSlot(selecting = selecting, selected = selected, accent = accent, endSpace = 10.dp)
             Box(
                 Modifier
                     .width(104.dp)
@@ -3509,24 +4529,19 @@ private fun AudioMediaRow(
 ) {
     val view = LocalView.current
     val dark = LocalPalette.current.dark
-    val favScale by animateFloatAsState(
+    val favScaleState = animateFloatAsState(
         targetValue = if (isFav) 1.12f else 1f,
         animationSpec = AurexMotion.SpringBouncy,
         label = "mhFavScale"
     )
     val dur = MediaHubStore.formatDuration(entry.durationMs)
-    val cardShape = RoundedCornerShape(18.dp)
+    val cardShape = VerticalCardShape
     Box(
         Modifier
             .fillMaxWidth()
             .liquidScrollCard(scrollTrack, edgeScale = 0.020f)
             .groupedSurface(cardShape, reactive = false)
-            .then(
-                if (selected) Modifier
-                    .background(MusicRed.copy(alpha = if (dark) 0.16f else 0.10f), cardShape)
-                    .border(1.2.dp, MusicRed.copy(alpha = 0.65f), cardShape)
-                else Modifier
-            )
+            .selectableCardHighlight(selected = selected, accent = MusicRed)
             .tapOrHold(
                 onHold = {},
                 holdEnabled = false,
@@ -3538,16 +4553,7 @@ private fun AudioMediaRow(
             Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp, top = 9.dp, bottom = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AnimatedVisibility(
-                visible = selecting,
-                enter = fadeIn(tween(150)) + expandHorizontally(spring(dampingRatio = 0.85f, stiffness = 500f)),
-                exit = fadeOut(tween(100)) + shrinkHorizontally(tween(150))
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SelectDot(selected, MusicRed)
-                    Spacer(Modifier.width(10.dp))
-                }
-            }
+            SelectableDotSlot(selecting = selecting, selected = selected, accent = MusicRed, endSpace = 10.dp)
             MediaThumbnail(
                 entry = entry,
                 fallbackIcon = AppleIcons.MusicNote,
@@ -3584,7 +4590,7 @@ private fun AudioMediaRow(
                     iconSize = 17.dp,
                     tint = if (isFav) MusicRed else TextTertiary,
                     filled = false,
-                    modifier = Modifier.graphicsLayer { scaleX = favScale; scaleY = favScale }
+                    modifier = Modifier.graphicsLayer { val s = favScaleState.value; scaleX = s; scaleY = s }
                 )
                 GlassIconButton(
                     AppleIcons.MoreVert, "More",
@@ -3605,7 +4611,7 @@ private fun AudioFolderRow(
     scrollTrack: GlassScrollState,
     onClick: () -> Unit
 ) {
-    val cardShape = RoundedCornerShape(18.dp)
+    val cardShape = VerticalCardShape
     GlowPress(
         onClick = onClick,
         shape = cardShape,
@@ -3713,7 +4719,7 @@ private fun CustomPlaylistRow(
     onPlay: () -> Unit,
     onRename: () -> Unit
 ) {
-    val cardShape = RoundedCornerShape(18.dp)
+    val cardShape = VerticalCardShape
     GlowPress(
         onClick = onOpen,
         onLongClick = onRename,
@@ -4289,6 +5295,7 @@ private fun InfoKvRow(k: String, v: String) {
 @Composable
 private fun MediaNowPlayingMiniBar(
     isVideoAudio: Boolean = false,
+    isOnlineVideoAudio: Boolean = false,
     onOpen: () -> Unit,
     onRestorePip: () -> Unit = {},
     onToggle: () -> Unit,
@@ -4297,14 +5304,34 @@ private fun MediaNowPlayingMiniBar(
 ) {
     if (!isVideoAudio && AudioEngine.currentTrack == null) return
     val meta = if (isVideoAudio) null else AudioEngine.activeMeta
-    val playing = if (isVideoAudio) LocalVideoPip.isPlaying else AudioEngine.isPlaying
-    val title = if (isVideoAudio) LocalVideoPip.title else (meta?.title?.ifBlank { AudioEngine.currentTrack?.title ?: "Aurex Player" } ?: (AudioEngine.currentTrack?.title ?: "Aurex Player"))
-    val artist = if (isVideoAudio) "Aurex Player" else meta?.artist.orEmpty().ifBlank { "Aurex Player" }
-    val rawArt = if (isVideoAudio) LocalVideoPip.thumbBmp else meta?.artBmp
+    val playing = when {
+        isOnlineVideoAudio -> OnlineVideoPip.isPlaying
+        isVideoAudio -> LocalVideoPip.isPlaying
+        else -> AudioEngine.isPlaying
+    }
+    val title = when {
+        isOnlineVideoAudio -> OnlineVideoPip.title.ifBlank { "Online video" }
+        isVideoAudio -> LocalVideoPip.title
+        else -> meta?.title?.ifBlank { AudioEngine.currentTrack?.title ?: "Aurex Player" } ?: (AudioEngine.currentTrack?.title ?: "Aurex Player")
+    }
+    val artist = when {
+        isOnlineVideoAudio -> OnlineVideoPip.hostLabel.ifBlank { "Aurex Player" }
+        isVideoAudio -> "Aurex Player"
+        else -> meta?.artist.orEmpty().ifBlank { "Aurex Player" }
+    }
+    val rawArt = when {
+        isOnlineVideoAudio -> OnlineVideoPip.thumbBmp
+        isVideoAudio -> LocalVideoPip.thumbBmp
+        else -> meta?.artBmp
+    }
     val artImg = remember(rawArt) { rawArt?.takeIf { !it.isRecycled }?.asImageBitmap() }
     val dur = if (isVideoAudio) 1L else AudioEngine.durationMs.coerceAtLeast(1L)
     val frac = if (!isVideoAudio && AudioEngine.durationMs > 0L) (AudioEngine.positionMs.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
-    val hasNext = if (isVideoAudio) LocalVideoPip.hasNext else AudioEngine.queue.size > 1
+    val hasNext = when {
+        isOnlineVideoAudio -> OnlineVideoPip.hasNext
+        isVideoAudio -> LocalVideoPip.hasNext
+        else -> AudioEngine.queue.size > 1
+    }
     val barShape = RoundedCornerShape(22.dp)
 
     Box(
@@ -4421,24 +5448,14 @@ private fun MediaNowPlayingMiniBar(
 @Composable
 private fun VaultBulkActionBar(
     accent: Color,
-    onPlay: () -> Unit,
     onUnhide: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit
 ) {
-    Row(
-        Modifier
-            .widthIn(max = 520.dp)
-            .fillMaxWidth()
-            .liquidGlass(Capsule, 1.14f, 0.05f, reactive = false)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        BulkActionBtn(AppleIcons.PlayArrow, "Play", accent, Modifier.weight(1f), onPlay)
-        BulkActionBtn(AppleIcons.Visibility, "Unhide", accent, Modifier.weight(1f), onUnhide)
-        BulkActionBtn(AppleIcons.Share, "Share", TextPrimary, Modifier.weight(1f), onShare)
-        BulkActionBtn(AppleIcons.Delete, "Delete", BadText, Modifier.weight(1f), onDelete)
+    UnifiedSelectionActionBar {
+        UnifiedSelectionAction(AppleIcons.Visibility, "Unhide", accent, onClick = onUnhide)
+        UnifiedSelectionAction(AppleIcons.Share, "Share", TextPrimary, onClick = onShare)
+        UnifiedSelectionAction(AppleIcons.Delete, "Delete", BadText, onClick = onDelete)
     }
 }
 
@@ -4463,6 +5480,7 @@ private fun HiddenVideoVaultView(
 ) {
     val ctx = LocalContext.current
     val listState = rememberLazyListState()
+    RegisterLazyListForScrollCapture(listState)
     LazyColumn(
         state = listState,
         modifier = Modifier
@@ -4474,7 +5492,7 @@ private fun HiddenVideoVaultView(
             .dragSelect(
                 ds = dragSel,
                 listState = listState,
-                ids = { items.map { it.selectId } },
+                ids = remember(items) { val ids = items.map { it.selectId }; { ids } },
                 selection = { selectedIds },
                 onSelection = onSelectedIds
             ),
@@ -4501,7 +5519,7 @@ private fun HiddenVideoVaultView(
                     onDelete = { onDelete(item) },
                     onShare = { onShare(item) },
                     onShareBlocked = {},
-                    cornerDp = 20.dp,
+                    cornerDp = VerticalCardRadius,
                     modifier = Modifier
                         .animateItem(placementSpec = spring(dampingRatio = 0.85f, stiffness = 440f))
                         .trackRow(item.selectId, dragSel)
@@ -4548,19 +5566,14 @@ private fun VaultVideoRow(
         if (dur.isNotEmpty()) add(dur)
         if (item.sizeBytes > 0L) add(formatBytes(item.sizeBytes))
     }.joinToString(" · ")
-    val shape = RoundedCornerShape(20.dp)
+    val shape = VerticalCardShape
 
     Box(
         Modifier
             .fillMaxWidth()
             .liquidScrollCard(scrollTrack, edgeScale = 0.020f)
             .groupedSurface(shape, reactive = false)
-            .then(
-                if (selected) Modifier
-                    .background(accent.copy(alpha = if (dark) 0.16f else 0.10f), shape)
-                    .border(1.2.dp, accent.copy(alpha = 0.65f), shape)
-                else Modifier
-            )
+            .selectableCardHighlight(selected = selected, accent = accent)
             .tapOrHold(
                 onHold = {},
                 holdEnabled = false,
@@ -4574,16 +5587,7 @@ private fun VaultVideoRow(
                 .padding(start = 10.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AnimatedVisibility(
-                visible = selecting,
-                enter = fadeIn(tween(150)) + expandHorizontally(spring(dampingRatio = 0.85f, stiffness = 500f)),
-                exit = fadeOut(tween(100)) + shrinkHorizontally(tween(150))
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SelectDot(selected, accent)
-                    Spacer(Modifier.width(10.dp))
-                }
-            }
+            SelectableDotSlot(selecting = selecting, selected = selected, accent = accent, endSpace = 10.dp)
             Box(
                 Modifier
                     .width(96.dp)
