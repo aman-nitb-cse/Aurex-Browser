@@ -48,6 +48,10 @@ class AurexApp : Application() {
                 }
                 AurexDns.prewarm(engHost)
                 AurexDns.prewarm("m.youtube.com")
+                AurexDns.prewarm("i.ytimg.com")
+                AurexDns.prewarm("image.tmdb.org")
+                AurexDns.prewarm("blogger.googleusercontent.com")
+                AurexDns.prewarm("m.media-amazon.com")
             }
             runCatching { cacheDir.listFiles { f -> f.name.startsWith("ytdlp_cookies_") }?.forEach { it.delete() } }
             runCatching { CacheManager.autoTrimIfNeeded(this) }

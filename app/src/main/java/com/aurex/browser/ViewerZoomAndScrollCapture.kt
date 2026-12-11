@@ -359,8 +359,8 @@ internal class ViewerScrollBridge {
 
     fun updateActiveViewport(topPx: Int, bottomPx: Int) {
         activeTarget()?.let { t ->
-            t.viewportTopPx = topPx
-            t.viewportBottomPx = bottomPx
+            if (topPx >= 0) t.viewportTopPx = topPx
+            if (bottomPx >= 0) t.viewportBottomPx = bottomPx
         }
     }
 
@@ -388,8 +388,11 @@ internal class ViewerScrollBridge {
         t.webView?.let { wv ->
             val off = wv.scrollY.coerceAtLeast(0)
             val ext = wv.height.coerceAtLeast(extent)
+            @Suppress("DEPRECATION")
+            val sc = wv.scale.takeIf { it > 0.1f } ?: wv.resources.displayMetrics.density.coerceAtLeast(1f)
+            val realH = (wv.contentHeight * sc).roundToInt()
             val canMore = wv.canScrollVertically(1)
-            val range = if (canMore) maxOf(ext + off + ext, ext * 2) else (off + ext)
+            val range = if (canMore) maxOf(realH, off + ext * 2) else maxOf(realH, off + ext)
             return Triple(range, ext, off)
         }
         t.scrollState?.let { ss ->
@@ -718,11 +721,10 @@ private object ScrollCaptureApi31 {
                     val moved = if (abs(wantedDelta) >= 0.5f) bridge.scrollByPx(wantedDelta) else 0f
                     virtualScrollY += moved
 
-                    // Wait for Compose layout + render pass (and allow PDF/PPTX lazy bitmaps to finish decoding)
+                    // Wait for Compose layout + render pass (superfast single-frame commit; brief settle only on PDF/PPTX)
                     awaitNextFrame()
-                    awaitNextFrame()
-                    if (bridge.isPdfActive() && abs(moved) > 2f) {
-                        delay(140L)
+                    if (abs(moved) > 2f) {
+                        if (bridge.isPdfActive()) delay(55L)
                         awaitNextFrame()
                     }
                     if (signal.isCanceled) {

@@ -43,6 +43,8 @@ class FilterEngine {
         val allow = HashMap<String, ArrayList<NetRule>>(1 shl 12)
         val blockNoTok = ArrayList<NetRule>()
         val allowNoTok = ArrayList<NetRule>()
+        val blockByDomain = HashMap<String, ArrayList<NetRule>>(512)
+        val allowByDomain = HashMap<String, ArrayList<NetRule>>(128)
         val generic = LinkedHashSet<String>()
         val specific = HashMap<String, ArrayList<String>>()
         val specificAllow = HashMap<String, HashSet<String>>()
@@ -197,6 +199,7 @@ class FilterEngine {
                     "elemhide", "ehide" -> elemhide = true
                     "generichide", "ghide" -> generichide = true
                     "document", "doc" -> docAllow = true
+                    "redirect-rule" -> return
                     "redirect", "empty", "mp4", "media-redirect" -> {}
                     else -> {
                         val bit = typeBit(key)
@@ -255,11 +258,23 @@ class FilterEngine {
 
         if (exception) {
             d.netCount++
-            if (token != null) d.allow.getOrPut(token) { ArrayList(2) }.add(rule) else d.allowNoTok.add(rule)
+            when {
+                token != null -> d.allow.getOrPut(token) { ArrayList(2) }.add(rule)
+                rule.domains != null && rule.domains.isNotEmpty() -> {
+                    for (dm in rule.domains) d.allowByDomain.getOrPut(dm) { ArrayList(2) }.add(rule)
+                }
+                else -> d.allowNoTok.add(rule)
+            }
         } else {
             d.netCount++
             if (important) d.hasImportant = true
-            if (token != null) d.block.getOrPut(token) { ArrayList(2) }.add(rule) else d.blockNoTok.add(rule)
+            when {
+                token != null -> d.block.getOrPut(token) { ArrayList(2) }.add(rule)
+                rule.domains != null && rule.domains.isNotEmpty() -> {
+                    for (dm in rule.domains) d.blockByDomain.getOrPut(dm) { ArrayList(2) }.add(rule)
+                }
+                else -> d.blockNoTok.add(rule)
+            }
         }
     }
 
@@ -307,7 +322,14 @@ class FilterEngine {
      * 0 = no rule matches, 1 = blocked, 2 = a rule matched but an exception (@@) allows it.
      * [type] is one of the T_* bits or 0 when unknown (type restrictions are then ignored).
      */
-    fun check(url0: String, reqHost: String, pageHost: String, type: Int, assumeThird: Boolean = false): Int {
+    fun check(
+        url0: String,
+        reqHost: String,
+        pageHost: String,
+        type: Int,
+        assumeThird: Boolean = false,
+        isMainFrame: Boolean = false
+    ): Int {
         val d = data ?: return 0
         if (d.netCount == 0) return 0
         val url = (if (url0.length > 2500) url0.substring(0, 2500) else url0).lowercase()
@@ -332,7 +354,7 @@ class FilterEngine {
         for (t in tokens) {
             val l = d.block[t] ?: continue
             for (r in l) {
-                if (netMatch(r, url, hs, he, pageHost, third, type)) {
+                if (netMatch(r, url, hs, he, pageHost, third, type, isMainFrame)) {
                     if (r.important) return 1
                     hit = true
                     if (!d.hasImportant) break
@@ -340,9 +362,28 @@ class FilterEngine {
             }
             if (hit && !d.hasImportant) break
         }
+        if ((!hit || d.hasImportant) && pageHost.isNotEmpty() && d.blockByDomain.isNotEmpty()) {
+            var ph = pageHost
+            while (ph.isNotEmpty()) {
+                val dl = d.blockByDomain[ph]
+                if (dl != null) {
+                    for (r in dl) {
+                        if (netMatch(r, url, hs, he, pageHost, third, type, isMainFrame)) {
+                            if (r.important) return 1
+                            hit = true
+                            if (!d.hasImportant) break
+                        }
+                    }
+                    if (hit && !d.hasImportant) break
+                }
+                val dot = ph.indexOf('.')
+                if (dot < 0) break
+                ph = ph.substring(dot + 1)
+            }
+        }
         if (!hit || d.hasImportant) {
             for (r in d.blockNoTok) {
-                if (netMatch(r, url, hs, he, pageHost, third, type)) {
+                if (netMatch(r, url, hs, he, pageHost, third, type, isMainFrame)) {
                     if (r.important) return 1
                     hit = true
                     if (!d.hasImportant) break
@@ -352,9 +393,21 @@ class FilterEngine {
         if (!hit) return 0
         for (t in tokens) {
             val l = d.allow[t] ?: continue
-            for (r in l) if (netMatch(r, url, hs, he, pageHost, third, type)) return 2
+            for (r in l) if (netMatch(r, url, hs, he, pageHost, third, type, isMainFrame)) return 2
         }
-        for (r in d.allowNoTok) if (netMatch(r, url, hs, he, pageHost, third, type)) return 2
+        if (pageHost.isNotEmpty() && d.allowByDomain.isNotEmpty()) {
+            var ph = pageHost
+            while (ph.isNotEmpty()) {
+                val dl = d.allowByDomain[ph]
+                if (dl != null) {
+                    for (r in dl) if (netMatch(r, url, hs, he, pageHost, third, type, isMainFrame)) return 2
+                }
+                val dot = ph.indexOf('.')
+                if (dot < 0) break
+                ph = ph.substring(dot + 1)
+            }
+        }
+        for (r in d.allowNoTok) if (netMatch(r, url, hs, he, pageHost, third, type, isMainFrame)) return 2
         return 1
     }
 
@@ -376,17 +429,20 @@ class FilterEngine {
 
     private fun netMatch(
         r: NetRule, url: String, hs: Int, he: Int,
-        pageHost: String, third: Boolean, type: Int
+        pageHost: String, third: Boolean, type: Int, isMainFrame: Boolean
     ): Boolean {
         if (r.party == 1 && !third) return false
         if (r.party == -1 && third) return false
-        if (type != 0) {
-            if (r.types != 0 && (r.types and type) == 0) return false
-            if (r.notTypes != 0 && (r.notTypes and type) != 0) return false
-        } else {
+        if (isMainFrame) {
             // Main-frame navigation check: subresource-only rules ($script, $image, $ping, $xhr, $subdocument)
             // must NEVER block top-level webpage links or search-engine clicks!
             if (r.types != 0) return false
+        } else if (type != 0) {
+            if (r.types != 0 && (r.types and type) == 0) return false
+            if (r.notTypes != 0 && (r.notTypes and type) != 0) return false
+        } else {
+            // Unknown subresource type (extensionless XHR/fetch/pixel/script): allow script/image/xhr/other rules!
+            if (r.types != 0 && (r.types and (T_SCRIPT or T_IMAGE or T_XHR or T_OTHER)) == 0) return false
         }
         val dm = r.domains
         if (dm != null && (pageHost.isEmpty() || !domainIn(pageHost, dm))) return false
@@ -586,8 +642,8 @@ class FilterEngine {
 
     private fun buildGenericJs(d: Data): String {
         if (d.generic.isEmpty()) return ""
-        val maxSels = if (PerfTier.low) 1200 else 2400
-        val maxChars = if (PerfTier.low) 55_000 else 95_000
+        val maxSels = if (PerfTier.low) 650 else 950
+        val maxChars = if (PerfTier.low) 26_000 else 38_000
         val css = StringBuilder(32_768)
         val batch = ArrayList<String>(32)
         fun flushBatch() {

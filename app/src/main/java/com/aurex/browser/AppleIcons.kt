@@ -242,4 +242,26 @@ object AppleIcons {
             "M11.5 12.5L19.5 4.5"
         )
     }
+    /** Move to parent div (expand outward): two crisp diagonal outward arrows (↙ ↗). */
+    val SelectParent = icon("SelectParent") {
+        s(
+            "M14 10L19.5 4.5",
+            "M14.5 4.5h5v5",
+            "M10 14L4.5 19.5",
+            "M9.5 19.5h-5v-5",
+            alpha = 1f,
+            width = 2.15f
+        )
+    }
+    /** Move to child div (shrink inward): two crisp diagonal inward arrows (↗ ↙). */
+    val SelectChild = icon("SelectChild") {
+        s(
+            "M19.5 4.5L14 10",
+            "M14 5.2v4.8h4.8",
+            "M4.5 19.5L10 14",
+            "M10 18.8V14H5.2",
+            alpha = 1f,
+            width = 2.15f
+        )
+    }
 }

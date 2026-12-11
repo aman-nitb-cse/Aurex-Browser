@@ -272,7 +272,53 @@ private val historyEntryIdSeq = java.util.concurrent.atomic.AtomicInteger(1)
 data class HistoryEntry(val url: String, val title: String, val time: Long) {
     val id: Int = historyEntryIdSeq.getAndIncrement()
 }
-data class ScreenshotData(val bitmap: Bitmap, val fullPage: Boolean, val title: String, val screens: Float = 1f)
+data class ScreenshotData(
+    val width: Int,
+    val height: Int,
+    val fullPage: Boolean,
+    val title: String,
+    val screens: Float = 1f,
+    val background: Int = 0xFF10141F.toInt(),
+    val sessionDir: java.io.File? = null,
+    val strips: List<ShotStrip> = emptyList(),
+    val inlineBitmap: Bitmap? = null,
+    val readyPngFile: java.io.File? = null
+) {
+    private val activeExports = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var pendingDispose = false
+    private val cleaned = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun beginExport(): Boolean {
+        if (pendingDispose || cleaned.get()) return false
+        activeExports.incrementAndGet()
+        if (pendingDispose) {
+            endExport()
+            return false
+        }
+        return true
+    }
+
+    fun endExport() {
+        if (activeExports.decrementAndGet() <= 0 && pendingDispose) {
+            performCleanup()
+        }
+    }
+
+    fun dispose() {
+        pendingDispose = true
+        if (activeExports.get() <= 0) {
+            performCleanup()
+        }
+    }
+
+    private fun performCleanup() {
+        if (!cleaned.compareAndSet(false, true)) return
+        inlineBitmap?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+        sessionDir?.let { dir ->
+            Thread { runCatching { dir.deleteRecursively() } }.apply { isDaemon = true; start() }
+        }
+    }
+}
 data class HomeShortcutPrompt(val url: String, val defaultLabel: String, val favicon: Bitmap?)
 data class Snack(val id: Long, val text: String, val actionLabel: String? = null, val onAction: (() -> Unit)? = null)
 data class JsDialogState(
@@ -313,6 +359,7 @@ enum class MenuAction(val id: String, val label: String) {
     PRINT("print", "Print / PDF"),
     SPLIT("split", "Split screen"),
     ADD_HOME("add_home", "Add to home screen"),
+    HIDE_ITEMS("hide_items", "Hide distracting items"),
     SCREENSHOT("screenshot", "Long screenshot"),
     SETTINGS("settings", "Settings");
 
@@ -321,7 +368,7 @@ enum class MenuAction(val id: String, val label: String) {
         val defaultPinned = listOf(
             "newtab", "private", "history",
             "bookmark", "downloads", "find", "desktop", "darksite",
-            "share", "reader", "split", "screenshot", "add_home", "passwords", "settings"
+            "hide_items", "share", "reader", "split", "screenshot", "add_home", "passwords", "settings"
         )
     }
 }
@@ -381,7 +428,8 @@ private val FP_EXEMPT_ACCOUNT_DOMAINS = arrayOf(
     "google.com", "google.co.in", "youtube.com", "github.com", "gitlab.com",
     "chatgpt.com", "openai.com", "claude.ai", "anthropic.com",
     "apple.com", "icloud.com", "microsoft.com", "live.com", "microsoftonline.com",
-    "amazon.in", "amazon.com", "flipkart.com", "spotify.com",
+    "imdb.com", "amazon.in", "amazon.com", "primevideo.com", "netflix.com", "hotstar.com", "jiocinema.com",
+    "flipkart.com", "spotify.com",
     "paypal.com", "stripe.com", "razorpay.com", "paytm.com", "phonepe.com",
     "sbi.co.in", "onlinesbi.sbi", "hdfcbank.com", "icicibank.com", "axisbank.com", "kotak.com"
 )
@@ -401,10 +449,25 @@ private val TRUSTED_DOWNLOAD_DOMAINS = arrayOf(
 )
 private fun isTrustedDownloadHost(hostOrUrl: String?): Boolean = hostMatches(hostOrUrl, TRUSTED_DOWNLOAD_DOMAINS)
 
+private fun extractHostFast(urlOrHost: String): String {
+    val sch = urlOrHost.indexOf("://")
+    val start = if (sch >= 0) sch + 3 else 0
+    var end = urlOrHost.length
+    var i = start
+    while (i < end) {
+        val c = urlOrHost[i]
+        if (c == '/' || c == '?' || c == '#' || c == ':') { end = i; break }
+        if (c == '@') { return extractHostFast(urlOrHost.substring(i + 1)) }
+        i++
+    }
+    return if (start == 0 && end == urlOrHost.length) urlOrHost.lowercase()
+    else urlOrHost.substring(start, end).lowercase()
+}
+
 private fun hostMatches(urlOrHost: String?, domains: Array<String>): Boolean {
     if (urlOrHost.isNullOrBlank()) return false
-    val host = (if (urlOrHost.contains("://")) runCatching { java.net.URI(urlOrHost).host }.getOrNull() else urlOrHost)
-        ?.lowercase() ?: return false
+    val host = extractHostFast(urlOrHost)
+    if (host.isEmpty()) return false
     for (d in domains) if (host == d || host.endsWith(".$d")) return true
     return false
 }
@@ -1055,15 +1118,17 @@ try{
         if(cl>0&&cl<=262144)r.clone().text().then(function(tj){extractJsonStreams(tj);}).catch(function(){});
         return;
        }
-       if(r.body&&typeof r.body.getReader==='function'){
-        peekManifest(r.clone(),fu);
-       }else if(cl>0&&cl<=262144){
-        r.clone().arrayBuffer().then(function(ab){
-         if(looksLikeTextManifestBuf(ab)){
-          var t=decodeBuf(ab);
-          if(t)inspectText(fu,t);
-         }
-        }).catch(function(){});
+       if(MANIFEST_HINT_RE.test(fu)&&cl>=0&&cl<=262144){
+        if(r.body&&typeof r.body.getReader==='function'){
+         peekManifest(r.clone(),fu);
+        }else if(cl>0){
+         r.clone().arrayBuffer().then(function(ab){
+          if(looksLikeTextManifestBuf(ab)){
+           var t=decodeBuf(ab);
+           if(t)inspectText(fu,t);
+          }
+         }).catch(function(){});
+        }
        }
       }catch(e){}
      }).catch(function(){});
@@ -1496,14 +1561,9 @@ function slim(root){
  try{
   if(!root||!root.querySelectorAll)return;
   var vh=window.innerHeight||800;
-  var imgs=root.querySelectorAll('img:not([loading])');
+  var imgs=root.querySelectorAll('img:not([decoding])');
   for(var i=0;i<imgs.length&&i<140;i++){
-   var im=imgs[i];
-   try{
-    var r=im.getBoundingClientRect();
-    if(r.top>vh*1.05){im.setAttribute('loading','lazy');im.setAttribute('fetchpriority','low');}
-    if(!im.hasAttribute('decoding'))im.setAttribute('decoding','async');
-   }catch(e){}
+   try{imgs[i].setAttribute('decoding','async');}catch(e){}
   }
   var frs=root.querySelectorAll('iframe:not([loading])');
   for(var j=0;j<frs.length&&j<24;j++){
@@ -1718,7 +1778,7 @@ try{
 
 private fun earlyScript(h264: Boolean, desktopMode: Boolean, floatingBottom: Boolean, slowNet: Boolean, adScripts: String): String {
     // PasswordVault.PASSWORD_JS is deferred to post-paint onPageFinished so it never slows First Paint or sub-iframes!
-    val body = EARLY_CHROME_COMPAT_JS + "\n;" + DarkEngine.JS + "\n;" + EARLY_TOUCH_JS +
+    val body = EARLY_CHROME_COMPAT_JS + "\n;" + DarkEngine.JS + "\n;" + DistractionEngine.BOOT_JS + "\n;" + EARLY_TOUCH_JS +
         (if (slowNet) "\n;" + SLOW_NET_JS else "") +
         (if (floatingBottom) "\n;" + FLOATING_BAR_INSET_JS else "") +
         (if (desktopMode) "\n;" + DESKTOP_VIEWPORT_JS else "") +
@@ -6168,6 +6228,12 @@ class BrowserState(private val act: Activity) {
     var pageDrag by mutableFloatStateOf(0f)
     /** The long screenshot being captured right now (the capture HUD shows it), null when none runs. */
     var shotSession by mutableStateOf<LongShot?>(null)
+    /** Safari-style per-website "Hide Distracting Items" store & active selection session. */
+    val distractions = DistractionStore(act.applicationContext)
+    var distractionSession by mutableStateOf<DistractionSession?>(null)
+    /** Non-null opens the Hidden Items manager sheet ("" = all sites, non-empty = focused host). */
+    var hiddenItemsManagerHost by mutableStateOf<String?>(null)
+    var hiddenItemsManagerIncognito by mutableStateOf(false)
     fun topCount(size: Int): Int =
         (if (toolbarTop < 0) TOOLBAR_TOP_CAP else toolbarTop).coerceIn(0, minOf(size, TOOLBAR_TOP_CAP))
     // Number of leading toolbarItems drawn to the left of the address pill.
@@ -6302,11 +6368,6 @@ class BrowserState(private val act: Activity) {
     private val EMPTY_JSON_BYTES = "{}".toByteArray()
         /** 1x1 transparent poster prevents Chromium's giant stretched grey play-triangle placeholder in fullscreen/PiP. */
 private val DEFAULT_VIDEO_POSTER: Bitmap by lazy { Bitmap.createBitmap(16, 16, Bitmap.Config.RGB_565).apply { eraseColor(android.graphics.Color.BLACK) } }
-private val EMPTY_GIF = byteArrayOf(
-            71, 73, 70, 56, 57, 97, 1, 0, 1, 0, -128, 0, 0, 0, 0, 0,
-            -1, -1, -1, 33, -7, 4, 1, 0, 0, 0, 0, 44, 0, 0, 0, 0,
-            1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59
-        )
 
         @Volatile private var live: BrowserState? = null
 
@@ -6455,6 +6516,11 @@ private val EMPTY_GIF = byteArrayOf(
         }
         menuPinned.clear()
         ids.distinct().forEach { menuPinned.add(it) }
+        if (!userEdited && "hide_items" !in menuPinned) {
+            val at = menuPinned.indexOf("darksite").let { if (it >= 0) it + 1 else menuPinned.size }
+            menuPinned.add(at, "hide_items")
+            prefs.edit().putString("menuPinned", menuPinned.joinToString(",")).apply()
+        }
         menuLoaded = true
         if (raw == null || (parsed != null && parsed.isEmpty() && !userEdited)) {
             prefs.edit().putString("menuPinned", menuPinned.joinToString(",")).apply()
@@ -6994,10 +7060,7 @@ private val EMPTY_GIF = byteArrayOf(
             save()
             nowDark = darkOnFor(tab.url, tab)
         }
-        tab.web?.let { w ->
-            w.setBackgroundColor(if (nowDark) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
-            applyDarkWeb(w, nowDark, tab.url)
-        }
+        tab.web?.setBackgroundColor(if (nowDark) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt())
         refreshDarkEngine()
         if (DarkEngine.needsReloadOnFlip(key) && tab.url.startsWith("http", true)) {
             reloadForThemeChange(tab)
@@ -7033,6 +7096,199 @@ private val EMPTY_GIF = byteArrayOf(
     private inner class DarkBridge(private val tab: Tab) {
         @android.webkit.JavascriptInterface
         fun cfg(host: String?): String = darkCfgJsonForHost(host, tab)
+    }
+
+    /** Safari-style Hide Distracting Items bridge (document-start CSS + live element picker callbacks). */
+    private inner class DistractionBridge(private val tab: Tab) {
+        @android.webkit.JavascriptInterface
+        fun css(host: String?): String = distractions.cssFor(host, tab.incognito)
+
+        @android.webkit.JavascriptInterface
+        fun onSelect(canExpand: Boolean, canShrink: Boolean) {
+            act.runOnUiThread {
+                val sess = distractionSession ?: return@runOnUiThread
+                if (sess.tabId != tab.id) return@runOnUiThread
+                sess.canExpand = canExpand
+                sess.canShrink = canShrink
+                sess.hudVisible = true
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun onClearSelection() {
+            act.runOnUiThread {
+                val sess = distractionSession ?: return@runOnUiThread
+                if (sess.tabId != tab.id) return@runOnUiThread
+                sess.canExpand = false
+                sess.canShrink = false
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun onHide(selector: String?, label: String?, isModal: Boolean) {
+            val sel = selector?.trim().orEmpty()
+            if (sel.isEmpty()) return
+            act.runOnUiThread {
+                val liveUrl = runCatching { tab.web?.url }.getOrNull()?.takeIf { it.startsWith("http", true) } ?: tab.url
+                val host = distractions.hostKey(hostOf(liveUrl))
+                if (host.isEmpty()) return@runOnUiThread
+                val added = distractions.add(
+                    host = host,
+                    item = HiddenItem(selector = sel, label = label?.take(48).orEmpty().ifBlank { "Hidden item" }, isModal = isModal),
+                    incognito = tab.incognito
+                )
+                if (added) {
+                    distractionSession?.let { sess ->
+                        if (sess.tabId == tab.id) {
+                            sess.undoStack.add(sel)
+                            sess.pulse++
+                            sess.hudVisible = true
+                        }
+                    }
+                    syncHiddenItemsToHost(host, tab.incognito)
+                }
+            }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun haptic(kind: Int) {
+            act.runOnUiThread {
+                val hx = when (kind) {
+                    1 -> Hx.TICK
+                    2 -> Hx.THRESHOLD
+                    else -> Hx.TAP
+                }
+                Haptics.fire(tab.web, hx)
+            }
+        }
+    }
+
+    private fun pushHiddenItemsCss(view: WebView, url: String, tab: Tab) {
+        if (!url.startsWith("http", true) || isHandsOffHost(url)) return
+        val css = distractions.cssFor(hostOf(url), tab.incognito)
+        if (css.isNotEmpty() || !hasDocStartScript) {
+            runCatching { view.evaluateJavascript(DistractionEngine.applyCssJs(css), null) }
+        }
+    }
+
+    private fun syncHiddenItemsToHost(host: String, incognito: Boolean, revealSelector: String? = null) {
+        val key = distractions.hostKey(host)
+        if (key.isEmpty()) return
+        val css = distractions.cssFor(key, incognito)
+        val applyJs = DistractionEngine.applyCssJs(css)
+        val revealJs = revealSelector?.let { DistractionEngine.revealSelectorJs(it) }
+        tabs.forEach { t ->
+            if (t.incognito != incognito) return@forEach
+            val w = t.web ?: return@forEach
+            val u = runCatching { w.url }.getOrNull()?.takeIf { it.startsWith("http", true) } ?: t.url
+            if (distractions.hostKey(hostOf(u)) == key) {
+                runCatching {
+                    w.evaluateJavascript(applyJs, null)
+                    if (revealJs != null) w.evaluateJavascript(revealJs, null)
+                }
+            }
+        }
+    }
+
+    fun startDistractionMode(tab: Tab) {
+        val w = tab.web
+        val liveUrl = runCatching { w?.url }.getOrNull()?.takeIf { it.startsWith("http", true) } ?: tab.url
+        val host = distractions.hostKey(hostOf(liveUrl))
+        if (w == null || tab.isHome || host.isEmpty()) {
+            notify("Open a webpage first to hide items")
+            return
+        }
+        if (isHandsOffHost(liveUrl)) {
+            notify("Not available on this protected site")
+            return
+        }
+        shotSession?.cancel()
+        siteSecurityTab = null
+        barVisible = false
+        val sess = DistractionSession(tabId = tab.id, host = host, incognito = tab.incognito)
+        distractionSession = sess
+        runCatching {
+            w.evaluateJavascript(DistractionEngine.enterPickerJs(distractions.cssFor(host, tab.incognito)), null)
+        }
+    }
+
+    fun finishDistractionMode(silent: Boolean = false) {
+        val sess = distractionSession ?: return
+        distractionSession = null
+        barVisible = true
+        tabs.firstOrNull { it.id == sess.tabId }?.web?.let { w ->
+            runCatching { w.evaluateJavascript("(function(){try{if(window.__axDc&&window.__axDc.stop)window.__axDc.stop();}catch(e){}})()", null) }
+        }
+        if (!silent) {
+            Haptics.fire(null, Hx.SUCCESS)
+            val total = distractions.countFor(sess.host, sess.incognito)
+            if (sess.undoStack.isNotEmpty()) {
+                notify("$total ${if (total == 1) "item" else "items"} hidden on ${sess.host}")
+            }
+        }
+    }
+
+    fun expandDistractionSelection() {
+        val sess = distractionSession ?: return
+        tabs.firstOrNull { it.id == sess.tabId }?.web?.let { w ->
+            runCatching { w.evaluateJavascript("(function(){try{if(window.__axDc)window.__axDc.expand();}catch(e){}})()", null) }
+        }
+    }
+
+    fun shrinkDistractionSelection() {
+        val sess = distractionSession ?: return
+        tabs.firstOrNull { it.id == sess.tabId }?.web?.let { w ->
+            runCatching { w.evaluateJavascript("(function(){try{if(window.__axDc)window.__axDc.shrink();}catch(e){}})()", null) }
+        }
+    }
+
+    fun undoLastHiddenItem() {
+        val sess = distractionSession ?: return
+        val lastSel = if (sess.undoStack.isNotEmpty()) {
+            sess.undoStack.removeAt(sess.undoStack.lastIndex)
+        } else {
+            distractions.itemsFor(sess.host, sess.incognito).lastOrNull()?.selector ?: return
+        }
+        if (distractions.remove(sess.host, lastSel, sess.incognito)) {
+            Haptics.fire(null, Hx.TOGGLE_OFF)
+            syncHiddenItemsToHost(sess.host, sess.incognito, revealSelector = lastSel)
+            notify("Item restored · hold Undo to reset all")
+        }
+    }
+
+    fun revertHiddenItem(host: String, selector: String, incognito: Boolean) {
+        val key = distractions.hostKey(host)
+        if (distractions.remove(key, selector, incognito)) {
+            distractionSession?.let { sess ->
+                if (sess.host == key && sess.incognito == incognito) sess.undoStack.remove(selector)
+            }
+            Haptics.fire(null, Hx.TOGGLE_OFF)
+            syncHiddenItemsToHost(key, incognito, revealSelector = selector)
+            notify("Item restored")
+        }
+    }
+
+    fun restoreAllHiddenItems(host: String, incognito: Boolean) {
+        val key = distractions.hostKey(host)
+        val existing = distractions.itemsFor(key, incognito)
+        val count = distractions.clearHost(key, incognito)
+        if (count > 0) {
+            distractionSession?.let { sess ->
+                if (sess.host == key && sess.incognito == incognito) sess.undoStack.clear()
+            }
+            Haptics.fire(null, Hx.TOGGLE_OFF)
+            syncHiddenItemsToHost(key, incognito, revealSelector = existing.joinToString(",") { it.selector })
+            notify("Restored $count hidden ${if (count == 1) "item" else "items"} on $key")
+        }
+    }
+
+    fun clearAllHiddenItems() {
+        val hosts = distractions.allPersistentEntries().map { it.first }
+        distractions.clearAll()
+        distractionSession?.undoStack?.clear()
+        Haptics.fire(null, Hx.TOGGLE_OFF)
+        hosts.forEach { h -> syncHiddenItemsToHost(h, false) }
+        notify("All hidden items restored")
     }
 
     /** Enables Android Credential Manager / WebAuthn Passkeys when supported by the installed WebView/AndroidX runtime. */
@@ -7192,18 +7448,9 @@ private val EMPTY_GIF = byteArrayOf(
         notify("Won't save passwords for ${p.host}")
     }
 
-    /**
-     * Native (algorithmic) darkening is kept ONLY for video sites when dark websites are active for that host.
-     * Turning dark websites off ALWAYS disables both algorithmic darkening and legacy force-dark.
-     */
-    private fun applyDarkWeb(web: WebView, enabled: Boolean, url: String? = null) {
-        @Suppress("UNUSED_EXPRESSION")
-        enabled
-        @Suppress("UNUSED_EXPRESSION")
-        url
+    /** Keeps Chromium's algorithmic darkener OFF once on WebView creation so DarkEngine v7 has sole control. */
+    private fun disableAlgorithmicDarkening(web: WebView) {
         runCatching {
-            // Keep Chromium's blind algorithmic darkener OFF at all times so it NEVER double-inverts DarkEngine v3!
-            // Native dark sites still receive prefers-color-scheme: dark via Sec-CH header, matchMedia, and CSS promotion.
             if (Build.VERSION.SDK_INT >= 33) {
                 WebSettingsCompat.setAlgorithmicDarkeningAllowed(web.settings, false)
             } else {
@@ -7224,8 +7471,7 @@ private val EMPTY_GIF = byteArrayOf(
         tab.loadedDarkWeb = siteDark
         tab.freshReloadOnce = true
         w.stopLoading()
-        w.setBackgroundColor(if (siteDark) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
-        applyDarkWeb(w, siteDark, liveUrl)
+        w.setBackgroundColor(if (siteDark) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt())
         runCatching { w.settings.cacheMode = WebSettings.LOAD_NO_CACHE }
         val hdr = HashMap<String, String>()
         hdr["Cache-Control"] = "no-cache"
@@ -7252,8 +7498,7 @@ private val EMPTY_GIF = byteArrayOf(
         tabs.forEach { t ->
             val w = t.web ?: return@forEach
             val siteDark = darkOnFor(t.url, t)
-            w.setBackgroundColor(if (siteDark) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
-            applyDarkWeb(w, siteDark, t.url)
+            w.setBackgroundColor(if (siteDark) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt())
         }
         refreshDarkEngine()
         if (themeChanged || webChanged || forceReloadActive) {
@@ -7493,7 +7738,8 @@ private val EMPTY_GIF = byteArrayOf(
                 !t.audioPlaying &&
                 !t.audioPaused &&
                 (w as? AurexWebView)?.backgroundMediaActive != true &&
-                shotSession?.owns(w) != true
+                shotSession?.owns(w) != true &&
+                distractionSession?.tabId != t.id
         }.sortedBy { it.lastUsedMs }
 
         var toFree = (liveCount - limit).coerceAtLeast(0)
@@ -7522,6 +7768,9 @@ private val EMPTY_GIF = byteArrayOf(
 
     private fun onActiveTabChanged() {
         val active = tabs.getOrNull(current) ?: return
+        if (distractionSession != null && distractionSession?.tabId != active.id) {
+            finishDistractionMode(silent = true)
+        }
         if (active.id == miniPipTabId) {
             exitMiniPip(returnToTab = false, pauseVideo = false)
         }
@@ -7731,6 +7980,7 @@ private val EMPTY_GIF = byteArrayOf(
         lastProtectedUrl.remove(t.id)
         guard.forget(t.id)
         shotSession?.let { if (it.owns(t.web)) it.cancel() }
+        if (distractionSession?.tabId == t.id) finishDistractionMode(silent = true)
         t.media.clear(); t.videoSrcs.clear(); t.mediaRef.clear()
         t.hlsUrls.clear(); t.hlsMasterUrls.clear(); t.hlsDuration.clear(); t.hlsOrder.clear()
         synchronized(t.hlsText) { t.hlsText.clear() }; synchronized(t.subUrls) { t.subUrls.clear() }; synchronized(t.ytSubPayloads) { t.ytSubPayloads.clear() }
@@ -7770,6 +8020,7 @@ private val EMPTY_GIF = byteArrayOf(
             } else {
                 // Closed the last Private tab -> return cleanly to Normal tabs & re-lock Private session
                 privateUnlocked = false
+                distractions.clearPrivate()
                 val normalIdx = tabs.indexOfLast { !it.incognito }
                 if (normalIdx >= 0) current = normalIdx else newTab("", incognito = false, defer = false, select = true)
             }
@@ -8878,8 +9129,10 @@ private val EMPTY_GIF = byteArrayOf(
             if (!isHandsOffHost(url)) {
                 if (dnt) hdr["DNT"] = "1"
                 if (gpcEnabled) hdr["Sec-GPC"] = "1"
-                if (slowLink || blockImages) hdr["Save-Data"] = "on"
-                hdr["Sec-CH-Prefers-Color-Scheme"] = if (darkOnFor(url, tab)) "dark" else "light"
+                if (blockImages) hdr["Save-Data"] = "on"
+                if (DarkEngine.needsReloadOnFlip(fullHost)) {
+                    hdr["Sec-CH-Prefers-Color-Scheme"] = if (darkOnFor(url, tab)) "dark" else "light"
+                }
                 AppLang.webHeader()?.let { hdr["Accept-Language"] = it }
             }
             val w = wakeWeb(tab)
@@ -9423,22 +9676,39 @@ private val EMPTY_GIF = byteArrayOf(
             return
         }
         val handsOff = isHandsOffHost(runCatching { web.url }.getOrNull() ?: tab.url)
-        val oneScreen = singleScreen || handsOff
         barVisible = false
         val title = tab.title.ifBlank { hostOf(tab.url).ifBlank { "Webpage" } }
-        val pageBg = if (darkOnFor(tab.url, tab)) 0xFF0A0B0F.toInt() else 0xFFFFFFFF.toInt()
-        val session = LongShot(web, pageBg, singleScreenOnly = oneScreen) { bmp, message, screens ->
+        val pageBg = if (darkOnFor(tab.url, tab)) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt()
+        dismissScreenshot()
+        val session = LongShot(web, pageBg, singleScreenOnly = singleScreen, noJsMode = handsOff) { res, message ->
             shotSession = null
             barVisible = true
-            if (bmp != null) {
-                screenshot = ScreenshotData(bmp, !oneScreen, title, screens)
-                if (handsOff) notify("Captured visible screen")
+            if (res != null) {
+                screenshot = ScreenshotData(
+                    width = res.width,
+                    height = res.height,
+                    fullPage = !singleScreen,
+                    title = title,
+                    screens = res.screens,
+                    background = res.background,
+                    sessionDir = res.sessionDir,
+                    strips = res.strips,
+                    inlineBitmap = res.inlineBitmap,
+                    readyPngFile = res.readyPngFile
+                )
+                res.limitNote?.let { notify(it) }
             } else if (message != null) {
                 notify(message)
             }
         }
         shotSession = session
         session.start()
+    }
+
+    fun dismissScreenshot() {
+        val old = screenshot
+        screenshot = null
+        old?.dispose()
     }
 
     fun cancelShot() {
@@ -9452,21 +9722,13 @@ private val EMPTY_GIF = byteArrayOf(
         return "Aurex_${safeName}_${System.currentTimeMillis()}.$ext"
     }
 
-    /** Returns a cropped copy when trimmed, else the original bitmap. Caller recycles only if `res !== src`. */
-    private fun trimmedBitmap(src: Bitmap, topFrac: Float, bottomFrac: Float): Bitmap {
-        val tf = topFrac.coerceIn(0f, 0.94f)
-        val bf = bottomFrac.coerceIn((tf + 0.05f).coerceAtMost(1f), 1f)
-        if (tf <= 0.005f && bf >= 0.995f) return src
-        val y = (src.height * tf).toInt().coerceIn(0, (src.height - 1).coerceAtLeast(0))
-        val h = ((src.height * bf).toInt() - y).coerceIn(1, src.height - y)
-        return runCatching { Bitmap.createBitmap(src, 0, y, src.width, h) }.getOrDefault(src)
+    private fun pruneShotExportCache(dir: java.io.File, keepNewest: Int = 3) {
+        val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: return
+        if (files.size <= keepNewest) return
+        for (i in keepNewest until files.size) runCatching { files[i].delete() }
     }
 
-    private fun writeShot(bmp: Bitmap, asJpg: Boolean, out: java.io.OutputStream): Boolean =
-        if (asJpg) bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
-        else bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-
-    /** Saves the screenshot (PNG or compact JPG, optionally trimmed) to Pictures/AurexBrowser off the UI thread. */
+    /** Saves the screenshot (streaming lossless PNG of unlimited length, or compact JPG) atomically to Pictures/AurexBrowser. */
     fun saveScreenshot(
         data: ScreenshotData,
         asJpg: Boolean = false,
@@ -9474,31 +9736,49 @@ private val EMPTY_GIF = byteArrayOf(
         bottomFrac: Float = 1f,
         onDone: (Boolean) -> Unit
     ) {
+        if (!data.beginExport()) { onDone(false); return }
         Thread {
             val fileName = shotFileName(data, asJpg)
             val mime = if (asJpg) "image/jpeg" else "image/png"
-            val outBmp = trimmedBitmap(data.bitmap, topFrac, bottomFrac)
             val ok = try {
                 if (Build.VERSION.SDK_INT >= 29) {
                     val values = android.content.ContentValues().apply {
                         put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, fileName)
                         put(android.provider.MediaStore.Images.Media.MIME_TYPE, mime)
                         put(android.provider.MediaStore.Images.Media.RELATIVE_PATH, android.os.Environment.DIRECTORY_PICTURES + "/AurexBrowser")
+                        put(android.provider.MediaStore.Images.Media.IS_PENDING, 1)
                     }
                     val uri = act.contentResolver.insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                    uri != null && act.contentResolver.openOutputStream(uri)?.use { out ->
-                        writeShot(outBmp, asJpg, out)
-                    } == true
+                    if (uri == null) {
+                        false
+                    } else {
+                        val written = runCatching {
+                            act.contentResolver.openOutputStream(uri)?.use { out ->
+                                ShotExporter.export(data, asJpg, topFrac, bottomFrac, out)
+                            } == true
+                        }.getOrDefault(false)
+                        if (written) {
+                            val doneVals = android.content.ContentValues().apply {
+                                put(android.provider.MediaStore.Images.Media.IS_PENDING, 0)
+                            }
+                            runCatching { act.contentResolver.update(uri, doneVals, null, null) }
+                            true
+                        } else {
+                            runCatching { act.contentResolver.delete(uri, null, null) }
+                            false
+                        }
+                    }
                 } else {
                     val dir = act.getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES)?.apply { mkdirs() } ?: act.filesDir
-                    java.io.File(dir, fileName).outputStream().use { out ->
-                        writeShot(outBmp, asJpg, out)
-                    }
+                    val dst = java.io.File(dir, fileName)
+                    val written = dst.outputStream().use { out -> ShotExporter.export(data, asJpg, topFrac, bottomFrac, out) }
+                    if (!written) runCatching { dst.delete() }
+                    written
                 }
             } catch (_: Throwable) {
                 false
             } finally {
-                if (outBmp !== data.bitmap) runCatching { outBmp.recycle() }
+                data.endExport()
             }
             act.runOnUiThread {
                 if (ok) Haptics.fire(null, Hx.SUCCESS)
@@ -9516,18 +9796,18 @@ private val EMPTY_GIF = byteArrayOf(
         bottomFrac: Float = 1f,
         onDone: (Boolean) -> Unit = {}
     ) {
+        if (!data.beginExport()) { onDone(false); return }
         Thread {
-            val outBmp = trimmedBitmap(data.bitmap, topFrac, bottomFrac)
             val file = try {
                 val dir = java.io.File(act.cacheDir, "shots").apply { mkdirs() }
-                dir.listFiles()?.forEach { runCatching { it.delete() } }
-                java.io.File(dir, shotFileName(data, asJpg)).also { f ->
-                    f.outputStream().use { out -> writeShot(outBmp, asJpg, out) }
-                }
+                pruneShotExportCache(dir, keepNewest = 3)
+                val f = java.io.File(dir, shotFileName(data, asJpg))
+                val written = f.outputStream().use { out -> ShotExporter.export(data, asJpg, topFrac, bottomFrac, out) }
+                if (written) f else { runCatching { f.delete() }; null }
             } catch (_: Throwable) {
                 null
             } finally {
-                if (outBmp !== data.bitmap) runCatching { outBmp.recycle() }
+                data.endExport()
             }
             act.runOnUiThread {
                 val ok = if (file != null) {
@@ -9545,7 +9825,7 @@ private val EMPTY_GIF = byteArrayOf(
         }.start()
     }
 
-    /** Opens the share sheet with the trimmed PNG or compact JPG screenshot. */
+    /** Opens the share sheet with the trimmed streaming PNG or compact JPG screenshot. */
     fun shareScreenshot(
         data: ScreenshotData,
         asJpg: Boolean = false,
@@ -9553,19 +9833,19 @@ private val EMPTY_GIF = byteArrayOf(
         bottomFrac: Float = 1f,
         onDone: () -> Unit = {}
     ) {
+        if (!data.beginExport()) { onDone(); return }
         Thread {
             val mime = if (asJpg) "image/jpeg" else "image/png"
-            val outBmp = trimmedBitmap(data.bitmap, topFrac, bottomFrac)
             val file = try {
                 val dir = java.io.File(act.cacheDir, "shots").apply { mkdirs() }
-                dir.listFiles()?.forEach { runCatching { it.delete() } }
-                java.io.File(dir, shotFileName(data, asJpg)).also { f ->
-                    f.outputStream().use { out -> writeShot(outBmp, asJpg, out) }
-                }
+                pruneShotExportCache(dir, keepNewest = 3)
+                val f = java.io.File(dir, shotFileName(data, asJpg))
+                val written = f.outputStream().use { out -> ShotExporter.export(data, asJpg, topFrac, bottomFrac, out) }
+                if (written) f else { runCatching { f.delete() }; null }
             } catch (_: Throwable) {
                 null
             } finally {
-                if (outBmp !== data.bitmap) runCatching { outBmp.recycle() }
+                data.endExport()
             }
             act.runOnUiThread {
                 if (file == null) {
@@ -9601,8 +9881,7 @@ private val EMPTY_GIF = byteArrayOf(
                 (w as? AurexWebView)?.setPreferredUa(if (desktopOnFor(t.url, t)) DESKTOP_UA else null)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(w, !t.incognito && thirdPartyCookies)
                 val sd = darkOnFor(t.url, t)
-                w.setBackgroundColor(if (sd) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
-                applyDarkWeb(w, sd, t.url)
+                w.setBackgroundColor(if (sd) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt())
                 installEarlyScript(t)
             }
         }
@@ -11438,7 +11717,7 @@ private val EMPTY_GIF = byteArrayOf(
         }
     }
 
-    private fun webBackground(): Int = if (darkWebEnabled()) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt()
+    private fun webBackground(): Int = if (darkWebEnabled()) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt()
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
     private fun createWeb(tab: Tab): WebView = (spareWebView?.also { spareWebView = null } ?: AurexWebView(act)).apply {
@@ -11463,15 +11742,13 @@ private val EMPTY_GIF = byteArrayOf(
             allowUniversalAccessFromFileURLs = false
             setSupportMultipleWindows(true)
             javaScriptCanOpenWindowsAutomatically = !(popupBlock || adblock)
-            // Respect the autoplay preference; allowMediaResume() sets this to false
-            // once a video is playing so the renderer can resume it after a PiP transition.
-            mediaPlaybackRequiresUserGesture = !autoplay
+            mediaPlaybackRequiresUserGesture = false
             builtInZoomControls = true
             displayZoomControls = false
             setSupportZoom(true)
             loadWithOverviewMode = true
             useWideViewPort = true
-            offscreenPreRaster = false
+            offscreenPreRaster = !PerfTier.low
             loadsImagesAutomatically = !blockImages
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             if (Build.VERSION.SDK_INT >= 26) safeBrowsingEnabled = true
@@ -11491,7 +11768,7 @@ private val EMPTY_GIF = byteArrayOf(
             }
         }
         // Note: setRendererPriorityPolicy is already called in AurexWebView.init; skip duplicate.
-        applyDarkWeb(this, darkWebEnabled())
+        disableAlgorithmicDarkening(this)
         runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, !tab.incognito && thirdPartyCookies) }
         addJavascriptInterface(WebBridge(tab), "AurexMedia")
         // Fix 3: AurexMediaBridge handles service start/stop from JS video-state callbacks.
@@ -11500,6 +11777,7 @@ private val EMPTY_GIF = byteArrayOf(
         addJavascriptInterface(AdGuardBridge(tab), "AurexAdGuard")
         addJavascriptInterface(AdultBridge(tab), "AurexAdult")
         addJavascriptInterface(DarkBridge(tab), "AurexDark")
+        addJavascriptInterface(DistractionBridge(tab), "AurexHide")
         addJavascriptInterface(PassBridge(tab), "AurexPass")
         enablePasskeysIfSupported(settings)
         onMediaStateChanged = { playing, _, hasNext ->
@@ -11566,6 +11844,7 @@ private val EMPTY_GIF = byteArrayOf(
                 shot.onTouch(ev.actionMasked)
                 return@setOnTouchListener false
             }
+            val dcSessTouch = distractionSession?.takeIf { it.tabId == tab.id }
             when (ev.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
                     val nowDown = android.os.SystemClock.uptimeMillis()
@@ -11592,7 +11871,7 @@ private val EMPTY_GIF = byteArrayOf(
                     val scrollSettled = (nowDown - lastNonTopScrollAt) >= 480L
                     val liveUrlNow = runCatching { (v as? WebView)?.url }.getOrNull()
                     val onVerticalFeed = isVerticalSwipeFeedUrl(liveUrlNow) || isVerticalSwipeFeedUrl(tab.url)
-                    ptrEligible = pullToRefresh && !onVerticalFeed && !tab.isHome && tab.error == null &&
+                    ptrEligible = pullToRefresh && dcSessTouch == null && !onVerticalFeed && !tab.isHome && tab.error == null &&
                         !toolbarLocked && fullscreen == null && !inlinePlayer &&
                         !tab.ptrRefreshing && tab.progress >= 0.90f &&
                         !zoomedIn && inSafeZone && scrollSettled &&
@@ -11704,19 +11983,19 @@ private val EMPTY_GIF = byteArrayOf(
                         val dx = ev.rawX - touchAnchorX
                         val dy = ev.rawY - touchAnchorY
                         val canAutoHide = autoHide && overlayToolbar
-                        // Universal inner-CSS-scroll & short-page fallback (Bing, DuckDuckGo, Brave, Startpage,
-                        // Perplexity, Google AI Overview, ChatGPT): fires whenever finger moved >= swipeDistance
-                        // vertically while root WebView.scrollY stayed flat (meaning an inner CSS container is scrolling!).
-                        if (canAutoHide && !toolbarLocked && !tab.isHome && fullscreen == null && !inlinePlayer &&
+                        val allowHideNow = (dcSessTouch != null) || (canAutoHide && !toolbarLocked)
+                        // Universal inner-CSS-scroll & short-page fallback + unified Distraction Control bar auto-hide!
+                        if (allowHideNow && !tab.isHome && fullscreen == null && !inlinePlayer &&
                             abs(dy) >= swipeDistance && abs(dy) > abs(dx) * 1.35f
                         ) {
                             val nativeMoved = scrolledInTouch || abs(v.scrollY - downScrollY) >= 6
                             val next = dy > 0f
                             val nowMs = android.os.SystemClock.uptimeMillis()
-                            if ((!nativeMoved || (!barVisible && next)) && nowMs - barToggledAt >= 180L) {
-                                if (barVisible != next) {
+                            val curVis = dcSessTouch?.hudVisible ?: barVisible
+                            if ((!nativeMoved || (!curVis && next)) && nowMs - barToggledAt >= 180L) {
+                                if (curVis != next) {
                                     barToggledAt = nowMs
-                                    barVisible = next
+                                    if (dcSessTouch != null) dcSessTouch.hudVisible = next else barVisible = next
                                     scrollAccum = 0
                                 }
                                 touchAnchorX = ev.rawX
@@ -11737,33 +12016,36 @@ private val EMPTY_GIF = byteArrayOf(
             if (nowMs - lastResizeAt < 160L && !isFingerDown && abs(dy) < 16) return@setOnScrollChangeListener
             if (y > 0 || oldY > 0 || abs(dy) >= 4) lastNonTopScrollAt = nowMs
             if (abs(dy) >= 4) scrolledInTouch = true
+            val dcSessScroll = distractionSession?.takeIf { it.tabId == tab.id }
             val canAutoHide = autoHide && overlayToolbar
-            if (!canAutoHide || toolbarLocked || tab.isHome || shotSession != null) return@setOnScrollChangeListener
+            val allowScrollToggle = (dcSessScroll != null) || (canAutoHide && !toolbarLocked)
+            if (!allowScrollToggle || tab.isHome || shotSession != null) return@setOnScrollChangeListener
             // Ignore synthetic scroll jumps from slow page loads, lazy images, or DOM reflows when the user isn't scrolling
             if (!isFingerDown && (tab.progress < 0.99f || nowMs - lastFingerUpAt > 900L)) return@setOnScrollChangeListener
             // Ignore micro overscroll-spring rebound ticks after the finger has already lifted
             if (!isFingerDown && abs(dy) < minFlingStepPx && y > topRevealY) return@setOnScrollChangeListener
+            val curVis = dcSessScroll?.hudVisible ?: barVisible
             if (dy > 0) {
                 if (scrollAccum < 0) scrollAccum = 0
                 scrollAccum = (scrollAccum + dy).coerceAtMost(hideThreshPx * 4)
-                if (barVisible && scrollAccum >= hideThreshPx && y > minHideScrollY && nowMs - barToggledAt >= 180L) {
+                if (curVis && scrollAccum >= hideThreshPx && y > minHideScrollY && nowMs - barToggledAt >= 180L) {
                     barToggledAt = nowMs
-                    barVisible = false
+                    if (dcSessScroll != null) dcSessScroll.hudVisible = false else barVisible = false
                     scrollAccum = 0
                 }
             } else {
                 if (scrollAccum > 0) scrollAccum = 0
                 scrollAccum = (scrollAccum + dy).coerceAtLeast(-showThreshPx * 4)
-                if (!barVisible && (scrollAccum <= -showThreshPx || y <= topRevealY) && nowMs - barToggledAt >= 180L) {
+                if (!curVis && (scrollAccum <= -showThreshPx || y <= topRevealY) && nowMs - barToggledAt >= 180L) {
                     barToggledAt = nowMs
-                    barVisible = true
+                    if (dcSessScroll != null) dcSessScroll.hudVisible = true else barVisible = true
                     scrollAccum = 0
                 }
             }
         }
         isLongClickable = true
         setOnLongClickListener {
-            if (shotSession != null || fullscreen != null || tab.isHome) return@setOnLongClickListener false
+            if (shotSession != null || distractionSession != null || fullscreen != null || tab.isHome) return@setOnLongClickListener false
             val hit = hitTestResult
             val type = hit.type
             when (type) {
@@ -11943,34 +12225,39 @@ private val EMPTY_GIF = byteArrayOf(
                     }
                 }
                 if (adblock && isSub && !handsOffPage && isSiteAdblockOn(pageHost)) {
-                    val reqType = blocker.inferType(url, request.requestHeaders?.get("Accept"))
-                    if (blocker.shouldBlockRequest(url, reqHost, pageHost, reqType, essentialsChecked = true)) {
+                    val hdrs = request.requestHeaders
+                    val acceptHdr = hdrs?.get("Accept")
+                    val reqType = blocker.inferType(url, acceptHdr, hdrs)
+                    val sameHostFast = reqHost.equals(pageHost, ignoreCase = true) &&
+                        (reqType == FilterEngine.T_CSS || reqType == FilterEngine.T_FONT || reqType == FilterEngine.T_MEDIA ||
+                            (reqType == FilterEngine.T_IMAGE && !url.contains("/ads", true) && !url.contains("pagead", true) && !url.contains("pixel", true) && !url.contains("beacon", true)))
+                    if (!sameHostFast && blocker.shouldBlockRequest(url, reqHost, pageHost, reqType, essentialsChecked = true)) {
                         val cat = blocker.classifyBlock(url, reqHost)
                         recordBlocked(reqHost, pageHost, cat, tab)
-                        val acceptHdr = request.requestHeaders?.get("Accept").orEmpty()
-                        val wantsJson = url.contains("/youtubei/", true) || acceptHdr.contains("application/json", true)
-                        return when {
-                            reqType == FilterEngine.T_IMAGE -> WebResourceResponse("image/gif", null, ByteArrayInputStream(EMPTY_GIF))
-                            reqType == FilterEngine.T_SCRIPT -> WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
-                            reqType == FilterEngine.T_CSS -> WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
-                            wantsJson -> WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(EMPTY_JSON_BYTES))
-                            else -> WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
+                        return if (url.contains("/youtubei/", true)) {
+                            WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(EMPTY_JSON_BYTES))
+                        } else {
+                            WebResourceResponse(
+                                "text/plain", "utf-8", 403, "Blocked",
+                                mapOf("Access-Control-Allow-Origin" to "*"),
+                                ByteArrayInputStream(EMPTY_BYTES)
+                            )
                         }
                     }
                 }
-                if (mediaDetect && isSub) {
+                if (mediaDetect && isSub && !isStaticNonMediaUrl(url)) {
                     val frameRef = request.requestHeaders?.get("Referer") ?: request.requestHeaders?.get("referer")
                     if (looksLikeMediaFetch(request)) {
                         addMedia(tab, url, frameRef, confirmed = true)
-                    } else if (!isStaticNonMediaUrl(url)) {
-                        if (Subtitles.isLikelySubtitleUrl(url)) {
-                            synchronized(tab.subUrls) {
-                                if (tab.subUrls.size >= 24 && !tab.subUrls.containsKey(url)) {
-                                    tab.subUrls.keys.firstOrNull()?.let { tab.subUrls.remove(it) }
-                                }
-                                tab.subUrls[url] = frameRef ?: tab.url
+                    } else if (Subtitles.isLikelySubtitleUrl(url)) {
+                        synchronized(tab.subUrls) {
+                            if (tab.subUrls.size >= 24 && !tab.subUrls.containsKey(url)) {
+                                tab.subUrls.keys.firstOrNull()?.let { tab.subUrls.remove(it) }
                             }
-                        } else if (isMediaUrl(url)) addMedia(tab, url, frameRef)
+                            tab.subUrls[url] = frameRef ?: tab.url
+                        }
+                    } else if (isMediaUrl(url)) {
+                        addMedia(tab, url, frameRef)
                     }
                 }
                 return null
@@ -12135,8 +12422,10 @@ private val EMPTY_GIF = byteArrayOf(
 
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 val sdStart = darkOnFor(url, tab)
-                view.setBackgroundColor(if (sdStart) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
-                applyDarkWeb(view, sdStart, url)
+                val targetBg = if (sdStart) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt()
+                if ((view.background as? android.graphics.drawable.ColorDrawable)?.color != targetBg) {
+                    view.setBackgroundColor(targetBg)
+                }
                 applySiteZoom(view, url)
                 if (autofillBanner?.tabId == tab.id) autofillBanner = null
                 // The blank page behind a "page blocked" screen must not clear that screen.
@@ -12154,8 +12443,9 @@ private val EMPTY_GIF = byteArrayOf(
                 if (url.startsWith("http", true)) {
                     val siteDesk = desktopOnFor(url, tab)
                     (view as? AurexWebView)?.setPreferredUaForUrl(if (siteDesk) DESKTOP_UA else null, url)
-                    val isSpotifyPage = hostOf(url).let { h -> h == "spotify.com" || h.endsWith(".spotify.com") }
-                    val needsCrossSiteCookies = thirdPartyCookies || isSpotifyPage || isNoCookieReplayHost(url)
+                    val hostLow = hostOf(url).lowercase()
+                    val needsCrossSiteCookies = thirdPartyCookies || isSocialOrAuthFpExemptHost(hostLow) ||
+                        hostLow.contains("viralmms") || hostLow.contains("hdplay")
                     runCatching {
                         CookieManager.getInstance().setAcceptThirdPartyCookies(view, !tab.incognito && needsCrossSiteCookies)
                     }
@@ -12165,6 +12455,7 @@ private val EMPTY_GIF = byteArrayOf(
                 }
                 if (tab.hiddenPopup && url != "about:blank") revealPopup(tab)
                 shotSession?.let { if (it.owns(view)) it.cancel() }
+                if (distractionSession?.tabId == tab.id) finishDistractionMode(silent = true)
                 tab.progress = 0.08f
                 tab.error = null
                 tab.favicon = favicon
@@ -12284,13 +12575,16 @@ private val EMPTY_GIF = byteArrayOf(
 
             override fun onPageCommitVisible(view: WebView, url: String) {
                 // Inject before first paint so ads, popups, and white flashes never show.
-                injectProtection(view, url, tab.id)
+                injectProtection(view, url, tab)
                 pushDarkConfig(view, url, tab)
+                pushHiddenItemsCss(view, url, tab)
                 if (YtDlpEngine.isYoutubeUrl(url) && YtDlpEngine.isItemUrl(url)) prefetchPage(tab, url)
                 if (tab.pendingResumeVideoMs >= 0L && url.startsWith("http", true)) {
                     injectPendingResumeVideo(tab)
                 }
-                (view as? AurexWebView)?.notifyBackdropDirty()
+                (view as? AurexWebView)?.let { aw ->
+                    aw.postDelayed({ if (runCatching { aw.url }.getOrNull() == url) aw.notifyBackdropDirty() }, 110L)
+                }
             }
 
             override fun onScaleChanged(view: WebView, oldScale: Float, newScale: Float) {
@@ -12331,7 +12625,7 @@ private val EMPTY_GIF = byteArrayOf(
                 if (tab.pendingResumeVideoMs >= 0L && url.startsWith("http", true)) injectPendingResumeVideo(tab)
                 prefetchPage(tab, url)
                 val alreadyProtected = lastProtectedUrl[tab.id] == url
-                if (!alreadyProtected) injectProtection(view, url, tab.id)
+                if (!alreadyProtected) injectProtection(view, url, tab)
                 val isSlowNow = networkAware && NetworkAdvisor.isSlowOrDataSaver(act)
                 val isYt = url.contains("youtube.com") || url.contains("youtu.be") ||
                     url.contains("youtube-nocookie.com")
@@ -12342,18 +12636,15 @@ private val EMPTY_GIF = byteArrayOf(
                 if (isYt) attachSponsorBlock(view, url)
                 applySiteVideoQuality(view, url)
                 val runPostLoad = {
-                    if (blockAdult && url.startsWith("http", true) && !isHandsOffHost(url)) view.evaluateJavascript(AdultFilter.SCAN_JS, null)
                     if (!isHandsOffHost(url)) {
-                        if (mediaPlayerEnabled) {
-                            view.evaluateJavascript(MEDIA_JS, null)
-                        }
-                        if (!hasDocStartScript) {
-                            view.evaluateJavascript(PIP_JS, null)
-                        }
-                        if (url.startsWith("http", true)) {
-                            view.evaluateJavascript(PasswordVault.PASSWORD_JS, null)
-                        }
+                        if (mediaPlayerEnabled) view.evaluateJavascript(MEDIA_JS, null)
+                        if (!hasDocStartScript) view.evaluateJavascript(PIP_JS, null)
                     }
+                    view.postDelayed({
+                        if (runCatching { view.url }.getOrNull() != url || isHandsOffHost(url)) return@postDelayed
+                        if (blockAdult && url.startsWith("http", true)) view.evaluateJavascript(AdultFilter.SCAN_JS, null)
+                        if (url.startsWith("http", true)) view.evaluateJavascript(PasswordVault.PASSWORD_JS, null)
+                    }, 140L)
                 }
                 val warmingPlayer = inlinePlayer && !inlineVideoReady && tabs.getOrNull(current)?.id == tab.id
                 if (warmingPlayer) {
@@ -12377,10 +12668,13 @@ private val EMPTY_GIF = byteArrayOf(
                     }
                 }
                 val darkEnabled = darkOnFor(url, tab)
-                view.setBackgroundColor(if (darkEnabled) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
+                val finBg = if (darkEnabled) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt()
+                if ((view.background as? android.graphics.drawable.ColorDrawable)?.color != finBg) {
+                    view.setBackgroundColor(finBg)
+                }
                 if (!alreadyProtected) {
-                    applyDarkWeb(view, darkEnabled, url)
                     pushDarkConfig(view, url, tab)
+                    pushHiddenItemsCss(view, url, tab)
                 } else {
                     // External stylesheets have finished loading now: re-verify dark detection once (zero 25KB re-inject!)
                     runCatching { view.evaluateJavascript("(function(){if(window.__aurexDark&&window.__aurexDark.detect)window.__aurexDark.detect();})()", null) }
@@ -12947,16 +13241,18 @@ private val EMPTY_GIF = byteArrayOf(
     }
 
     /** Cosmetic, popup and YouTube ad protection, safe to run more than once. */
-    private fun injectProtection(view: WebView, url: String, tabId: Int = -1) {
+    private fun injectProtection(view: WebView, url: String, tab: Tab? = null) {
         if (isHandsOffHost(url)) return
-        if (tabId >= 0) lastProtectedUrl[tabId] = url
-        if (desktop) view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
-        val host = runCatching { android.net.Uri.parse(url).host }.getOrNull().orEmpty()
+        if (tab != null) lastProtectedUrl[tab.id] = url
+        if (desktopOnFor(url, tab)) view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null)
+        val host = hostOf(url)
         val siteAb = isSiteAdblockOn(host)
         val isYt = url.contains("youtube.com") || url.contains("youtu.be") ||
             url.contains("youtube-nocookie.com")
         if (siteAb && !isYt) view.evaluateJavascript(AdBlocker.HIDE_JS, null)
-        if (popupBlock || siteAb) view.evaluateJavascript(AdBlocker.POPUP_JS, null)
+        if ((popupBlock || siteAb) && !(hasDocStartScript && smartGuard)) {
+            view.evaluateJavascript(AdBlocker.POPUP_JS, null)
+        }
         if (siteAb && isYt) view.evaluateJavascript(AdBlocker.YT_JS, null)
         if (siteAb && host.isNotEmpty()) {
             blocker.hostCosmeticJs(host)?.let { view.evaluateJavascript(it, null) }
@@ -13215,6 +13511,12 @@ private val EMPTY_GIF = byteArrayOf(
         fun fpExempt(): Boolean {
             val h = pageHostOf(tab)
             return !fingerprintShield || isSocialOrAuthFpExemptHost(h) || !isSiteFingerprintOn(h)
+        }
+
+        @JavascriptInterface
+        fun netExempt(): Boolean {
+            val h = pageHostOf(tab)
+            return !adblock || isHandsOffHost(h) || isNoCookieReplayHost(h) || !isSiteAdblockOn(h)
         }
 
         @JavascriptInterface

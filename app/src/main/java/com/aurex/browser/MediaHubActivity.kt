@@ -112,6 +112,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -2469,10 +2471,18 @@ private fun MediaHubScreen(
                 modifier = Modifier.align(Alignment.TopCenter)
             )
 
+            val mhScrollBridge = LocalViewerScrollBridge.current
             // Floating Header (morphs smoothly into Selection Header while selecting!)
             AnimatedContent(
                 targetState = selecting,
-                modifier = Modifier.align(Alignment.TopCenter).statusBarsPadding(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .onGloballyPositioned { coords ->
+                        if (coords.isAttached) {
+                            mhScrollBridge?.updateActiveViewport(coords.boundsInWindow().bottom.toInt(), -1)
+                        }
+                    },
                 transitionSpec = {
                     (fadeIn(tween(105, easing = AurexMotion.EaseApple)) + scaleIn(AurexMotion.SpringSnappy, 0.97f)) togetherWith
                         fadeOut(tween(75, easing = AurexMotion.EaseExit))
