@@ -184,6 +184,7 @@ val TOOLBAR_ACTIONS = listOf(
     "desktop" to "Desktop",
     "reader" to "Reader",
     "split" to "Split screen",
+    "hide_items" to "Hide items",
     "screenshot" to "Screenshot",
     "menu" to "Menu"
 )
@@ -272,8 +273,8 @@ fun MainScreen(s: BrowserState) {
             findOpen = false
         }
     }
-    LaunchedEffect(editing, quickTabs, menu, panel, findOpen, s.linkMenu, s.siteSecurityTab, s.homeShortcutPrompt, s.sitePermissionPrompt, s.securityWarning) {
-        s.toolbarLocked = editing || quickTabs || menu || panel != null || findOpen || s.linkMenu != null || s.siteSecurityTab != null || s.homeShortcutPrompt != null || s.sitePermissionPrompt != null || s.securityWarning != null
+    LaunchedEffect(editing, quickTabs, menu, panel, findOpen, s.linkMenu, s.siteSecurityTab, s.homeShortcutPrompt, s.sitePermissionPrompt, s.securityWarning, s.distractionSession, s.hiddenItemsManagerHost) {
+        s.toolbarLocked = editing || quickTabs || menu || panel != null || findOpen || s.linkMenu != null || s.siteSecurityTab != null || s.homeShortcutPrompt != null || s.sitePermissionPrompt != null || s.securityWarning != null || s.distractionSession != null || s.hiddenItemsManagerHost != null
     }
     // PiP starting (Home / gesture / back / PiP button) while something covers the page (Downloads, Settings,
     // Tabs, the menu, the address bar, the find bar, a sheet): close it all, so the PiP window shows the VIDEO
@@ -291,7 +292,9 @@ fun MainScreen(s: BrowserState) {
             s.linkMenu = null
             s.siteSecurityTab = null
             s.homeShortcutPrompt = null
-            s.screenshot = null
+            s.finishDistractionMode(silent = true)
+            s.hiddenItemsManagerHost = null
+            s.dismissScreenshot()
             keyboard?.hide()
         }
     }
@@ -306,8 +309,10 @@ fun MainScreen(s: BrowserState) {
     BackHandler {
         when {
             s.inlinePlayer && !s.pipMode -> s.exitInlinePlayer()
+            s.distractionSession != null -> s.finishDistractionMode()
+            s.hiddenItemsManagerHost != null -> s.hiddenItemsManagerHost = null
             s.shotSession != null -> s.cancelShot()
-            s.screenshot != null -> s.screenshot = null
+            s.screenshot != null -> s.dismissScreenshot()
             s.securityWarning != null -> s.securityWarning?.onBack?.invoke()
             s.sitePermissionPrompt != null -> s.sitePermissionPrompt?.onDecision?.invoke(false, false)
             s.homeShortcutPrompt != null -> s.homeShortcutPrompt = null
@@ -421,7 +426,7 @@ fun MainScreen(s: BrowserState) {
         if (!s.bare && tab.isHome && (panel == null || panel == Panel.Media)) {
             AppBackground()
         } else {
-            Box(Modifier.fillMaxSize().background(if (s.bare || LocalPalette.current.dark) Color.Black else LocalPalette.current.bg))
+            Box(Modifier.fillMaxSize().background(if (s.bare) Color.Black else if (LocalPalette.current.dark) Color(0xFF10141F) else LocalPalette.current.bg))
         }
         val imeTargetOpen by remember(imeTargetInsets, navInsets, uiDensity) {
             derivedStateOf { imeTargetInsets.getBottom(uiDensity) > navInsets.getBottom(uiDensity) + 4 }
@@ -526,7 +531,7 @@ fun MainScreen(s: BrowserState) {
                 }
             }
             val hideBottomForWebIme = (mainImeOpen || findOpen) && !editing && !editImeRide && !s.barTop
-            if (!s.bare && !isScrollCapturing) {
+            if (!s.bare && !isScrollCapturing && s.distractionSession == null) {
                 val chrome: @Composable () -> Unit = {
                     BrowserChrome(
                         s = s,
@@ -699,7 +704,7 @@ fun MainScreen(s: BrowserState) {
         val anyOverlayForAudioPill = isPanelOpen || quickTabs || menu || editing || findOpen || mainImeOpen ||
             s.inlinePlayer || s.wallpaperEditorOpen || s.qualityPrompt != null || s.linkMenu != null ||
             s.siteSecurityTab != null || s.homeShortcutPrompt != null || s.sitePermissionPrompt != null ||
-            s.securityWarning != null || s.jsDialog != null || s.screenshot != null ||
+            s.securityWarning != null || s.jsDialog != null || s.screenshot != null || s.distractionSession != null || s.hiddenItemsManagerHost != null ||
             (s.update.visible && s.update.info != null)
         val toolbarCurrentlyHidden = s.autoHide && s.overlayToolbar && !s.barVisible && !s.toolbarLocked && !tab.isHome && !editing
         val panelCoversForPip = isPanelOpen && panel != Panel.Media
@@ -975,6 +980,17 @@ fun MainScreen(s: BrowserState) {
                     }
                 }
             }
+        }
+
+        // Safari-style Hide Distracting Items HUD & Manager
+        s.distractionSession?.let { dc -> DistractionHud(s, dc) }
+        s.hiddenItemsManagerHost?.let { hostFilter ->
+            HiddenItemsManagerSheet(
+                s = s,
+                focusHost = hostFilter,
+                incognito = s.hiddenItemsManagerIncognito,
+                onDismiss = { s.hiddenItemsManagerHost = null }
+            )
         }
 
         // Screenshot preview dialog
@@ -2721,6 +2737,7 @@ internal fun ToolbarControlGlyph(
         "reader" -> Icon(AppleIcons.Article, null, tint = tint, modifier = Modifier.size(size))
         "split" -> Icon(AppleIcons.FitScreen, null, tint = tint, modifier = Modifier.size(size))
         "desktop" -> Icon(AppleIcons.DesktopWindows, null, tint = tint, modifier = Modifier.size(size))
+        "hide_items" -> Icon(AppleIcons.VisibilityOff, null, tint = tint, modifier = Modifier.size(size))
         "screenshot" -> Icon(AppleIcons.Screenshot, null, tint = tint, modifier = Modifier.size(size))
         "history" -> Icon(AppleIcons.History, null, tint = tint, modifier = Modifier.size(size))
         else -> Icon(AppleIcons.MoreVert, null, tint = tint, modifier = Modifier.size(size))
@@ -2885,6 +2902,18 @@ internal fun ToolbarActionButton(
             onClick = tap { onPanel(Panel.History) },
             size = size, iconSize = icon, filled = true, enabled = enabled
         )
+        "hide_items" -> {
+            val hVer = s.distractions.version
+            val hCnt = remember(tab.url, tab.incognito, hVer) {
+                if (tab.isHome) 0 else s.distractions.countFor(hostOf(tab.url), tab.incognito)
+            }
+            GlassIconButton(
+                AppleIcons.VisibilityOff, "Hide distracting items",
+                onClick = tap { s.startDistractionMode(tab) },
+                tint = if (hCnt > 0) LocalGlassStyle.current.accent else TextPrimary,
+                size = size, iconSize = icon, filled = true, enabled = (forceEnabled || !tab.isHome) && enabled
+            )
+        }
         "screenshot" -> GlassIconButton(
             AppleIcons.Screenshot, "Long screenshot",
             onClick = tap { s.captureScreenshot(tab) },
@@ -3243,7 +3272,11 @@ internal fun AddressPill(
                         if (isCurrent) {
                             AddressDownloadFill(s = s)
                         }
-                        PillContent(t, onSecurityTap = { if (!t.isHome) s.siteSecurityTab = t })
+                        val hiddenVer = s.distractions.version
+                        val hiddenOnTab = remember(t.url, t.incognito, hiddenVer) {
+                            if (t.isHome) 0 else s.distractions.countFor(hostOf(t.url), t.incognito)
+                        }
+                        PillContent(t, hiddenCount = hiddenOnTab, onSecurityTap = { if (!t.isHome) s.siteSecurityTab = t })
                     }
                 }
             }
@@ -3321,7 +3354,7 @@ private fun AddressPageProgressLine(tab: Tab, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun PillContent(tab: Tab, onSecurityTap: () -> Unit = {}) {
+private fun PillContent(tab: Tab, hiddenCount: Int = 0, onSecurityTap: () -> Unit = {}) {
     val view = LocalView.current
     val loading = tab.progress < 0.999f
     val isHttps = tab.url.startsWith("https://", true)
@@ -3360,6 +3393,20 @@ private fun PillContent(tab: Tab, onSecurityTap: () -> Unit = {}) {
             modifier = Modifier.weight(1f)
         )
         if (!tab.isHome) {
+            if (hiddenCount > 0) {
+                // Passive status badge matching the green lock: tapping falls through to AddressPill to open URL editor
+                Box(
+                    Modifier.size(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        AppleIcons.VisibilityOff,
+                        "$hiddenCount hidden items",
+                        tint = LocalGlassStyle.current.accent,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
             // Passive status badge: tapping on the lock falls through to the AddressPill and opens the link editor
             Box(
                 Modifier.size(24.dp),
@@ -3419,6 +3466,7 @@ fun menuActionIcon(action: MenuAction): ImageVector = when (action) {
     MenuAction.PRINT -> AppleIcons.Doc
     MenuAction.SPLIT -> AppleIcons.FitScreen
     MenuAction.ADD_HOME -> AppleIcons.AddHome
+    MenuAction.HIDE_ITEMS -> AppleIcons.VisibilityOff
     MenuAction.SCREENSHOT -> AppleIcons.Screenshot
     MenuAction.SETTINGS -> AppleIcons.Settings
 }
@@ -3594,6 +3642,11 @@ private fun actionValue(s: BrowserState, tab: Tab, action: MenuAction): String? 
     MenuAction.DESKTOP -> if (s.desktopOnFor(tab.url, tab)) "On" else "Off"
     MenuAction.DARKSITE -> if (s.darkOnFor(tab.url, tab)) "On" else "Off"
     MenuAction.SPLIT -> if (s.splitActive) "On" else null
+    MenuAction.HIDE_ITEMS -> {
+        val v = s.distractions.version
+        val c = if (tab.isHome) 0 else s.distractions.countFor(hostOf(tab.url), tab.incognito)
+        if (v >= 0 && c > 0) "$c hidden" else null
+    }
     else -> null
 }
 
@@ -3603,6 +3656,10 @@ private fun actionActive(s: BrowserState, tab: Tab, action: MenuAction): Boolean
     MenuAction.BOOKMARK -> s.isBookmarked(tab.url, tab.incognito)
     MenuAction.TTS -> s.tts.active
     MenuAction.SPLIT -> s.splitActive
+    MenuAction.HIDE_ITEMS -> {
+        val v = s.distractions.version
+        v >= 0 && !tab.isHome && s.distractions.countFor(hostOf(tab.url), tab.incognito) > 0
+    }
     else -> false
 }
 
@@ -3635,6 +3692,10 @@ private fun performMenuAction(
         MenuAction.PRINT -> { dismiss(); s.printOrExportPdf(tab) }
         MenuAction.SPLIT -> { dismiss(); if (s.splitActive) s.closeSplitScreen() else s.openSplitScreen() }
         MenuAction.ADD_HOME -> { dismiss(); s.addToHomeScreen(tab) }
+        MenuAction.HIDE_ITEMS -> {
+            dismiss()
+            s.startDistractionMode(tab)
+        }
         MenuAction.SCREENSHOT -> {
             dismiss()
             s.captureScreenshot(tab)

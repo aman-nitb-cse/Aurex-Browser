@@ -103,6 +103,8 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -451,12 +453,20 @@ internal fun TabsPanel(s: BrowserState, onClose: () -> Unit, onPrivateChanged: (
                 strength = 0.94f,
                 modifier = Modifier.align(if (s.tabsBottom) Alignment.BottomCenter else Alignment.TopCenter)
             )
+            val tabsScrollBridge = LocalViewerScrollBridge.current
             Column(
                 Modifier
                     .align(if (s.tabsBottom) Alignment.BottomCenter else Alignment.TopCenter)
                     .fillMaxWidth()
                     .then(if (s.tabsBottom) Modifier.comfortableNavBarsPadding().padding(bottom = 78.dp) else Modifier)
                     .onSizeChanged { headerPx = it.height }
+                    .onGloballyPositioned { coords ->
+                        if (coords.isAttached) {
+                            val r = coords.boundsInWindow()
+                            if (s.tabsBottom) tabsScrollBridge?.updateActiveViewport(0, r.top.toInt())
+                            else tabsScrollBridge?.updateActiveViewport(r.bottom.toInt(), 0)
+                        }
+                    }
             ) {
                 val memSub = "${modeTabs.size} ${if (modeTabs.size == 1) "tab" else "tabs"} · ${memStats.appRamMb} MB"
                 AnimatedContent(

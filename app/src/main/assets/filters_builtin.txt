@@ -36,7 +36,6 @@
 ||youtube.com/get_midroll_info
 ||youtube.com/ptracking
 ||youtube.com/pcs/activeview
-
 ! v60: ad script file names (also when served from the page's own host)
 /pagead.js
 /ads.js$script
@@ -109,3 +108,37 @@
 ||onclckmn.com^
 ||onclckds.com^
 ||dolohen.com^
+! v4.1.1: Audio, Video, Display, Mobile Ads & Social Pixels (0ms out-of-box blocking)
+||tritondigital.com^
+||adswizz.com^
+||spotx.tv^
+||spotxcdn.com^
+||spotxchange.com^
+||springserve.com^
+||fwmrm.net^
+||freewheel.tv^
+||admob.com^
+||admob.google.com^
+||mobileads.google.com^
+||ads.google.com^
+||fundingchoicesmessages.google.com^
+||app-measurement.com^
+||alb.reddit.com^
+||pixel.redditmedia.com^
+||redditstatic.com/ads/
+||pixel.wp.com^
+||tr.snapchat.com^
+||sc-static.net/scevent.min.js
+||connect.facebook.net/*/fbevents.js
+||px.ads.linkedin.com^
+||snap.licdn.com^
+||ct.pinterest.com^
+||trk.pinterest.com^
+||podtrac.com^
+||chartable.com^
+||chtbl.com^
+||podsights.com^
+||jwpltx.com^
+||primis.tech^
+||connatix.com^
+||aniview.com^

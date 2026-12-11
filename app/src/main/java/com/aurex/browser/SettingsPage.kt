@@ -56,6 +56,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -93,14 +94,14 @@ private val PAGE_TITLES = listOf(
     "Privacy", "Menu", "General", "Search engine", "About", "Open-source credits",
     "Language", "App language", "Website language",
     "Privacy dashboard", "Filter lists", "Site permissions", "DNS & security",
-    "SponsorBlock", "Passwords", "Player settings"
+    "SponsorBlock", "Passwords", "Player settings", "Hidden distracting items"
 )
 
 /** Where the back arrow of a settings page leads. */
 private fun backOf(p: Int): Int = when (p) {
     8, 12, 13 -> 7
     10 -> 9
-    14, 15, 16, 17, 19 -> 5
+    14, 15, 16, 17, 19, 21 -> 5
     18 -> 4
     else -> -1
 }
@@ -495,12 +496,23 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                 },
                 label = "settingsPage"
             ) { p ->
+                val setScrollBridge = LocalViewerScrollBridge.current
                 Column(Modifier.fillMaxSize()) {
-                    SHeader(
-                        title = if (p < 0) "Settings" else PAGE_TITLES[p],
-                        root = p < 0,
-                        onBack = { if (p < 0) onClose() else go(backOf(p)) }
-                    )
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .onGloballyPositioned { coords ->
+                                if (coords.isAttached) {
+                                    setScrollBridge?.updateActiveViewport(coords.boundsInWindow().bottom.toInt(), 0)
+                                }
+                            }
+                    ) {
+                        SHeader(
+                            title = if (p < 0) "Settings" else PAGE_TITLES[p],
+                            root = p < 0,
+                            onBack = { if (p < 0) onClose() else go(backOf(p)) }
+                        )
+                    }
                     when (p) {
                         -1 -> SettingsRoot(s) { go(it) }
                         0 -> AppearanceSettings(s, onOpenWallpaper = { showWallpaperEditor = true })
@@ -528,6 +540,10 @@ fun SettingsPage(s: BrowserState, onClose: () -> Unit) {
                             onOpenSite = { url -> onClose(); s.newTab(url) }
                         )
                         20 -> PlayerSettings(s)
+                        21 -> HiddenDistractingItemsSettings(
+                            s = s,
+                            onOpenSite = { url -> onClose(); s.newTab(url) }
+                        )
                         else -> SearchSettings(s)
                     }
                 }
@@ -1441,6 +1457,8 @@ private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit, open: (Int
     val dohName = DOH_PROVIDERS.getOrNull(s.dohMode)?.name?.substringBefore(' ') ?: "System"
     val permCount = remember(s.sitePrivacy.version) { s.sitePrivacy.allRules().size }
     val pwCount = remember(PasswordVault.version) { PasswordVault.all(pCtx).size }
+    val hiddenCount = remember(s.distractions.version) { s.distractions.totalPersistentCount() }
+    val hiddenSites = remember(s.distractions.version) { s.distractions.totalPersistentSites() }
     SettingsScroll {
         SGroup {
             row(INSET_ICON, "Passwords vault autofill biometric generator breach csv keystore passkey credentials") {
@@ -1449,6 +1467,15 @@ private fun PrivacySettings(s: BrowserState, onClearData: () -> Unit, open: (Int
             nav("Privacy dashboard", AppleIcons.Shield, cGreen, "${s.blocked} blocked") { open(14) }
             nav("Filter lists", AppleIcons.Article, cBlue, "${s.blocker.ruleCount}") { open(15) }
             nav("Site permissions", AppleIcons.Security, cPurple, if (permCount > 0) "$permCount" else null) { open(16) }
+            row(INSET_ICON, "Hidden distracting items hide remove elements popup banner distraction control reset") {
+                SRow(
+                    "Hidden distracting items",
+                    AppleIcons.VisibilityOff,
+                    cBlue,
+                    value = if (hiddenCount > 0) "$hiddenCount · $hiddenSites ${if (hiddenSites == 1) "site" else "sites"}" else "None",
+                    chevron = true
+                ) { open(21) }
+            }
             nav("DNS & security", AppleIcons.Lock, cTeal, dohName) { open(17) }
         }
         SGroup(header = "Protection") {

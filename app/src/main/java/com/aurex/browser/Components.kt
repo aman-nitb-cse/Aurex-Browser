@@ -316,7 +316,8 @@ fun GlassPillButton(
     icon: ImageVector? = null,
     accent: Boolean = false,
     accentColor: Color? = null,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    onLongClick: (() -> Unit)? = null
 ) {
     val style = LocalGlassStyle.current
     val color = accentColor ?: style.accent
@@ -329,6 +330,7 @@ fun GlassPillButton(
     }
     GlowPress(
         onClick = onClick,
+        onLongClick = onLongClick,
         modifier = modifier.then(bg),
         shape = Capsule,
         enabled = enabled,

@@ -253,6 +253,74 @@ internal fun SiteSecuritySheet(
                         }
                     }
 
+                    // Safari-style Distraction Control (Hide items + Show/Manage hidden items for this website)
+                    val dcVer = s.distractions.version
+                    val dcCount = remember(host, tab.incognito, dcVer) {
+                        s.distractions.countFor(host, tab.incognito)
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .groupedSurface(CardShape, reactive = false)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(AppleIcons.VisibilityOff, null, tint = style.accent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text("Distraction Control", color = TextPrimary, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    if (dcCount > 0) "$dcCount ${if (dcCount == 1) "item" else "items"} hidden on $host"
+                                    else "Select & dissolve popups, banners or widgets",
+                                    color = TextTertiary,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (dcCount > 0) {
+                                Text(
+                                    "Manage",
+                                    color = style.accent,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier
+                                        .clip(Capsule)
+                                        .clickableHaptic {
+                                            onDismiss()
+                                            s.hiddenItemsManagerIncognito = tab.incognito
+                                            s.hiddenItemsManagerHost = host
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassPillButton(
+                                if (dcCount > 0) "Hide more" else "Hide Distracting Items",
+                                onClick = {
+                                    onDismiss()
+                                    s.startDistractionMode(tab)
+                                },
+                                icon = AppleIcons.VisibilityOff,
+                                accent = dcCount == 0,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (dcCount > 0) {
+                                GlassPillButton(
+                                    "Show Hidden",
+                                    onClick = {
+                                        s.restoreAllHiddenItems(host, tab.incognito)
+                                        onDismiss()
+                                    },
+                                    icon = AppleIcons.Visibility,
+                                    accentColor = style.accent
+                                )
+                            }
+                        }
+                    }
+
                     // Website-specific zoom & font scale (remembered per host)
                     val zoomCtx = LocalContext.current
                     val zoomVer = SiteZoomPrefs.version
@@ -827,7 +895,7 @@ internal fun SitePermissionsSettings(s: BrowserState) {
                 }
             }
             if (rules.isEmpty()) {
-                Text("Tap the lock icon in the address bar on any website to configure Camera, Mic, Location, Notifications, and Shields.", color = TextTertiary, fontSize = 12.5.sp, lineHeight = 17.sp)
+                Text("Tap the site icon in the address bar on any website to configure Camera, Mic, Location, Notifications, and Shields.", color = TextTertiary, fontSize = 12.5.sp, lineHeight = 17.sp)
             } else {
                 rules.forEachIndexed { idx, r ->
                     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {

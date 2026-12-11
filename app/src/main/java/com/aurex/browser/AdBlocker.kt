@@ -206,7 +206,7 @@ class AdBlocker(private val ctx: Context) {
                     LISTS.forEach { url ->
                         runCatching {
                             val rb = Request.Builder().url(url)
-                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/4.1.0")
+                                .header("User-Agent", "Mozilla/5.0 AurexBrowser/4.2.0")
                             if (cache.exists() && cache.length() > 2000) {
                                 rb.header("If-Modified-Since", httpDate(cache.lastModified()))
                             }
@@ -247,7 +247,7 @@ class AdBlocker(private val ctx: Context) {
     /** Downloads one list to disk (streamed, 304-aware). Returns true when new content was stored. */
     private fun download(url: String, f: File): Boolean {
         return try {
-            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/4.1.0")
+            val rb = Request.Builder().url(url).header("User-Agent", "Mozilla/5.0 AurexBrowser/4.2.0")
             if (f.exists() && f.length() > 2000) rb.header("If-Modified-Since", httpDate(f.lastModified()))
             http.newCall(rb.build()).execute().use { r ->
                 if (r.code == 304) {
@@ -429,7 +429,7 @@ class AdBlocker(private val ctx: Context) {
                 (h == "search.brave.com")
             if (isSearchHop) return false
         }
-        val r = if (host.isNotEmpty()) engine.check(url, host, "", 0, true) else 0
+        val r = if (host.isNotEmpty()) engine.check(url, host, "", 0, assumeThird = true, isMainFrame = true) else 0
         if (r == 1) return true
         if (r == 2) return false
         return (host.isNotEmpty() && blocks(host)) || blocksUrl(url)
@@ -462,14 +462,17 @@ class AdBlocker(private val ctx: Context) {
             false
         } else if (essentialsChecked && (isEssential(hLow) || isSpotifyEssential(url, hLow, pLow))) {
             false
+        } else if (type == FilterEngine.T_MEDIA) {
+            blocks(hLow) || blocksMediaAdUrl(url)
+        } else if (type == FilterEngine.T_IMAGE && isImageCdnFastPass(hLow)) {
+            false
         } else {
-            val r = engine.check(url, hLow, pLow, type, false)
+            val r = engine.check(url, hLow, pLow, type, assumeThird = false, isMainFrame = false)
             when {
                 r == 1 -> true
                 r == 2 -> false
                 blocks(hLow) -> true
-                type == FilterEngine.T_MEDIA -> false
-                isStaticAppCdn(hLow) -> false
+                isStaticAppCdn(hLow) && !url.contains("/ads/", ignoreCase = true) -> false
                 else -> blocksUrl(url)
             }
         }
@@ -505,6 +508,20 @@ class AdBlocker(private val ctx: Context) {
 
     /** Known developer & app static asset CDNs: O(1) HashSet lookup (0 String allocations per request!). */
     private fun isStaticAppCdn(host: String): Boolean = hostInSet(host.lowercase(), STATIC_APP_CDNS_SET)
+
+    /** Exact verified content image CDNs (never matches tracker subdomains like stats.wp.com or events.redditmedia.com!). */
+    private fun isImageCdnFastPass(host: String): Boolean =
+        host in EXACT_IMAGE_CDN_HOSTS || hostInSet(host, IMAGE_CDN_FAST_SET)
+
+    /** Fast check for VAST/VPAID/audio-ad stream URLs on non-listed hosts. */
+    private fun blocksMediaAdUrl(url: String): Boolean {
+        val low = url.lowercase()
+        return low.contains("/pagead/") || low.contains("doubleclick.net") ||
+            low.contains("googlesyndication") || low.contains("/vast/") ||
+            low.contains("/vpaid") || low.contains("spotxchange") ||
+            low.contains("spotx.tv") || low.contains("tritondigital") ||
+            low.contains("adswizz") || low.contains("fwmrm.net")
+    }
 
     /** Captcha, login and payment hosts: O(1) HashSet lookup (0 String allocations per request!). */
     private fun isEssential(host: String): Boolean = hostInSet(host.lowercase(), ESSENTIAL_SET)
@@ -566,8 +583,20 @@ class AdBlocker(private val ctx: Context) {
         return false
     }
 
-    /** Best guess of the resource type from the file extension / Accept header (0 = unknown). */
-    fun inferType(url: String, accept: String?): Int {
+    /** Exact O(1) resource type from Sec-Fetch-Dest -> file extension -> Accept header (0 = unknown subresource). */
+    fun inferType(url: String, accept: String?, headers: Map<String, String>? = null): Int {
+        val dest = headers?.get("Sec-Fetch-Dest") ?: headers?.get("sec-fetch-dest")
+        if (!dest.isNullOrEmpty()) {
+            when (dest.lowercase()) {
+                "script", "worker", "sharedworker", "serviceworker" -> return FilterEngine.T_SCRIPT
+                "image" -> return FilterEngine.T_IMAGE
+                "style" -> return FilterEngine.T_CSS
+                "iframe", "frame", "document", "fencedframe" -> return FilterEngine.T_SUBDOC
+                "font" -> return FilterEngine.T_FONT
+                "video", "audio", "track" -> return FilterEngine.T_MEDIA
+                "empty" -> return FilterEngine.T_XHR
+            }
+        }
         val path = url.substringBefore('?').substringBefore('#').lowercase()
         when (path.substringAfterLast('.', "")) {
             "js", "mjs" -> return FilterEngine.T_SCRIPT
@@ -580,6 +609,7 @@ class AdBlocker(private val ctx: Context) {
             if (accept.contains("text/html")) return FilterEngine.T_SUBDOC
             if (accept.startsWith("image/")) return FilterEngine.T_IMAGE
             if (accept.contains("text/css")) return FilterEngine.T_CSS
+            if (accept.contains("application/json")) return FilterEngine.T_XHR
         }
         return 0
     }
@@ -652,7 +682,8 @@ class AdBlocker(private val ctx: Context) {
         }
 
         private val ESSENTIAL_SET = hashSetOf(
-            // Captcha, bot-attestation & anti-fraud challenges (blocking these triggers instant social account locks!)
+            // Captcha, bot-attestation & WAF challenges (IMDb AWS WAF, Cloudflare, DataDome, PerimeterX, etc.)
+            "awswaf.com", "token.awswaf.com", "edge.sdk.awswaf.com", "captcha.awswaf.com",
             "recaptcha.net", "hcaptcha.com", "challenges.cloudflare.com", "turnstile.cloudflare.com",
             "arkoselabs.com", "funcaptcha.com", "geetest.com", "datadome.co", "captcha-delivery.com",
             "perimeterx.net", "px-cdn.net", "px-cloud.net",
@@ -665,11 +696,34 @@ class AdBlocker(private val ctx: Context) {
         private val STATIC_APP_CDNS_SET = hashSetOf(
             "githubassets.com", "githubusercontent.com", "jsdelivr.net", "unpkg.com",
             "cdnjs.cloudflare.com", "ajax.googleapis.com", "fonts.googleapis.com", "fonts.gstatic.com",
-            "redditstatic.com", "abs.twimg.com", "gitlab-static.net", "sstatic.net"
+            "redditstatic.com", "abs.twimg.com", "gitlab-static.net", "sstatic.net",
+            "media-amazon.com", "media-imdb.com", "ssl-images-amazon.com", "images-amazon.com",
+            "jwpcdn.com", "jwpsrv.com", "vjs.zencdn.net", "plyr.io"
+        )
+        // Exact safe content-image hosts (never blanket-whitelists tracker subdomains like stats.wp.com or events.redditmedia.com!)
+        private val EXACT_IMAGE_CDN_HOSTS = hashSetOf(
+            "i0.wp.com", "i1.wp.com", "i2.wp.com", "i3.wp.com", "s0.wp.com",
+            "i.ytimg.com", "yt3.ggpht.com", "yt4.ggpht.com",
+            "image.tmdb.org", "blogger.googleusercontent.com", "lh3.googleusercontent.com",
+            "lh4.googleusercontent.com", "lh5.googleusercontent.com", "lh6.googleusercontent.com",
+            "i.ibb.co", "i.imgur.com", "i.postimg.cc", "m.media-amazon.com", "ia.media-imdb.com",
+            "i.redd.it", "preview.redd.it", "external-preview.redd.it",
+            "pbs.twimg.com", "abs.twimg.com", "upload.wikimedia.org",
+            "avatars.githubusercontent.com", "raw.githubusercontent.com", "user-images.githubusercontent.com",
+            "images.unsplash.com", "images.pexels.com"
+        )
+        // Strictly pure image/poster host domains (NO multi-tenant cloud CDNs like cloudfront/fastly/akamai, NO wp.com, NO redditmedia.com!)
+        private val IMAGE_CDN_FAST_SET = hashSetOf(
+            "tmdb.org", "themoviedb.org", "blogspot.com", "ggpht.com", "ytimg.com",
+            "ibb.co", "imgbb.com", "imgur.com", "postimg.cc", "postimages.org", "catbox.moe", "imgbox.com",
+            "freeimage.host", "picz.in", "pixhost.to", "imagebam.com",
+            "wikimedia.org", "media-amazon.com", "media-imdb.com", "images-amazon.com", "ssl-images-amazon.com",
+            "flixcart.com", "pinimg.com", "unsplash.com", "pexels.com", "gravatar.com",
+            "githubusercontent.com", "githubassets.com"
         )
         private const val MAX_LIST_BYTES = 40L * 1024 * 1024
 
-        /** Transparent, toggleable built-in Adblock-Plus / uBlock filter lists. */
+        /** Transparent, toggleable built-in Adblock-Plus / uBlock / AdGuard filter lists. */
         val BUILTIN_LISTS = listOf(
             BuiltinFilterList("easylist", "EasyList", "Ads", "easylist.to", "https://easylist.to/easylist/easylist.txt"),
             BuiltinFilterList("easyprivacy", "EasyPrivacy", "Trackers", "easylist.to", "https://easylist.to/easylist/easyprivacy.txt"),
@@ -679,6 +733,7 @@ class AdBlocker(private val ctx: Context) {
             BuiltinFilterList("ubo_unbreak", "uBlock Unbreak", "Fixes", "uBlockOrigin/uAssets", "https://ublockorigin.github.io/uAssets/filters/unbreak.txt"),
             BuiltinFilterList("ubo_quickfixes", "uBlock Quick Fixes", "Fixes", "uBlockOrigin/uAssets", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt"),
             BuiltinFilterList("adg_base", "AdGuard Base", "Ads", "AdguardTeam", "https://filters.adtidy.org/extension/ublock/filters/2.txt"),
+            BuiltinFilterList("adg_tracking", "AdGuard Tracking", "Trackers", "AdguardTeam", "https://filters.adtidy.org/extension/ublock/filters/3.txt"),
             BuiltinFilterList("adg_mobile", "AdGuard Mobile Ads", "Mobile Ads", "AdguardTeam", "https://filters.adtidy.org/extension/ublock/filters/11.txt")
         )
 
@@ -690,17 +745,18 @@ class AdBlocker(private val ctx: Context) {
         private val URL_RULES = listOf(
             Regex("""/pagead/|/adsbygoogle|/adserver|/adservice|/get_midroll|/api/stats/ads""", RegexOption.IGNORE_CASE),
             Regex("""/(ad|ads|adv|advert|advertisement|sponsor|sponsored)(/|\?|$)""", RegexOption.IGNORE_CASE),
-            Regex("""/(tracker|tracking|pixel|beacon|telemetry|analytics|collect|metrics)(/|\?|$)""", RegexOption.IGNORE_CASE),
+            Regex("""/(tracker|tracking|pixel|beacon|telemetry|analytics)(/|\?|$)""", RegexOption.IGNORE_CASE),
             Regex("""/(popunder|interstitial|prebid|bidder|rtb|clicktrack|clickid)(/|\?|$)""", RegexOption.IGNORE_CASE),
             Regex("""\.(gif|png|jpg)(\?|#)?.*(utm_|ad_|adid|click|impression|track)""", RegexOption.IGNORE_CASE),
-            Regex("""(doubleclick|googlesyndication|googleadservices|googleads|adnxs|taboola|outbrain|popads|propellerads|exoclick|adsterra|amazon-adsystem|adsrvr|rubiconproject|pubmatic|openx|criteo|moatads|teads|adform|yieldmo|smartadserver)\.(net|com|org|io)""", RegexOption.IGNORE_CASE),
+            Regex("""(doubleclick|googlesyndication|googleadservices|googleads|admob|adnxs|taboola|outbrain|popads|propellerads|exoclick|adsterra|amazon-adsystem|adsrvr|rubiconproject|pubmatic|openx|criteo|moatads|teads|adform|yieldmo|smartadserver|spotxchange|spotxcdn|tritondigital|adswizz|springserve|innovid|connatix|aniview|primis)\.(net|com|org|io|tv|tech)""", RegexOption.IGNORE_CASE),
+            Regex("""(spotx\.tv|redditstatic\.com/ads/|alb\.reddit\.com|events\.reddit|pixel\.reddit|stats\.wp\.com|pixel\.wp\.com|app-measurement\.com|fbevents\.js|scevent\.min\.js)""", RegexOption.IGNORE_CASE),
             Regex("""(youtube\.com|youtube-nocookie\.com)/(pagead|get_midroll_info|api/stats/ads|pcs/activeview|api/stats/atr|ptracking|youtubei/v1/player/ad_break)""", RegexOption.IGNORE_CASE),
             Regex("""youtube\.com/api/stats/ads|youtube\.com/pagead/""", RegexOption.IGNORE_CASE),
             Regex("""(googleads\.g\.doubleclick\.net|securepubads\.g\.doubleclick\.net|static\.doubleclick\.net|adservice\.google\.|ads\.youtube\.com|imasdk\.googleapis\.com|s0\.2mdn\.net|static\.2mdn\.net)""", RegexOption.IGNORE_CASE),
             Regex("""(/vast(/|\.xml|\?)|/vpaid|/adrule|/adrequest|/adcall|/adsystem|/adunit|/adserver/|/openads/)""", RegexOption.IGNORE_CASE),
             Regex("""facebook\.com/tr|connect\.facebook\.net/.*/sdk|analytics\.twitter\.com|scorecardresearch\.com|quantserve\.com|chartbeat\.com""", RegexOption.IGNORE_CASE),
             Regex("""(googletagmanager|google-analytics|hotjar|mixpanel|segment\.io|amplitude|fullstory|smartlook|mouseflow|luckyorange|clarity\.ms|bugsnag|sentry\.io)""", RegexOption.IGNORE_CASE),
-            Regex("""(adclick|adredirect|redirector|redir\.|/click\?|/clk\?|/go\?|aff_id=|affid=|utm_campaign=ad)""", RegexOption.IGNORE_CASE),
+            Regex("""(adclick|adredirect|redirector|/clk\?|aff_id=|affid=|utm_campaign=ad)""", RegexOption.IGNORE_CASE),
             Regex("""(syndication|feedads|adzone|adframe|adbox|banner_ad|sponsorbox|sponsor-box)""", RegexOption.IGNORE_CASE)
         )
 
@@ -818,13 +874,14 @@ class AdBlocker(private val ctx: Context) {
             "yieldmo.com|yieldoptimizer.com|yldbt.com|" +
             "yumenetworks.com|zemanta.com|zeotap.com|zergnet.com|" +
             "zqtk.net|zxcdn.com|exosrv.com|exdynsrv.com|realsrv.com|magsrv.com|adtng.com|" +
-            "trafficjunky.com|trafficfactory.biz|ero-advertising.com|plugrush.com|adxpansion.com|popunder.net|monetag.com|effectivegatecpm.com|profitablecpmrate.com|highperformanceformat.com|getadmiral.com|blockthrough.com|btloader.com|ezoic.net|ezodn.com|adthrive.com|raptive.com|playwire.com|snigelweb.com|freestar.io|publift.com|nitropay.com|acscdn.com|dtscout.com|pubfuture.com|clickadilla.com|galaksion.com|evadav.com|richads.com|mondiad.com|pushhouse.io|notifpush.com|izooto.com|webpushr.com|adskeeper.co.uk|pemsrv.com|dolohen.com|o333o.com|whourq.com|onclckmn.com|onclckds.com|alwingulla.com|glizauvo.net|thaudray.com"
+            "trafficjunky.com|trafficfactory.biz|ero-advertising.com|plugrush.com|adxpansion.com|popunder.net|monetag.com|effectivegatecpm.com|profitablecpmrate.com|highperformanceformat.com|getadmiral.com|blockthrough.com|btloader.com|ezoic.net|ezodn.com|adthrive.com|raptive.com|playwire.com|snigelweb.com|freestar.io|publift.com|nitropay.com|acscdn.com|dtscout.com|pubfuture.com|clickadilla.com|galaksion.com|evadav.com|richads.com|mondiad.com|pushhouse.io|notifpush.com|izooto.com|webpushr.com|adskeeper.co.uk|pemsrv.com|dolohen.com|o333o.com|whourq.com|onclckmn.com|onclckds.com|alwingulla.com|glizauvo.net|thaudray.com|" +
+            "tritondigital.com|spotx.tv|spotxcdn.com|admob.google.com|mobileads.google.com|ads.google.com|fundingchoicesmessages.google.com|app-measurement.com|crashlytics.com|alb.reddit.com|events.reddit.com|events.redditmedia.com|pixel.redditmedia.com|stats.wp.com|pixel.wp.com|freshmarketer.com|mouseflow.com|luckyorange.net|hotjar.io|bugsnag.com|sentry.io|sentry-cdn.com|getsentry.com|primis.tech|jwpltx.com|podtrac.com|chartable.com|chtbl.com|podsights.com|mintegral.com|pangle-global.com|fyber.com|inner-active.mobi|liftoff.io|moloco.com|nativo.com|lijit.com|adstudio.spotify.com|pixel.facebook.com|an.facebook.com|tr.snapchat.com|px.ads.linkedin.com|snap.licdn.com|ct.pinterest.com|trk.pinterest.com|ads.pinterest.com|log.pinterest.com|analytics.pinterest.com|static.ads-twitter.com|ads-api.twitter.com|analytics.twitter.com|analytics.tiktok.com|ads-api.tiktok.com|business-api.tiktok.com|ads.tiktok.com"
 
         // Cosmetic hiding + MutationObserver. Kept narrow so normal content stays visible.
         const val HIDE_JS = """(function(){
 if(window.__liquidAdStyle)return;window.__liquidAdStyle=1;
 var s=document.createElement('style');s.id='liquid-adblock';
-s.textContent='ins.adsbygoogle,[data-ad-slot],[data-ad-client],[id^="google_ads"],[id^="div-gpt-ad"],iframe[src*="doubleclick"],iframe[src*="googlesyndication"],iframe[src*="/ads/"],iframe[src*="adsterra"],iframe[src*="exoclick"],iframe[src*="popads"],iframe[src*="juicyads"],iframe[src*="trafficjunky"],iframe[src*="mgid"],iframe[src*="taboola"],iframe[src*="outbrain"],iframe[src*="propellerads"],.adsbygoogle,[class*="advert"],[class*="sponsored"],[id*="sponsored"],[class*="taboola"],[class*="outbrain"],[id*="taboola"],[id*="outbrain"],amp-ad,amp-sticky-ad,ytd-promoted-sparkles-web-renderer,ytd-display-ad-renderer,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer{display:none!important;height:0!important;max-height:0!important;overflow:hidden!important}';
+s.textContent='img[data-ax-blk="1"],ins.adsbygoogle,[data-ad-slot],[data-ad-client],[id^="google_ads"],[id^="div-gpt-ad"],iframe[src*="doubleclick"],iframe[src*="googlesyndication"],iframe[src*="/ads/"],iframe[src*="adsterra"],iframe[src*="exoclick"],iframe[src*="popads"],iframe[src*="juicyads"],iframe[src*="trafficjunky"],iframe[src*="mgid"],iframe[src*="taboola"],iframe[src*="outbrain"],iframe[src*="propellerads"],.adsbygoogle,[class*="advert"],[class*="sponsored"],[id*="sponsored"],[class*="taboola"],[class*="outbrain"],[id*="taboola"],[id*="outbrain"],amp-ad,amp-sticky-ad,ytd-promoted-sparkles-web-renderer,ytd-display-ad-renderer,ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer{display:none!important;height:0!important;max-height:0!important;overflow:hidden!important}';
 (document.head||document.documentElement).appendChild(s);
 var kill=function(root){
   if(!root||!root.querySelectorAll)return;
@@ -839,9 +896,10 @@ function flush(){
   sch=0;var n,c=0;
   while(c++<40&&(n=q.shift())){
     if(!n.isConnected)continue;
-    kill(n);
     var cl=(typeof n.className==='string'?n.className:'')+' '+(n.id||'');
-    if(/adsbygoogle|sponsored|taboola|outbrain|advert/i.test(cl))n.style.display='none';
+    if(/adsbygoogle|sponsored|taboola|outbrain|advert/i.test(cl)&&!n.querySelector('video,article,main,form')){
+      n.style.display='none';
+    }
   }
   if(q.length)sch=idle(flush);
 }
@@ -939,10 +997,12 @@ function isOverlay(el){
    var r=n.getBoundingClientRect();
    var overVid=n.tagName==='A'&&r.width>180&&r.height>120&&!!document.querySelector('video');
    if(zi<999&&!overVid)continue;
-   if(!overVid&&(r.width<innerWidth*0.45||r.height<innerHeight*0.45))continue;
+   if(!overVid&&(r.width<innerWidth*0.65||r.height<innerHeight*0.65))continue;
    var bg=cs.backgroundColor,clear=parseFloat(cs.opacity)<0.08||bg==='rgba(0, 0, 0, 0)'||bg==='transparent';
    if(!clear)continue;
    if(document.fullscreenElement)continue;
+   if(n.closest&&n.closest('.video-js,.jwplayer,.plyr,.fluid_video_wrapper,.artplayer-app,.dplayer,.vjs-tech,.fp-player,[class*="player"]'))continue;
+   if(n.parentElement&&n.parentElement.querySelector&&n.parentElement.querySelector('video')&&n.tagName!=='A')continue;
    if(n.querySelector&&n.querySelector('video,audio,canvas,input,textarea,select,button,img,svg'))continue;
    if(n.tagName!=='IFRAME'&&(n.innerText||'').replace(/\s+/g,'')!=='')continue;
    return n;
@@ -1147,11 +1207,13 @@ try{
 if(window.__aurexNetGuard)return;
 var B=window.AurexAdGuard;
 if(!B||typeof B.blocked!=='function')return;
-if(typeof B.fpExempt==='function'&&B.fpExempt()===true)return;
+if(typeof B.netExempt==='function'&&B.netExempt()===true)return;
 window.__aurexNetGuard=true;
 var seen={},hostOk={},cnt=0,dead='';
-var MEDIA_FAST_RE=/\.(?:ts|m4s|cmfv|cmfa|m3u8|mpd|mp4|m4v|webm|aac|vtt|srt)(?:[?#]|${'$'})/i;
-var SAFE_CDN_RE=/(^|\.)(gstatic\.com|ytimg\.com|ggpht\.com|googlevideo\.com|fonts\.googleapis\.com|githubassets\.com|githubusercontent\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|unpkg\.com|wikimedia\.org|twimg\.com|redditstatic\.com|redd\.it|scdn\.co|spotifycdn\.com|sstatic\.net|gravatar\.com|wp\.com|imgur\.com)${'$'}/i;
+var MEDIA_FAST_RE=/\.(?:ts|m4s|cmfv|cmfa|m3u8|mpd|mp4|m4v|webm|aac|mp3|ogg|vtt|srt)(?:[?#]|${'$'})/i;
+var SAFE_CDN_RE=/(^|\.)(awswaf\.com|media-amazon\.com|media-imdb\.com|tmdb\.org|ibb\.co|imgbb\.com|postimg\.cc|catbox\.moe|gstatic\.com|ytimg\.com|ggpht\.com|googlevideo\.com|fonts\.googleapis\.com|githubassets\.com|githubusercontent\.com|jsdelivr\.net|cdnjs\.cloudflare\.com|unpkg\.com|wikimedia\.org|twimg\.com|redd\.it|scdn\.co|spotifycdn\.com|sstatic\.net|gravatar\.com|imgur\.com|jwpcdn\.com|vjs\.zencdn\.net|plyr\.io)${'$'}/i;
+var EXACT_SAFE_IMG_RE=/^(?:i[0-3]\.wp\.com|s0\.wp\.com|blogger\.googleusercontent\.com|lh[3-6]\.googleusercontent\.com)${'$'}/i;
+var FIRST_PARTY_AD_RE=/(?:\/pagead|\/adsbygoogle|\/ads\.js|\/adframe|\/advertisement|\/adserver|\/adservice|\/popunder|\/prebid|\/analytics\.js|\/gtag\/js|\/gtm\.js|\/pixel\.gif|\/ads\/pixel)/i;
 try{var bu=URL.createObjectURL(new Blob(['']));URL.revokeObjectURL(bu);dead=bu;}catch(e){}
 function absUrl(u){try{return new URL(String(u),location.href).href;}catch(e){return '';}}
 function hostOfUrl(a){
@@ -1165,17 +1227,22 @@ function blk(u,kind){
   var a=absUrl(u);
   if(a.charCodeAt(0)!==104)return false;
   var o=location.origin;
-  if(o&&o!=='null'&&a.indexOf(o+'/')===0)return false;
+  if(o&&o!=='null'&&a.indexOf(o+'/')===0&&!FIRST_PARTY_AD_RE.test(a))return false;
   var h=hostOfUrl(a);
-  if(!h||SAFE_CDN_RE.test(h))return false;
-  var isMed=(kind===8)&&MEDIA_FAST_RE.test(a);
-  if((isMed||kind===2)&&hostOk[h]===true)return false;
+  if(!h)return false;
+  if(SAFE_CDN_RE.test(h))return false;
+  if(kind===2){
+   if(EXACT_SAFE_IMG_RE.test(h))return false;
+   if(hostOk[h]===true&&!FIRST_PARTY_AD_RE.test(a))return false;
+  }
+  var isMed=(kind===8)&&MEDIA_FAST_RE.test(a)&&!/doubleclick|googlesyndication|spotx|tritondigital|adswizz|fwmrm/i.test(h);
+  if(isMed)return false;
   var k=kind+'|'+a,c=seen[k];
   if(c!==undefined)return c;
   var r=B.blocked(a,kind)===true;
   if(cnt++>3000){seen={};cnt=0;}
   seen[k]=r;
-  if(!r&&(isMed||kind===2))hostOk[h]=true;
+  if(!r&&kind===2&&!FIRST_PARTY_AD_RE.test(a))hostOk[h]=true;
   return r;
  }catch(e){return false;}
 }
@@ -1216,6 +1283,7 @@ function guardSrc(proto,kind){
   Object.defineProperty(proto,'src',{configurable:true,enumerable:d.enumerable,get:d.get,set:function(v){
    var hit=false;
    try{hit=blk(v,kind);}catch(e){}
+   if(hit&&kind===2){try{this.setAttribute('data-ax-blk','1');}catch(e2){}}
    d.set.call(this,hit?dead:v);
   }});
  }catch(e){}
@@ -1228,7 +1296,9 @@ Element.prototype.setAttribute=function(n,v){
  try{
   if(dead&&(n==='src'||n==='SRC')){
    var t=this.tagName;
-   if((t==='SCRIPT'&&blk(v,1))||(t==='IMG'&&blk(v,2))||(t==='IFRAME'&&blk(v,16)))return SA.call(this,n,dead);
+   if(t==='SCRIPT'&&blk(v,1))return SA.call(this,n,dead);
+   if(t==='IMG'&&blk(v,2)){try{SA.call(this,'data-ax-blk','1');}catch(e2){}return SA.call(this,n,dead);}
+   if(t==='IFRAME'&&blk(v,16))return SA.call(this,n,dead);
   }
  }catch(e){}
  return SA.apply(this,arguments);

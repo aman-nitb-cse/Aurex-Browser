@@ -57,11 +57,11 @@ internal object NetworkAdvisor {
             val metered = runCatching { cm.isActiveNetworkMetered }.getOrDefault(false)
             val dataSaver = Build.VERSION.SDK_INT >= 24 &&
                 runCatching { cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED }.getOrDefault(false)
+            val isWifiOrEth = caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
             val slow = when {
                 caps == null -> true
-                hasVpn -> false
-                Build.VERSION.SDK_INT >= 28 && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED) -> true
-                else -> (caps.linkDownstreamBandwidthKbps in 1..4_000) || (caps.linkUpstreamBandwidthKbps in 1..600)
+                hasVpn || isWifiOrEth -> false
+                else -> caps.linkDownstreamBandwidthKbps in 1..1_200
             }
             NetSnap(online, metered, dataSaver, slow, now)
         }
@@ -187,6 +187,15 @@ internal object CacheManager {
         }
         pruneSubdir("update", maxAgeMs = 24L * 3_600_000L, keepNewest = if (aggressive) 0 else 1)
         pruneSubdir("shots", maxAgeMs = 2L * 3_600_000L, keepNewest = if (aggressive) 0 else 2)
+        val shotSessions = File(cache, "shot_sessions")
+        if (shotSessions.isDirectory) {
+            shotSessions.listFiles()?.forEach { subDir ->
+                if (aggressive || now - subDir.lastModified() > 2L * 3_600_000L) {
+                    val sz = dirSize(subDir)
+                    if (runCatching { subDir.deleteRecursively() }.getOrDefault(false)) freed += sz
+                }
+            }
+        }
         pruneSubdir("clipboard_images", maxAgeMs = 24L * 3_600_000L, keepNewest = if (aggressive) 0 else 4)
         pruneSubdir("vault_share", maxAgeMs = 2L * 3_600_000L, keepNewest = 0)
         // Enforce LRU caps on favicon & YouTube thumbnail disk caches

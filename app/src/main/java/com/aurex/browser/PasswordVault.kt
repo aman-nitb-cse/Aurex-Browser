@@ -478,7 +478,7 @@ internal object PasswordVault {
                 val conn = (URL("https://api.pwnedpasswords.com/range/$prefix").openConnection() as HttpURLConnection).apply {
                     connectTimeout = 5_000
                     readTimeout = 6_000
-                    setRequestProperty("User-Agent", "AurexBrowser/4.1.0")
+                    setRequestProperty("User-Agent", "AurexBrowser/4.2.0")
                     setRequestProperty("Add-Padding", "true")
                 }
                 try {

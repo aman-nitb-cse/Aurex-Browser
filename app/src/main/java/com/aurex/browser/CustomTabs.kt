@@ -90,12 +90,6 @@ private const val EXTRA_ENABLE_EPHEMERAL_BROWSING =
     "androidx.browser.customtabs.extra.ENABLE_EPHEMERAL_BROWSING"
 private val CT_EMPTY_BYTES = ByteArray(0)
 private val CT_EMPTY_JSON = "{}".toByteArray(Charsets.UTF_8)
-private val CT_EMPTY_GIF = byteArrayOf(
-    0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80.toByte(), 0x00, 0x00,
-    0x00, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x21, 0xF9.toByte(),
-    0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
-    0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B
-)
 private const val EXTRA_INITIAL_ACTIVITY_HEIGHT_PX =
     "androidx.browser.customtabs.extra.INITIAL_ACTIVITY_HEIGHT_PX"
 private const val EXTRA_TOOLBAR_CORNER_RADIUS_DP =
@@ -255,6 +249,7 @@ class CustomTabActivity : ComponentActivity() {
     private var customFullscreenView: View? = null
     private var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private lateinit var blocker: AdBlocker
+    private var distractionStore: DistractionStore? = null
     private var isEphemeral = false
     private var darkSite = false
     private var currentUrl by mutableStateOf("")
@@ -332,7 +327,7 @@ class CustomTabActivity : ComponentActivity() {
         val w = AurexWebView(this).apply {
             backgroundMediaActive = false
             sniffEnabled = false
-            setBackgroundColor(if (darkSite) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
+            setBackgroundColor(if (darkSite) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt())
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = !isEphemeral
@@ -341,6 +336,7 @@ class CustomTabActivity : ComponentActivity() {
                 builtInZoomControls = true
                 displayZoomControls = false
                 setSupportZoom(true)
+                offscreenPreRaster = !PerfTier.low
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 if (Build.VERSION.SDK_INT >= 26) safeBrowsingEnabled = true
                 cacheMode = if (isEphemeral) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
@@ -364,11 +360,19 @@ class CustomTabActivity : ComponentActivity() {
                     return "{\"on\":$on,\"light\":${!on},\"nativeDark\":${on && DarkEngine.isNativeHost(h)}}"
                 }
             }, "AurexDark")
+            addJavascriptInterface(object {
+                @JavascriptInterface
+                fun css(host: String?): String {
+                    if (isEphemeral) return ""
+                    return distractionStore?.cssFor(host, false).orEmpty()
+                }
+            }, "AurexHide")
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 val earlySb = StringBuilder()
                 if (adblockOn) earlySb.append(AdBlocker.ANTI_ADBLOCK_JS).append(AdBlocker.YT_PRUNE_JS).append(blocker.genericScript())
                 if (popupOn || adblockOn) earlySb.append("\n;").append(AdBlocker.POPUP_GUARD_JS)
                 earlySb.append("\n;").append(DarkEngine.JS)
+                if (!isEphemeral) earlySb.append("\n;").append(DistractionEngine.BOOT_JS)
                 runCatching {
                     docStartHandle?.remove()
                     docStartHandle = WebViewCompat.addDocumentStartJavaScript(this, earlySb.toString(), setOf("*"))
@@ -398,16 +402,21 @@ class CustomTabActivity : ComponentActivity() {
                     if (isHandsOffHost(pageHost) || isMetaCdnHost(reqHost)) return null
                     val u = request.url.toString()
                     if (blocker.isGithubEssential(reqHost, pageHost) || blocker.isYoutubeEssential(u, reqHost, pageHost)) return null
-                    val acceptHdr = request.requestHeaders?.get("Accept")
-                    val reqType = blocker.inferType(u, acceptHdr)
-                    if (blocker.shouldBlockRequest(u, reqHost, pageHost, reqType, essentialsChecked = true)) {
-                        val wantsJson = u.contains("/youtubei/", true) || acceptHdr?.contains("application/json", true) == true
-                        return when {
-                            reqType == FilterEngine.T_IMAGE -> WebResourceResponse("image/gif", null, ByteArrayInputStream(CT_EMPTY_GIF))
-                            reqType == FilterEngine.T_SCRIPT -> WebResourceResponse("application/javascript", "utf-8", ByteArrayInputStream(CT_EMPTY_BYTES))
-                            reqType == FilterEngine.T_CSS -> WebResourceResponse("text/css", "utf-8", ByteArrayInputStream(CT_EMPTY_BYTES))
-                            wantsJson -> WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(CT_EMPTY_JSON))
-                            else -> WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(CT_EMPTY_BYTES))
+                    val hdrs = request.requestHeaders
+                    val acceptHdr = hdrs?.get("Accept")
+                    val reqType = blocker.inferType(u, acceptHdr, hdrs)
+                    val sameHostFast = reqHost == pageHost &&
+                        (reqType == FilterEngine.T_CSS || reqType == FilterEngine.T_FONT || reqType == FilterEngine.T_MEDIA ||
+                            (reqType == FilterEngine.T_IMAGE && !u.contains("/ads", true) && !u.contains("pagead", true) && !u.contains("pixel", true)))
+                    if (!sameHostFast && blocker.shouldBlockRequest(u, reqHost, pageHost, reqType, essentialsChecked = true)) {
+                        return if (u.contains("/youtubei/", true)) {
+                            WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(CT_EMPTY_JSON))
+                        } else {
+                            WebResourceResponse(
+                                "text/plain", "utf-8", 403, "Blocked",
+                                mapOf("Access-Control-Allow-Origin" to "*"),
+                                ByteArrayInputStream(CT_EMPTY_BYTES)
+                            )
                         }
                     }
                     return null
@@ -422,7 +431,10 @@ class CustomTabActivity : ComponentActivity() {
                     lastScriptUrl = ""
                     currentUrl = url
                     loadProgress = 0.12f
-                    view.setBackgroundColor(if (darkSite) 0xFF06070B.toInt() else 0xFFFFFFFF.toInt())
+                    val targetBg = if (darkSite) 0xFF10141F.toInt() else 0xFFFFFFFF.toInt()
+                    if ((view.background as? android.graphics.drawable.ColorDrawable)?.color != targetBg) {
+                        view.setBackgroundColor(targetBg)
+                    }
                     CustomTabsSessionRegistry.notify(intent, CustomTabsCallback.NAVIGATION_STARTED)
                 }
 
@@ -504,6 +516,7 @@ class CustomTabActivity : ComponentActivity() {
         PerfTier.init(applicationContext)
         Haptics.init(applicationContext)
         blocker = AdBlocker.shared(applicationContext)
+        distractionStore = DistractionStore(applicationContext)
 
         val initialUrl = intent?.dataString?.trim().orEmpty()
         if (!initialUrl.startsWith("http://", true) && !initialUrl.startsWith("https://", true)) {

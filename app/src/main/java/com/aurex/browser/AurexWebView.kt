@@ -801,8 +801,8 @@ class AurexWebView(context: Context) : WebView(context) {
             if (!req.method.equals("GET", ignoreCase = true)) return
             val url = req.url?.toString() ?: return
             if (url.length > MAX_URL_LEN) return
-            if (isHandsOffHost(cachedPageUrl) || isHandsOffHost(url) || isNoCookieReplayHost(cachedPageUrl)) return
             val kind = classify(url) ?: return
+            if (isHandsOffHost(cachedPageUrl) || isHandsOffHost(url) || isNoCookieReplayHost(cachedPageUrl)) return
             val hdr = req.requestHeaders
             val referer = hdr?.get("Referer") ?: hdr?.get("referer") ?: cachedPageUrl
             enqueue(Candidate(url, kind, cachedPageUrl, referer, cachedTitle, cachedUa, -1L))
