@@ -1,5 +1,5 @@
 /// Aurex Shield — High-speed AdBlocker, Tracker Blocker, Zero-Flash Dark Mode,
-/// Safari-style Element Zapper & 1DM-style Video/Media Sniffer.
+/// Safari-style Hide Distracting Items (Element Zapper) & 1DM-style Video/Media Sniffer.
 class AdBlockEngine {
   static const Set<String> _blockedHosts = {
     'doubleclick.net', 'googlesyndication.com', 'googleadservices.com',
@@ -33,18 +33,17 @@ class AdBlockEngine {
     caseSensitive: false,
   );
 
-  /// O(1) subdomain walk check (< 0.05 ms per request) with optional custom user filter rules.
-  static bool shouldBlockUrl(String rawUrl, {Set<String> customHosts = const {}}) {
+  static bool shouldBlockUrl(String rawUrl) {
     final uri = Uri.tryParse(rawUrl);
     if (uri == null) return false;
     final host = uri.host.toLowerCase();
     if (host.isEmpty) return false;
 
-    if (_blockedHosts.contains(host) || customHosts.contains(host)) return true;
+    if (_blockedHosts.contains(host)) return true;
     var idx = host.indexOf('.');
     while (idx > 0) {
       final sub = host.substring(idx + 1);
-      if (_blockedHosts.contains(sub) || customHosts.contains(sub)) return true;
+      if (_blockedHosts.contains(sub)) return true;
       idx = host.indexOf('.', idx + 1);
     }
 
@@ -52,78 +51,7 @@ class AdBlockEngine {
     return false;
   }
 
-  static const Set<String> _trackingParams = {
-    'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'utm_id',
-    'fbclid', 'gclid', 'gbraid', 'wbraid', 'dclid', 'yclid', 'msclkid',
-    'mc_cid', 'mc_eid', 'igshid', 'si', 'spm', 'vero_id', 'hsenc', '_hsmi',
-    'mkt_tok', 'oly_anon_id', 'oly_enc_id', 'rb_clickid', 's_cid',
-  };
-
-  /// Strips common marketing/tracking query parameters cleanly while keeping functional query args intact.
-  static String stripTrackingParams(String rawUrl) {
-    final uri = Uri.tryParse(rawUrl);
-    if (uri == null || uri.queryParameters.isEmpty) return rawUrl;
-    var removed = false;
-    final cleanParams = <String, dynamic>{};
-    uri.queryParametersAll.forEach((k, v) {
-      final lk = k.toLowerCase();
-      if (_trackingParams.contains(lk) || lk.startsWith('utm_')) {
-        removed = true;
-      } else {
-        cleanParams[k] = v.length == 1 ? v.first : v;
-      }
-    });
-    if (!removed) return rawUrl;
-    return uri.replace(queryParameters: cleanParams.isEmpty ? null : cleanParams).toString();
-  }
-
-  /// Safely upgrades public `http://` URLs to `https://` while leaving localhost & LAN IPs untouched.
-  static ({String url, bool upgraded}) upgradeToHttpsIfSafe(String rawUrl) {
-    final uri = Uri.tryParse(rawUrl);
-    if (uri == null || uri.scheme.toLowerCase() != 'http') {
-      return (url: rawUrl, upgraded: false);
-    }
-    final h = uri.host.toLowerCase();
-    final isLocal = h == 'localhost' ||
-        h == '127.0.0.1' ||
-        h == '0.0.0.0' ||
-        h.endsWith('.local') ||
-        h.startsWith('192.168.') ||
-        h.startsWith('10.') ||
-        RegExp(r'^172\.(1[6-9]|2\d|3[0-1])\.').hasMatch(h);
-    if (isLocal) return (url: rawUrl, upgraded: false);
-    return (url: uri.replace(scheme: 'https').toString(), upgraded: true);
-  }
-
-  /// Lightweight Anti-Fingerprinting & Global Privacy Control (GPC) hardening script.
-  static const String antiFingerprintJs = r'''
-(function() {
-  if (window.__aurexPrivacyHardened) return;
-  window.__aurexPrivacyHardened = true;
-  try {
-    Object.defineProperty(navigator, 'globalPrivacyControl', { get: function() { return true; }, configurable: true });
-    Object.defineProperty(navigator, 'doNotTrack', { get: function() { return '1'; }, configurable: true });
-    Object.defineProperty(navigator, 'hardwareConcurrency', { get: function() { return 4; }, configurable: true });
-    if ('deviceMemory' in navigator) {
-      Object.defineProperty(navigator, 'deviceMemory', { get: function() { return 4; }, configurable: true });
-    }
-    if (navigator.getBattery) {
-      navigator.getBattery = function() { return Promise.reject(new Error('Blocked by Aurex Shield')); };
-    }
-    if (navigator.sendBeacon) {
-      var origBeacon = navigator.sendBeacon.bind(navigator);
-      navigator.sendBeacon = function(url, data) {
-        if (typeof url === 'string' && /(analytics|doubleclick|facebook|tiktok|clarity|hotjar|segment|sentry|telemetry|metrics)/i.test(url)) {
-          return true;
-        }
-        return origBeacon(url, data);
-      };
-    }
-  } catch (_) {}
-})();
-''';
-
-  /// Cosmetic CSS hiding common ad containers, sticky banners & cookie walls.
+  /// Cosmetic CSS hiding common ad containers, sticky banners & YouTube ad overlays.
   static const String cosmeticAdBlockCss = '''
 [id^="google_ads_iframe"], [id*="div-gpt-ad"], .adsbygoogle, ins.adsbygoogle,
 iframe[src*="doubleclick"], iframe[src*="googlesyndication"],
@@ -138,7 +66,7 @@ ytm-promoted-sparkles-web-renderer, .ytp-ad-overlay-container, .ytp-ad-message-c
 }
 ''';
 
-  /// Lightweight YouTube ad auto-skipper & popup suppressor injected when AdBlock is ON.
+  /// Lightweight YouTube ad auto-skipper injected when AdBlock is ON.
   static const String youtubeAdSkipJs = r'''
 (function() {
   if (window.__aurexShieldLoaded) return;
@@ -156,7 +84,7 @@ ytm-promoted-sparkles-web-renderer, .ytp-ad-overlay-container, .ytp-ad-message-c
 })();
 ''';
 
-  /// Smart Web Dark Mode CSS — inverts light pages while preserving natural images, videos & canvas.
+  /// Zero-Flash Dark Mode CSS — inverts light pages cleanly while preserving media.
   static const String forceDarkModeCss = '''
 html {
   filter: invert(0.92) hue-rotate(180deg) !important;
@@ -167,8 +95,8 @@ img, video, picture, canvas, svg image, iframe, [style*="background-image"] {
 }
 ''';
 
-  /// Interactive Safari-style Distracting Item Remover ("Element Zapper"):
-  /// Tap any annoying sticky header/popup/ad banner -> poofs it away cleanly!
+  /// Safari-style Hide Distracting Items ("Element Zapper"):
+  /// Tap any annoying popup/banner/sticky bar -> poofs away smoothly!
   static String elementZapperJs(bool enable) => enable
       ? r'''
 (function() {
@@ -198,8 +126,7 @@ img, video, picture, canvas, svg image, iframe, [style*="background-image"] {
 })();
 ''';
 
-  /// 1DM-style Media & Video Stream Sniffer JS — reports MP4, HLS (.m3u8), DASH (.mpd) & audio streams
-  /// back to Flutter via `window.flutter_inappwebview.callHandler('aurexBridge', ...)`.
+  /// 1DM-style Media & Video Stream Sniffer JS.
   static const String mediaSnifferJs = r'''
 (function() {
   if (window.__aurexMediaSniffer) return;

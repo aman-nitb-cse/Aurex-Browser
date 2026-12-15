@@ -69,22 +69,6 @@ class NativeBridge {
     return false;
   }
 
-  static Future<bool> ttsSpeak(String text, {double rate = 1.0}) async {
-    if (!_isAndroid || text.trim().isEmpty) return false;
-    try {
-      return await _ch.invokeMethod<bool>('ttsSpeak', {'text': text, 'rate': rate}) ?? false;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  static Future<void> ttsStop() async {
-    if (!_isAndroid) return;
-    try {
-      await _ch.invokeMethod<void>('ttsStop');
-    } catch (_) {}
-  }
-
   static Future<String?> getSilentDriveToken() async {
     if (!_isAndroid) return null;
     try {

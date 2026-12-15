@@ -98,58 +98,9 @@ class AurexPalette {
     separator: Color(0x140F172A),
   );
 
-  static AurexPalette _activeDark = darkPalette;
-  static AurexPalette _activeLight = lightPalette;
-  static int _activeAccentValue = 0xFF0A84FF;
-
-  static void setAccentColor(int colorValue) {
-    if (_activeAccentValue == colorValue) return;
-    _activeAccentValue = colorValue;
-    final darkAcc = Color(colorValue);
-    final lightAcc = Color.lerp(darkAcc, const Color(0xFF000000), 0.12) ?? darkAcc;
-    _activeDark = AurexPalette(
-      dark: true,
-      bg: darkPalette.bg,
-      glass: darkPalette.glass,
-      textPrimary: darkPalette.textPrimary,
-      textSecondary: darkPalette.textSecondary,
-      textTertiary: darkPalette.textTertiary,
-      accent: darkAcc,
-      good: darkPalette.good,
-      warn: darkPalette.warn,
-      bad: darkPalette.bad,
-      goodText: darkPalette.goodText,
-      warnText: darkPalette.warnText,
-      badText: darkPalette.badText,
-      purple: darkPalette.purple,
-      indigo: darkPalette.indigo,
-      teal: darkPalette.teal,
-      separator: darkPalette.separator,
-    );
-    _activeLight = AurexPalette(
-      dark: false,
-      bg: lightPalette.bg,
-      glass: lightPalette.glass,
-      textPrimary: lightPalette.textPrimary,
-      textSecondary: lightPalette.textSecondary,
-      textTertiary: lightPalette.textTertiary,
-      accent: lightAcc,
-      good: lightPalette.good,
-      warn: lightPalette.warn,
-      bad: lightPalette.bad,
-      goodText: lightPalette.goodText,
-      warnText: lightPalette.warnText,
-      badText: lightPalette.badText,
-      purple: lightPalette.purple,
-      indigo: lightPalette.indigo,
-      teal: lightPalette.teal,
-      separator: lightPalette.separator,
-    );
-  }
-
   static AurexPalette of(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    return dark ? _activeDark : _activeLight;
+    return dark ? darkPalette : lightPalette;
   }
 }
 

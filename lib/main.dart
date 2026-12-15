@@ -23,39 +23,31 @@ class AurexBrowserApp extends StatefulWidget {
 }
 
 class _AurexBrowserAppState extends State<AurexBrowserApp> {
+  static final ThemeData _lightTheme = ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.light,
+    colorSchemeSeed: const Color(0xFF007AFF),
+    scaffoldBackgroundColor: DaybreakWall.lightBase,
+    splashFactory: NoSplash.splashFactory,
+  );
+
+  static final ThemeData _darkTheme = ThemeData(
+    useMaterial3: true,
+    brightness: Brightness.dark,
+    colorSchemeSeed: const Color(0xFF0A84FF),
+    scaffoldBackgroundColor: DaybreakWall.darkBase,
+    splashFactory: NoSplash.splashFactory,
+  );
+
   bool? _lastOverlayDark;
   late int _themeMode;
-  late int _accentColorValue;
   late bool _isInitialized;
-  late ThemeData _lightTheme;
-  late ThemeData _darkTheme;
-
-  void _rebuildThemes(int colorVal) {
-    AurexPalette.setAccentColor(colorVal);
-    final seed = Color(colorVal);
-    _lightTheme = ThemeData(
-      useMaterial3: true,
-      brightness: Brightness.light,
-      colorSchemeSeed: seed,
-      scaffoldBackgroundColor: DaybreakWall.lightBase,
-      splashFactory: NoSplash.splashFactory,
-    );
-    _darkTheme = ThemeData(
-      useMaterial3: true,
-      brightness: Brightness.dark,
-      colorSchemeSeed: seed,
-      scaffoldBackgroundColor: DaybreakWall.darkBase,
-      splashFactory: NoSplash.splashFactory,
-    );
-  }
 
   @override
   void initState() {
     super.initState();
     _themeMode = widget.controller.themeMode;
-    _accentColorValue = widget.controller.accentColorValue;
     _isInitialized = widget.controller.isInitialized;
-    _rebuildThemes(_accentColorValue);
     widget.controller.addListener(_onRootChanged);
   }
 
@@ -67,15 +59,9 @@ class _AurexBrowserAppState extends State<AurexBrowserApp> {
 
   void _onRootChanged() {
     final c = widget.controller;
-    if (c.themeMode != _themeMode ||
-        c.accentColorValue != _accentColorValue ||
-        c.isInitialized != _isInitialized) {
+    if (c.themeMode != _themeMode || c.isInitialized != _isInitialized) {
       setState(() {
         _themeMode = c.themeMode;
-        if (c.accentColorValue != _accentColorValue) {
-          _accentColorValue = c.accentColorValue;
-          _rebuildThemes(_accentColorValue);
-        }
         _isInitialized = c.isInitialized;
       });
     }

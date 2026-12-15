@@ -1,7 +1,7 @@
 name: aurex_browser
 description: Aurex Browser - Daybreak Liquid Glass Cross-Platform Browser for Android, macOS, Windows & Linux.
 publish_to: 'none'
-version: 13.0.0+13
+version: 5.0.0+14
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
