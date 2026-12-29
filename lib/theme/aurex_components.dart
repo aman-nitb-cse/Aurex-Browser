@@ -4277,13 +4277,14 @@ class LiquidFloatingWindow extends StatefulWidget {
 }
 
 class _ClampedAnimation extends Animation<double> with AnimationWithParentMixin<double> {
-  _ClampedAnimation(this.parent);
+  _ClampedAnimation(this.parent, {this.gain = 1.0});
 
   @override
   final Animation<double> parent;
+  final double gain;
 
   @override
-  double get value => parent.value.clamp(0.0, 1.0);
+  double get value => (parent.value * gain).clamp(0.0, 1.0);
 }
 
 class _LiquidFloatingWindowState extends State<LiquidFloatingWindow> with SingleTickerProviderStateMixin {
@@ -4292,6 +4293,9 @@ class _LiquidFloatingWindowState extends State<LiquidFloatingWindow> with Single
     value: widget.visible ? 1.0 : 0.0,
   );
   late final Animation<double> _clampedCtrl = _ClampedAnimation(_ctrl);
+  // Reaches 1.0 within the first ~30% of the spring bloom so FadeTransition drops
+  // its OpacityLayer early and BackdropFilter never pops in at the end of opening.
+  late final Animation<double> _fastGlassOpacity = _ClampedAnimation(_ctrl, gain: 3.2);
   final LiquidWindowDragController _dragCtrl = LiquidWindowDragController();
   bool _leasedPause = false;
   bool _shown = false;
@@ -4380,7 +4384,7 @@ class _LiquidFloatingWindowState extends State<LiquidFloatingWindow> with Single
               final align = effFromTop ? Alignment.topRight : Alignment.bottomRight;
 
               final Widget menuCard = FadeTransition(
-                opacity: _clampedCtrl,
+                opacity: _fastGlassOpacity,
                 child: SlideTransition(
                   position: Tween<Offset>(
                     begin: Offset(0, effFromTop ? -0.04 : 0.04),
@@ -4400,13 +4404,12 @@ class _LiquidFloatingWindowState extends State<LiquidFloatingWindow> with Single
                         onDismiss: widget.onDismiss,
                         verticalScrollChild: true,
                         controller: _dragCtrl,
-                        child: RepaintBoundary(
-                          child: lgw.GlassBackdropGroup(
-                            enabled: false,
-                            child: GlassSurface(
-                              radius: kHeroRadius,
-                              variant: GlassVariant.liquid,
-                              padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: lgw.GlassBackdropGroup(
+                          enabled: false,
+                          child: GlassSurface(
+                            radius: kHeroRadius,
+                            variant: GlassVariant.liquid,
+                            padding: const EdgeInsets.symmetric(vertical: 8),
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -4429,8 +4432,7 @@ class _LiquidFloatingWindowState extends State<LiquidFloatingWindow> with Single
                                       onVerticalDragCancel: _dragCtrl.cancel,
                                       child: const SizedBox(width: double.infinity, child: GlassGrabber()),
                                     ),
-                                ],
-                              ),
+                              ],
                             ),
                           ),
                         ),

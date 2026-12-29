@@ -147,7 +147,7 @@ Future<T?> showAurexDialog<T>({
       pageBuilder: (ctx, _, __) {
         final Widget content = lgw.GlassBackdropGroup(
           child: AurexKeyboardAvoid(
-            child: RepaintBoundary(child: builder(ctx)),
+            child: builder(ctx),
           ),
         );
         if (!dragToDismiss) return content;
@@ -164,7 +164,7 @@ Future<T?> showAurexDialog<T>({
         return _RouteTransitionGpuGuard(
           animation: anim,
           child: FadeTransition(
-            opacity: anim,
+            opacity: reduce ? anim : _FastGlassFadeAnimation(anim),
             child: reduce
                 ? child
                 : ScaleTransition(
@@ -177,6 +177,26 @@ Future<T?> showAurexDialog<T>({
     );
   } finally {
     DaybreakBackdrop.popModalPause();
+  }
+}
+
+/// Zero-allocation [Animation] wrapper that reaches `1.0` within the first 35%
+/// of a dialog/popup transition so `FadeTransition` drops its offscreen
+/// `OpacityLayer` early and `BackdropFilter` never pops in at animation end.
+class _FastGlassFadeAnimation extends Animation<double>
+    with AnimationWithParentMixin<double> {
+  _FastGlassFadeAnimation(this.parent);
+
+  @override
+  final Animation<double> parent;
+
+  @override
+  double get value {
+    final v = parent.value;
+    if (parent.status == AnimationStatus.reverse) {
+      return ((v - 0.45) / 0.55).clamp(0.0, 1.0);
+    }
+    return (v / 0.35).clamp(0.0, 1.0);
   }
 }
 
