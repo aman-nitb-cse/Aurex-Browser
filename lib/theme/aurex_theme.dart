@@ -2227,6 +2227,7 @@ class _DaybreakClock extends ChangeNotifier {
         _modalPauseCount == 0 &&
         _inForeground &&
         !_scrolling &&
+        !pt.low &&
         !pt.reducedMotion &&
         !pt.powerSaveMode;
     if (wantRunning) {
@@ -2242,9 +2243,16 @@ class _DaybreakClock extends ChangeNotifier {
     }
   }
 
+  /// Target aurora FPS when cool (default 30 fps = exact 4-frame cadence on 120 Hz).
+  /// Override with `--dart-define=AUREX_AURORA_FPS=15` for A/B GPU/battery testing.
+  static const int _coolFps = int.fromEnvironment('AUREX_AURORA_FPS', defaultValue: 30);
+
   void _onTick(Duration elapsed) {
     final elapsedMs = elapsed.inMilliseconds;
-    final minIntervalMs = AurexPerfTier.instance.thermalWarm ? 125 : 66;
+    final pt = AurexPerfTier.instance;
+    final int coolIntervalMs = _coolFps <= 0 ? 33 : (1000 / _coolFps).round().clamp(16, 125);
+    // 30 fps (33 ms, 4-frame cadence on 120 Hz) when cool; throttle to 12 fps (83 ms) when warm.
+    final minIntervalMs = pt.thermalWarm ? 83 : coolIntervalMs;
     if (_lastEmitMs != 0 && (elapsedMs - _lastEmitMs) < minIntervalMs) return;
     _lastEmitMs = elapsedMs;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
