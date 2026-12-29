@@ -100,6 +100,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   int _videoWidth = 0;
   int _videoHeight = 0;
   bool _exiting = false;
+  bool _rotationCoverVisible = false;
+  int _rotationGen = 0;
   bool _releasedSync = false;
   bool _exitedToMiniPip = false;
   Uint8List? _bridgeFrame;
@@ -286,20 +288,34 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     unawaited(_loadSponsorBlockForEntry());
   }
 
-  Future<void> _applyRespectedOrientation(int w, int h) async {
-    if (w <= 0 || h <= 0 || _userOverrodeOrientation || widget.ctrl.inPipMode) return;
-    final wantLandscape = _cfg.autoLandscape && w >= h;
+  Future<void> _rotateWithCover({
+    required bool wantLandscape,
+    required String reason,
+  }) async {
+    if (!mounted || _exiting || widget.ctrl.inPipMode) return;
+    final ctrl = widget.ctrl;
+    final isLand = MediaQuery.orientationOf(context) == Orientation.landscape;
+    if (isLand == wantLandscape && _isLandscapeForced == wantLandscape) {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      await NativeBridge.setImmersiveSystemBars(true);
+      return;
+    }
+    final gen = ++_rotationGen;
+    final sw = Stopwatch()..start();
+    if (mounted && !_rotationCoverVisible) {
+      setState(() => _rotationCoverVisible = true);
+    }
+    await ctrl.waitNextFrame();
+    if (!mounted || _exiting || gen != _rotationGen) return;
+
+    _isLandscapeForced = wantLandscape;
     if (wantLandscape) {
-      if (!_isLandscapeForced) {
-        _isLandscapeForced = true;
-        await NativeBridge.setPlayerOrientationPolicy(true);
-        await SystemChrome.setPreferredOrientations(const [
-          DeviceOrientation.landscapeLeft,
-          DeviceOrientation.landscapeRight,
-        ]);
-      }
+      await NativeBridge.setPlayerOrientationPolicy(true);
+      await SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
     } else {
-      _isLandscapeForced = false;
       await NativeBridge.setPlayerOrientationPolicy(false);
       await SystemChrome.setPreferredOrientations(const [
         DeviceOrientation.portraitUp,
@@ -307,32 +323,35 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     }
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     await NativeBridge.setImmersiveSystemBars(true);
-    if (mounted) setState(() {});
+    await ctrl.waitForFullscreenSettled(
+      wantLandscape: wantLandscape,
+      wantImmersive: true,
+    );
+    if (!mounted || _exiting || gen != _rotationGen) return;
+    await ctrl.waitNextFrame();
+    await ctrl.waitNextFrame();
+    if (mounted && !_exiting && gen == _rotationGen) {
+      debugPrint('[AurexTiming][VideoPlayer] rotate_revealed=${sw.elapsedMilliseconds}ms reason=$reason land=$wantLandscape');
+      setState(() => _rotationCoverVisible = false);
+    }
+  }
+
+  Future<void> _applyRespectedOrientation(int w, int h) async {
+    if (w <= 0 || h <= 0 || _userOverrodeOrientation || widget.ctrl.inPipMode) return;
+    final wantLandscape = _cfg.autoLandscape && w >= h;
+    await _rotateWithCover(wantLandscape: wantLandscape, reason: 'auto_orientation');
   }
 
   Future<void> _restoreBrowserOrientation({bool deferOrientation = false}) async {
-    await NativeBridge.setPlayerOrientationPolicy(false);
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-    await NativeBridge.setImmersiveSystemBars(false);
-    if (deferOrientation) {
-      await Future<void>.delayed(const Duration(milliseconds: 110));
-      if (_activePlayerCount > 0) return;
-    }
-    await SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
-    Future<void>.delayed(const Duration(milliseconds: 350), () {
-      if (_activePlayerCount == 0 &&
-          !MediaCoordinator.instance.isOwner(MediaOwner.playerVideo) &&
-          !widget.ctrl.inInlineWebPlayer) {
-        // Empty list resets Android requestedOrientation to SCREEN_ORIENTATION_UNSPECIFIED
-        // so the system Auto-Rotate / Portrait Lock setting is respected.
-        SystemChrome.setPreferredOrientations(const []);
-      }
-    });
+    final wasLandscape = _isLandscapeForced ||
+        (mounted && MediaQuery.orientationOf(context) == Orientation.landscape);
+    await widget.ctrl.finishFullscreenExit(wasLandscape: wasLandscape);
   }
 
   Future<void> _exitPlayerCleanly() async {
     if (_exiting) return;
     _exiting = true;
+    final sw = Stopwatch()..start();
     HapticsEngine.fire(Hx.windowClose);
     final wasLandscape = _isLandscapeForced ||
         (mounted && MediaQuery.orientationOf(context) == Orientation.landscape);
@@ -371,12 +390,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
       _releasedSync = true;
       unawaited(PlayerSyncEngine.instance.release(posMs: pos, resumePlaying: _playing, seek: true));
     }
-    // Pop the player route first so it fades out smoothly without twisting the live
-    // video surface during portrait rotation.
+    // Cover the underlying browser surface before popping and restoring orientation
+    // so no stretched or half-rotated frame is ever visible during exit.
+    widget.ctrl.setFullscreenPhase(FullscreenPhase.exiting, reason: 'video_player_exit');
+    await widget.ctrl.waitNextFrame();
     if (mounted && Navigator.of(context).canPop()) {
       Navigator.of(context).pop();
     }
-    unawaited(_restoreBrowserOrientation(deferOrientation: wasLandscape));
+    unawaited(widget.ctrl.finishFullscreenExit(
+      wasLandscape: wasLandscape,
+      timingWatch: sw,
+    ));
   }
 
   Future<void> _applySavedPlayerPrefs() async {
@@ -1333,23 +1357,10 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
   Future<void> _toggleOrientation() async {
     _userOverrodeOrientation = true;
     final isLand = MediaQuery.orientationOf(context) == Orientation.landscape;
-    if (isLand || _isLandscapeForced) {
-      _isLandscapeForced = false;
-      await NativeBridge.setPlayerOrientationPolicy(false);
-      await SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-      await NativeBridge.setImmersiveSystemBars(true);
-    } else {
-      _isLandscapeForced = true;
-      await NativeBridge.setPlayerOrientationPolicy(true);
-      await SystemChrome.setPreferredOrientations(const [
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-      await NativeBridge.setImmersiveSystemBars(true);
-    }
-    if (mounted) setState(() {});
+    await _rotateWithCover(
+      wantLandscape: !(isLand || _isLandscapeForced),
+      reason: 'toggle_orientation',
+    );
   }
 
   void _syncNativeSubtitleStyle() {
@@ -2045,6 +2056,19 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
                         }
                       },
                     ),
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      ignoring: !_rotationCoverVisible,
+                      child: AnimatedOpacity(
+                        opacity: _rotationCoverVisible ? 1.0 : 0.0,
+                        duration: _rotationCoverVisible
+                            ? Duration.zero
+                            : const Duration(milliseconds: 160),
+                        curve: Curves.easeOut,
+                        child: const ColoredBox(color: Colors.black),
+                      ),
                     ),
                   ),
                 ],

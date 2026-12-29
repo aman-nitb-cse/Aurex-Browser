@@ -134,6 +134,22 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     }
     _appliedAutoOrientation = true;
     final wantLandscape = _cfg.autoLandscape && w >= h;
+    final ctrl = widget.ctrl;
+    final alreadyTarget = mounted &&
+        (MediaQuery.orientationOf(context) == Orientation.landscape) == wantLandscape;
+    final needsCover = !alreadyTarget &&
+        ctrl.fullscreenPhase == FullscreenPhase.active &&
+        !_rotating &&
+        !_exiting;
+    if (needsCover) {
+      _rotating = true;
+      ctrl.setFullscreenPhase(FullscreenPhase.rotating, reason: 'auto_orientation');
+      await ctrl.waitNextFrame();
+      if (!mounted || _exiting) {
+        _rotating = false;
+        return _forcedLandscape;
+      }
+    }
     if (wantLandscape) {
       _forcedLandscape = true;
       await NativeBridge.setPlayerOrientationPolicy(true);
@@ -150,6 +166,21 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     }
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     await NativeBridge.setImmersiveSystemBars(true);
+    if (needsCover) {
+      await ctrl.waitForFullscreenSettled(
+        wantLandscape: wantLandscape,
+        wantImmersive: true,
+      );
+      if (mounted && !_exiting) {
+        unawaited(_adapter.setFit(_fitStringForMode(_aspectMode)));
+        await ctrl.waitNextFrame();
+        await ctrl.waitNextFrame();
+      }
+      _rotating = false;
+      if (mounted && !_exiting) {
+        ctrl.setFullscreenPhase(FullscreenPhase.active, reason: 'auto_orientation_settled');
+      }
+    }
     if (mounted) setState(() {});
     return wantLandscape;
   }
