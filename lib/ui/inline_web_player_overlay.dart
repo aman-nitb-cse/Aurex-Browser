@@ -219,11 +219,13 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
       wantImmersive: true,
     );
     if (!mounted || _exiting) return;
+    final videoReady = await _adapter.waitUntilVideoIsolatedAndReady();
+    if (!mounted || _exiting) return;
     await ctrl.waitNextFrame();
     await ctrl.waitNextFrame();
     if (!mounted || _exiting) return;
 
-    debugPrint('[AurexTiming][Fullscreen] enter_revealed=${sw.elapsedMilliseconds}ms wantLand=$wantLand');
+    debugPrint('[AurexTiming][Fullscreen] enter_revealed=${sw.elapsedMilliseconds}ms wantLand=$wantLand videoReady=$videoReady');
     ctrl.setFullscreenPhase(FullscreenPhase.active, reason: 'enter_settled');
     unawaited(_refreshQualities(silent: true));
     unawaited(_refreshAudioTracks());

@@ -200,6 +200,51 @@ class WebVideoAdapter extends ChangeNotifier {
     );
   }
 
+  /// Waits for a real readiness signal from the WebView before revealing the
+  /// inline player: `window.__lqPipOn` is active, `__lqPipStyle` is mounted in
+  /// the DOM (isolating the video from the rest of the web page), and the video
+  /// has a decoded frame ready (`hasFrame && !inAd`) after a compositor rAF.
+  /// Returns `true` on real readiness or `false` on safety-timeout fallback.
+  Future<bool> waitUntilVideoIsolatedAndReady({
+    Duration timeout = const Duration(milliseconds: 900),
+  }) async {
+    if (_disposed || !_inPlayerMode) return false;
+    final sw = Stopwatch()..start();
+    while (!_disposed && _inPlayerMode && sw.elapsed < timeout) {
+      final probe = await web.pipCommand(
+        '(function(){try{'
+        'if(window.__lqPip&&window.__lqPip.enter&&(!window.__lqPipOn||!document.getElementById("__lqPipStyle"))){window.__lqPip.enter(false);}'
+        'var iso=!!(window.__lqPipOn&&document.getElementById("__lqPipStyle"));'
+        'var v=document.querySelector("video");'
+        'var hasF=!!(v&&v.readyState>=2&&(v.videoWidth>0||v.currentTime>0));'
+        'return (iso&&hasF)?"1":"0";'
+        '}catch(e){return "0";}})()',
+      );
+      if (_disposed || !_inPlayerMode) return false;
+      final isolatedAndHasFrame = probe == '1' || probe == '"1"';
+      if (isolatedAndHasFrame && !_info.inAd) {
+        return true;
+      }
+      final completer = Completer<void>();
+      void onTick() {
+        if (!completer.isCompleted) completer.complete();
+      }
+      addListener(onTick);
+      final remaining = timeout - sw.elapsed;
+      final stepMs = remaining.inMilliseconds.clamp(16, 48);
+      final timer = Timer(Duration(milliseconds: stepMs), () {
+        if (!completer.isCompleted) completer.complete();
+      });
+      try {
+        await completer.future;
+      } finally {
+        timer.cancel();
+        removeListener(onTick);
+      }
+    }
+    return false;
+  }
+
   void startPolling() {
     _pollTimer?.cancel();
     _pollTimer = null;
