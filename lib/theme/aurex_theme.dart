@@ -1491,32 +1491,72 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
 
           final isDark = Theme.of(context).brightness == Brightness.dark;
           final bgBase = isDark ? DaybreakWall.darkBase : DaybreakWall.lightBase;
-          // Opaque background from frame 1 + cheap scrim reveal instead of a full-screen
-          // Opacity saveLayer over TabManagerSheet (eliminates per-frame offscreen copy).
+
+          // Resolve exit card up front during reverse so backdropLayer (TabManagerSheet),
+          // bgBase, and scrim all fade completely offstage BEFORE morphOverlay begins its
+          // p = 0.86..1.0 crossfade into the live WebView — preventing the 1-frame Tabs
+          // grid ghost flash right at the end of Tabs -> Web.
+          TabsZoomCardPayload? exit;
+          Rect? exitStartRect;
+          bool hasExitSnap = false;
+          if (!isSettled && isReverse) {
+            _resolvedExitCard ??= AurexTabsTransition.exitCard ??
+                AurexTabsTransition.fallbackExitCardResolver?.call();
+            exit = _resolvedExitCard;
+            exitStartRect = exit?.cardRect;
+            hasExitSnap = exit != null &&
+                (exit.decodedImage != null ||
+                    (exit.snapshot != null && exit.snapshot!.isNotEmpty)) &&
+                exitStartRect != null;
+          }
+
           final double scrimAlpha;
           final double baseAlpha;
+          final double backdropOpacity;
           final double gridScale;
           if (isSettled) {
+            final bool visible = raw >= 0.5;
             scrimAlpha = 0.0;
-            baseAlpha = raw >= 0.5 ? 1.0 : 0.0;
+            baseAlpha = visible ? 1.0 : 0.0;
+            backdropOpacity = visible ? 1.0 : 0.0;
             gridScale = 1.0;
           } else if (isReverse) {
             final p = (1.0 - raw).clamp(0.0, 1.0);
-            final fadeT = ((p - 0.62) / 0.38).clamp(0.0, 1.0);
-            scrimAlpha = (0.45 * Curves.easeOut.transform(p)).clamp(0.0, 0.45);
-            baseAlpha = (1.0 - Curves.easeInOut.transform(fadeT)).clamp(0.0, 1.0);
+            if (hasExitSnap) {
+              // Keep backdrop at 1.0 (zero Opacity saveLayer) while the card expands,
+              // then fade TabManagerSheet + bgBase + scrim cleanly to 0.0 by p = 0.78
+              // so ONLY morphOverlay sits above the live WebView during p = 0.86..1.0.
+              final fadeT = ((p - 0.50) / 0.28).clamp(0.0, 1.0);
+              backdropOpacity = (1.0 - Curves.easeInOut.transform(fadeT)).clamp(0.0, 1.0);
+              baseAlpha = backdropOpacity;
+              scrimAlpha = (0.35 * Curves.easeOut.transform(p) * backdropOpacity).clamp(0.0, 0.35);
+            } else {
+              backdropOpacity = (1.0 - Curves.easeInOut.transform(p)).clamp(0.0, 1.0);
+              baseAlpha = backdropOpacity;
+              scrimAlpha = 0.0;
+            }
             gridScale = 1.0 - 0.045 * Curves.easeOut.transform(p);
           } else {
             final fadeT = (raw / 0.42).clamp(0.0, 1.0);
             scrimAlpha = (1.0 - Curves.easeOutCubic.transform(fadeT)).clamp(0.0, 1.0);
             baseAlpha = 1.0;
+            backdropOpacity = 1.0;
             gridScale = 0.955 + 0.045 * _enterCurve.transform(raw);
           }
 
-          final backdropLayer = Transform.scale(
-            scale: gridScale,
-            alignment: Alignment.center,
-            child: pageChild,
+          // Constant tree depth (Offstage -> Opacity -> Transform.scale -> pageChild)
+          // preserves TabManagerSheet State across all transition phases while
+          // RenderOpacity skips saveLayer at opacity == 1.0 and Offstage skips paint at 0.0.
+          final backdropLayer = Offstage(
+            offstage: backdropOpacity <= 0.005,
+            child: Opacity(
+              opacity: backdropOpacity,
+              child: Transform.scale(
+                scale: gridScale,
+                alignment: Alignment.center,
+                child: pageChild,
+              ),
+            ),
           );
 
           Widget morphOverlay = const SizedBox.shrink();
@@ -1525,15 +1565,7 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
           } else if (isReverse) {
             final p = (1.0 - raw).clamp(0.0, 1.0);
             final v = _exitCurve.transform(p);
-            _resolvedExitCard ??= AurexTabsTransition.exitCard ??
-                AurexTabsTransition.fallbackExitCardResolver?.call();
-            final exit = _resolvedExitCard;
-            final startRect = exit?.cardRect;
-            final hasSnap = exit != null &&
-                (exit.decodedImage != null ||
-                    (exit.snapshot != null && exit.snapshot!.isNotEmpty)) &&
-                startRect != null;
-            if (hasSnap) {
+            if (hasExitSnap && exit != null && exitStartRect != null) {
               if (!_loggedExitFirstFrame) {
                 _loggedExitFirstFrame = true;
                 final sw = exit.timingWatch;
@@ -1556,7 +1588,7 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
                       .clamp(0.0, 1.0);
               morphOverlay = _buildGpuMorphOverlay(
                 sourceSize: endRect.size,
-                rect: Rect.lerp(startRect, endRect, v)!,
+                rect: Rect.lerp(exitStartRect, endRect, v)!,
                 radius: exit.cardRadius * (1.0 - v),
                 opacity: cardOpacity,
                 cachedLayer: _getOrBuildSnapshotLayer(exit, isExit: true),
