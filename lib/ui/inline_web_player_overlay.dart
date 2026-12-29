@@ -647,22 +647,25 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
         child: AnimatedBuilder(
           animation: Listenable.merge([_enterCtrl, _pipMorphCtrl]),
           builder: (context, child) {
-            if (_enterCtrl.value >= 0.999 && _pipMorphCtrl.value <= 0.001) {
-              return child!;
-            }
-            final enterT = AurexMotion.easeApple.transform(_enterCtrl.value);
-            final pipT = AurexMotion.easeExit.transform(_pipMorphCtrl.value);
-            final scale = (0.962 + 0.038 * enterT) * (1.0 - 0.14 * pipT);
-            final radius = 24.0 * pipT;
+            final enterVal = _enterCtrl.value;
+            final pipVal = _pipMorphCtrl.value;
+            final settled = enterVal >= 0.999 && pipVal <= 0.001;
+            final enterT = settled ? 1.0 : AurexMotion.easeApple.transform(enterVal);
+            final pipT = settled ? 0.0 : AurexMotion.easeExit.transform(pipVal);
+            final scale = settled ? 1.0 : (0.962 + 0.038 * enterT) * (1.0 - 0.14 * pipT);
+            final radius = settled ? 0.0 : 24.0 * pipT;
+            // Constant widget tree structure across open, steady-state, and PiP morph.
             return Transform.scale(
               scale: scale,
               alignment: Alignment.center,
-              child: radius > 0.5
-                  ? ClipRRect(borderRadius: BorderRadius.circular(radius), child: child)
-                  : FadeTransition(
-                      opacity: _enterCtrl,
-                      child: child!,
-                    ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(radius),
+                clipBehavior: radius > 0.5 ? Clip.antiAlias : Clip.none,
+                child: FadeTransition(
+                  opacity: _enterCtrl,
+                  child: child!,
+                ),
+              ),
             );
           },
           child: Material(

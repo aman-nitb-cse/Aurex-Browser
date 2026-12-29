@@ -68,8 +68,8 @@ class AurexMotion {
   static const Duration fluid = Duration(milliseconds: 240);
   static const Duration sheet = Duration(milliseconds: 260);
   static const Duration sheetOut = Duration(milliseconds: 200);
-  static const Duration routeIn = Duration(milliseconds: 300);
-  static const Duration routeOut = Duration(milliseconds: 240);
+  static const Duration routeIn = Duration(milliseconds: 260);
+  static const Duration routeOut = Duration(milliseconds: 220);
 
   static const AnimationStyle sheetStyle = AnimationStyle(
     duration: Duration(milliseconds: 260),
@@ -284,13 +284,14 @@ class _AurexStackedCardHost extends StatelessWidget {
       valueListenable: AurexModalDepth.progress,
       child: child,
       builder: (context, depth, c) {
-        if (depth <= 0.001) return c!;
-        final t = depth.clamp(0.0, 1.0);
+        final t = depth <= 0.001 ? 0.0 : depth.clamp(0.0, 1.0);
         final scale = 1.0 - 0.068 * t;
         final topOffset = 10.0 * t;
         final radius = 24.0 * t;
+        // Keep widget tree structure constant at start, progress, and end so the
+        // underlying route subtree is never reparented when a modal opens or closes.
         return ColoredBox(
-          color: Colors.black,
+          color: t > 0.001 ? Colors.black : Colors.transparent,
           child: Transform.translate(
             offset: Offset(0.0, topOffset),
             child: Transform.scale(
@@ -298,7 +299,7 @@ class _AurexStackedCardHost extends StatelessWidget {
               alignment: Alignment.topCenter,
               child: ClipRRect(
                 borderRadius: BorderRadius.vertical(top: Radius.circular(radius)),
-                clipBehavior: Clip.antiAlias,
+                clipBehavior: t > 0.001 ? Clip.antiAlias : Clip.none,
                 child: c,
               ),
             ),
@@ -1179,19 +1180,21 @@ class _AurexPlayerPageRoute<T> extends PageRouteBuilder<T> {
                 child: RepaintBoundary(child: child),
                 builder: (_, cached) {
                   final raw = anim.value.clamp(0.0, 1.0);
-                  if (raw >= 0.999 && anim.status == AnimationStatus.completed) {
-                    return cached!;
-                  }
+                  final settled = raw >= 0.999 && anim.status == AnimationStatus.completed;
                   final isReverse = anim.status == AnimationStatus.reverse;
-                  final v = isReverse
-                      ? AurexMotion.easeExit.transform(raw)
-                      : AurexMotion.easeOutStrong.transform(raw);
-                  final scale = isReverse
-                      ? (0.96 + 0.04 * v)
-                      : (0.955 + 0.045 * v);
-                  final opacity = isReverse
-                      ? v.clamp(0.0, 1.0)
-                      : (raw * 1.65).clamp(0.0, 1.0);
+                  final v = settled
+                      ? 1.0
+                      : (isReverse
+                          ? AurexMotion.easeExit.transform(raw)
+                          : AurexMotion.easeOutStrong.transform(raw));
+                  final scale = settled
+                      ? 1.0
+                      : (isReverse ? (0.96 + 0.04 * v) : (0.955 + 0.045 * v));
+                  final opacity = settled
+                      ? 1.0
+                      : (isReverse ? v.clamp(0.0, 1.0) : (raw * 1.65).clamp(0.0, 1.0));
+                  // Keep constant Stack -> Opacity -> Transform.scale tree shape so
+                  // VideoPlayerScreen and its native ExoPlayer PlatformView never reparent.
                   return Stack(
                     fit: StackFit.expand,
                     children: [
