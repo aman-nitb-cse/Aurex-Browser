@@ -3655,9 +3655,10 @@ class _GlowPressState extends State<GlowPress> with SingleTickerProviderStateMix
 
 // ── Aurex Vault Signature Frosted Header Bar & Sheet Scroll Overlay ─────────
 
-/// Universal Aurex Vault-matched full-width edge-to-edge frosted glass header bar.
-/// Extends cleanly all the way to the top edge (under the status bar) with hardware
-/// `ProgressiveBlur`, balanced translucent vertical gradient, and a crisp 0.7dp bottom hairline.
+/// Seamless edge-to-edge top header container extending cleanly from below the
+/// header all the way through the status bar with zero separation line or blur
+/// bleed-through. Uses a lightweight vertical feather gradient (0 FBOs, 0
+/// BackdropFilter passes) so scrolling stays locked at 120 Hz.
 class AurexGlassHeaderBar extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry padding;
@@ -3671,58 +3672,18 @@ class AurexGlassHeaderBar extends StatelessWidget {
     this.padding = const EdgeInsets.fromLTRB(16, 10, 16, 12),
     this.includeTopSafeArea = true,
     this.topRadius = 0.0,
-    this.showBottomBorder = true,
+    this.showBottomBorder = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final p = AurexPalette.of(context);
-    final scope = AurexGlassScope.of(context);
     final dark = p.dark;
     final highContrast = MediaQuery.highContrastOf(context);
-    final glow = scope.glassStrength.clamp(0.0, 1.0);
-    final bool allowBlur = !highContrast &&
-        !AurexPerfTier.instance.low &&
-        !AurexPerfTier.instance.reducedMotion;
-    final double sigma = allowBlur
-        ? (scope.blurSigma > 0.5
-            ? scope.blurSigma
-            : (AurexPerfTier.instance.tier >= AurexPerfTier.tierHigh ? 16.0 : 12.0))
-        : 0.0;
-    final bool useBlur = allowBlur && sigma > 0.5;
-    final Color rimCol = dark
-        ? Colors.white.withValues(alpha: 0.14)
-        : const Color(0xFF0F172A).withValues(alpha: 0.09);
-
-    // Suppress nested BackdropFilters inside header buttons so the header renders
-    // as one clean, zero-flash Apple glass pass with zero double-blur.
-    final Widget scopedChild = useBlur
-        ? lgw.InheritedGlassSurfaceStyle(
-            surfaceStyle: lgw.GlassSurfaceStyle.solid,
-            child: AurexGlassScope(
-              glassStrength: scope.glassStrength,
-              compactUi: scope.compactUi,
-              accent: scope.accent,
-              suppressBackdropBlur: true,
-              child: child,
-            ),
-          )
-        : child;
-
-    final Color frostTop = dark
-        ? const Color(0xFF1A2033).withValues(
-            alpha: useBlur ? (0.38 + (1.0 - glow) * 0.48).clamp(0.36, 0.94) : 0.84,
-          )
-        : Colors.white.withValues(
-            alpha: useBlur ? (0.50 + (1.0 - glow) * 0.38).clamp(0.48, 0.96) : 0.90,
-          );
-    final Color frostBot = dark
-        ? const Color(0xFF141929).withValues(
-            alpha: useBlur ? (0.24 + (1.0 - glow) * 0.58).clamp(0.22, 0.90) : 0.76,
-          )
-        : const Color(0xFFF3F6FD).withValues(
-            alpha: useBlur ? (0.34 + (1.0 - glow) * 0.48).clamp(0.32, 0.92) : 0.84,
-          );
+    final Color baseCol = dark ? DaybreakWall.darkBase : DaybreakWall.lightBase;
+    final double topA = dark ? 0.44 : 0.56;
+    final double midA = dark ? 0.24 : 0.34;
+    final double softA = dark ? 0.08 : 0.12;
 
     final Widget inner = DecoratedBox(
       decoration: BoxDecoration(
@@ -3732,49 +3693,31 @@ class AurexGlassHeaderBar extends StatelessWidget {
             : LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [frostTop, frostBot],
+                stops: const [0.0, 0.55, 0.84, 1.0],
+                colors: [
+                  baseCol.withValues(alpha: topA),
+                  baseCol.withValues(alpha: midA),
+                  baseCol.withValues(alpha: softA),
+                  Colors.transparent,
+                ],
               ),
-        border: Border(
-          bottom: BorderSide(
-            color: showBottomBorder ? rimCol : Colors.transparent,
-            width: 0.7,
-          ),
-        ),
       ),
       child: includeTopSafeArea
           ? SafeArea(
               bottom: false,
-              child: Padding(padding: padding, child: scopedChild),
+              child: Padding(padding: padding, child: child),
             )
-          : Padding(padding: padding, child: scopedChild),
+          : Padding(padding: padding, child: child),
     );
-
-    final Widget filtered = useBlur
-        ? Stack(
-            fit: StackFit.passthrough,
-            children: [
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: lgw.ProgressiveBlur(
-                    maxSigma: sigma.clamp(10.0, 16.0),
-                    direction: lgw.ProgressiveBlurDirection.topToBottom,
-                    falloff: 1.2,
-                  ),
-                ),
-              ),
-              inner,
-            ],
-          )
-        : inner;
 
     if (topRadius > 0.0) {
       return ClipRRect(
         borderRadius: BorderRadius.vertical(top: Radius.circular(topRadius)),
         clipBehavior: Clip.antiAlias,
-        child: filtered,
+        child: inner,
       );
     }
-    return ClipRect(child: filtered);
+    return inner;
   }
 }
 

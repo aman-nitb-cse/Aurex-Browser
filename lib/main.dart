@@ -65,6 +65,7 @@ Future<void> main() async {
   unawaited(NativeBridge.setImmersiveSystemBars(false));
   SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
     statusBarColor: Colors.transparent,
+    systemStatusBarContrastEnforced: false,
     systemNavigationBarColor: Colors.transparent,
     systemNavigationBarDividerColor: Colors.transparent,
     systemNavigationBarContrastEnforced: false,
@@ -248,6 +249,7 @@ class _AurexBrowserAppState extends State<AurexBrowserApp> with WidgetsBindingOb
                 statusBarColor: Colors.transparent,
                 statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
                 statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+                systemStatusBarContrastEnforced: false,
                 systemNavigationBarColor: Colors.transparent,
                 systemNavigationBarDividerColor: Colors.transparent,
                 systemNavigationBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
