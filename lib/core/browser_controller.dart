@@ -1583,7 +1583,49 @@ class BrowserController extends ChangeNotifier {
     }
   }
 
-  Future<void> finishFullscreenExit({required bool wasLandscape, Stopwatch? timingWatch}) async {
+  /// Waits for the WebView DOM and Blink compositor to confirm that PiP
+  /// isolation CSS (`__lqPipStyle`) is removed, the viewport matches
+  /// [wantLandscape], and two `requestAnimationFrame` paint ticks have
+  /// completed in the new layout. Bounded by [timeout] as a safety fallback.
+  Future<bool> waitForWebViewLayoutPainted(
+    int? tabId, {
+    required bool wantLandscape,
+    Duration timeout = const Duration(milliseconds: 700),
+  }) async {
+    if (tabId == null) return true;
+    final wv = webControllers[tabId];
+    if (wv == null) return true;
+    final token = DateTime.now().microsecondsSinceEpoch & 0x7fffffff;
+    final sw = Stopwatch()..start();
+    bool rafArmed = false;
+    while (sw.elapsed < timeout) {
+      if (inInlineWebPlayer) return false;
+      final res = await wv.pipCommand(
+        '(function(){try{'
+        'var pipOff=!window.__lqPipOn&&!document.getElementById("__lqPipStyle");'
+        'var w=window.innerWidth||0,h=window.innerHeight||0;'
+        'var orientOk=w>0&&h>0&&(${wantLandscape ? 'w>h' : 'h>=w'});'
+        'if(!pipOff||!orientOk)return "0";'
+        'if(window.__aurexLayoutToken===$token)return window.__aurexLayoutDone?"2":"1";'
+        'window.__aurexLayoutToken=$token;window.__aurexLayoutDone=false;'
+        'requestAnimationFrame(function(){requestAnimationFrame(function(){if(window.__aurexLayoutToken===$token)window.__aurexLayoutDone=true;});});'
+        'return "1";'
+        '}catch(e){return "2";}})()',
+      );
+      final clean = res?.replaceAll('"', '').trim() ?? '2';
+      if (clean == '2') return true;
+      if (clean == '1') rafArmed = true;
+      await waitNextFrame();
+    }
+    debugPrint('[AurexTiming][Fullscreen] webview_layout_fallback tab=$tabId wantLand=$wantLandscape rafArmed=$rafArmed');
+    return false;
+  }
+
+  Future<void> finishFullscreenExit({
+    int? tabId,
+    required bool wasLandscape,
+    Stopwatch? timingWatch,
+  }) async {
     final seq = ++_fullscreenExitSeq;
     setFullscreenPhase(FullscreenPhase.exiting, reason: 'finish_exit_start');
     await NativeBridge.setPlayerOrientationPolicy(false);
@@ -1595,13 +1637,18 @@ class BrowserController extends ChangeNotifier {
       wantImmersive: false,
     );
     if (seq != _fullscreenExitSeq || inInlineWebPlayer) return;
+    final webLayoutReady = await waitForWebViewLayoutPainted(
+      tabId,
+      wantLandscape: false,
+    );
+    if (seq != _fullscreenExitSeq || inInlineWebPlayer) return;
     await waitNextFrame();
     await waitNextFrame();
     if (seq != _fullscreenExitSeq || inInlineWebPlayer) return;
     if (!MediaCoordinator.instance.isOwner(MediaOwner.playerVideo)) {
       await SystemChrome.setPreferredOrientations(const []);
     }
-    debugPrint('[AurexTiming][Fullscreen] exit_revealed=${timingWatch?.elapsedMilliseconds ?? -1}ms wasLand=$wasLandscape');
+    debugPrint('[AurexTiming][Fullscreen] exit_revealed=${timingWatch?.elapsedMilliseconds ?? -1}ms wasLand=$wasLandscape webLayoutReady=$webLayoutReady');
     setFullscreenPhase(FullscreenPhase.idle, reason: 'exit_settled');
   }
 

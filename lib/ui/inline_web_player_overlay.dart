@@ -500,7 +500,11 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     await ctrl.waitNextFrame();
     debugPrint('[AurexTiming][Fullscreen] exit_cover_painted=${sw.elapsedMilliseconds}ms wasLand=$wasLandscape');
     await _adapter.exitPlayer();
-    unawaited(ctrl.finishFullscreenExit(wasLandscape: wasLandscape, timingWatch: sw));
+    unawaited(ctrl.finishFullscreenExit(
+      tabId: widget.tab.id,
+      wasLandscape: wasLandscape,
+      timingWatch: sw,
+    ));
     widget.onClose();
   }
 
@@ -525,7 +529,10 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     NativeBridge.setKeepScreenOn(false);
     NativeBridge.setWindowBrightness(-1.0);
     if (!_exiting) {
-      unawaited(widget.ctrl.finishFullscreenExit(wasLandscape: _forcedLandscape));
+      unawaited(widget.ctrl.finishFullscreenExit(
+        tabId: widget.tab.id,
+        wasLandscape: _forcedLandscape,
+      ));
     }
     super.dispose();
   }
