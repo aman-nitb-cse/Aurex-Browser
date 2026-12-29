@@ -1,0 +1,117 @@
+# Aurex Browser Performance Audit Progress
+
+## Phase 1 Inventory Summary
+- **Flutter SDK**: 3.50.3 (stable) — `BackdropGroup` & `BackdropFilter.grouped` supported
+- **Android Settings**: `EnableImpeller=true`, `hardwareAccelerated=true`, `largeHeap=true`, `minSdk=29`, `targetSdk=35`, `arm64-v8a`
+- **Total `lib/` `.dart` files**: **101**
+- **Local package**: `../liquid_glass_widgets` (186 `.dart` files — official v1.32.1 kit; audited separately for any hot-path wrapper issues without changing visuals)
+- **Phase 1 Pattern Counts (`lib/`)**: `BackdropFilter: 13`, `BackdropGroup: 21`, `ImageFilter: 4`, `setState: 465`, `AnimationController: 111`, `Animated: 210`, `Opacity: 83`, `ShaderMask: 3`, `saveLayer: 2`, `Clip: 190`, `BoxShadow: 32`, `Timer: 473`, `Image.: 29`, `ListView: 57`, `compute: 55`, `Isolate: 13`
+
+## Files Checklist (0 / 101 complete)
+
+### Shared Glass & Theme Widgets
+- [ ] `lib/theme/glass_fx.dart`
+- [ ] `lib/theme/aurex_theme.dart`
+- [ ] `lib/theme/aurex_components.dart`
+- [ ] `lib/theme/swipe_action_row.dart`
+- [ ] `lib/theme/expanding_search_fab.dart`
+- [ ] `lib/theme/apple_icons.dart`
+- [ ] `lib/theme/aurex_logo.dart`
+- [ ] `lib/theme/download_thumb_tile.dart`
+- [ ] `lib/theme/drag_select.dart`
+- [ ] `lib/theme/favicon_avatar.dart`
+- [ ] `lib/theme/file_type_tile.dart`
+
+### UI Screens & Sheets
+- [ ] `lib/ui/audio_player_screen.dart`
+- [ ] `lib/ui/aurex_toolbar.dart`
+- [ ] `lib/ui/browser_screen.dart`
+- [ ] `lib/ui/dark_mode_sheet.dart`
+- [ ] `lib/ui/distraction_ui.dart`
+- [ ] `lib/ui/download_parts_view.dart`
+- [ ] `lib/ui/extension_popup_sheet.dart`
+- [ ] `lib/ui/extensions_sheet.dart`
+- [ ] `lib/ui/home_shortcut_dialog.dart`
+- [ ] `lib/ui/image_gallery_sheet.dart`
+- [ ] `lib/ui/inline_mini_player.dart`
+- [ ] `lib/ui/inline_web_player_overlay.dart`
+- [ ] `lib/ui/installed_webapps_screen.dart`
+- [ ] `lib/ui/link_context_menu.dart`
+- [ ] `lib/ui/link_peek_sheet.dart`
+- [ ] `lib/ui/media_dock_sheet.dart`
+- [ ] `lib/ui/media_hub_screen.dart`
+- [ ] `lib/ui/panels_sheet.dart`
+- [ ] `lib/ui/player_hud_widgets.dart`
+- [ ] `lib/ui/privacy_dashboard_screen.dart`
+- [ ] `lib/ui/quick_tab_tray.dart`
+- [ ] `lib/ui/screenshot_preview_screen.dart`
+- [ ] `lib/ui/settings_screen.dart`
+- [ ] `lib/ui/site_info_sheet.dart`
+- [ ] `lib/ui/sponsor_block_screen.dart`
+- [ ] `lib/ui/start_page.dart`
+- [ ] `lib/ui/tab_manager_sheet.dart`
+- [ ] `lib/ui/video_player_screen.dart`
+
+### Entry Point, Core & Engines
+- [ ] `lib/core/aurex_blob_store.dart`
+- [ ] `lib/core/aurex_prefs.dart`
+- [ ] `lib/core/bookmark_html.dart`
+- [ ] `lib/core/browser_controller.dart`
+- [ ] `lib/core/browser_controller_media.dart`
+- [ ] `lib/core/browser_controller_tools.dart`
+- [ ] `lib/core/browser_models.dart`
+- [ ] `lib/core/cloud_backup_service.dart`
+- [ ] `lib/core/download_manager.dart`
+- [ ] `lib/core/download_manager_streams.dart`
+- [ ] `lib/core/engines/ad_blocker_engine.dart`
+- [ ] `lib/core/engines/adult_filter_engine.dart`
+- [ ] `lib/core/engines/app_log.dart`
+- [ ] `lib/core/engines/aurex_http.dart`
+- [ ] `lib/core/engines/central_media_controller.dart`
+- [ ] `lib/core/engines/chunk_scheduler.dart`
+- [ ] `lib/core/engines/cookie_guard.dart`
+- [ ] `lib/core/engines/dark_engine.dart`
+- [ ] `lib/core/engines/device_auth_engine.dart`
+- [ ] `lib/core/engines/device_caps.dart`
+- [ ] `lib/core/engines/distraction_engine.dart`
+- [ ] `lib/core/engines/dns_engine.dart`
+- [ ] `lib/core/engines/download_tools_engine.dart`
+- [ ] `lib/core/engines/extension_engine.dart`
+- [ ] `lib/core/engines/fast_transport.dart`
+- [ ] `lib/core/engines/favicon_engine.dart`
+- [ ] `lib/core/engines/find_engine.dart`
+- [ ] `lib/core/engines/haptics_engine.dart`
+- [ ] `lib/core/engines/host_policy.dart`
+- [ ] `lib/core/engines/json_isolate.dart`
+- [ ] `lib/core/engines/media_coordinator.dart`
+- [ ] `lib/core/engines/media_tools_engine.dart`
+- [ ] `lib/core/engines/media_url_utils.dart`
+- [ ] `lib/core/engines/perf_tools.dart`
+- [ ] `lib/core/engines/personalization_engine.dart`
+- [ ] `lib/core/engines/pip_controller.dart`
+- [ ] `lib/core/engines/player_prefs_engine.dart`
+- [ ] `lib/core/engines/player_sync_engine.dart`
+- [ ] `lib/core/engines/privacy_engine.dart`
+- [ ] `lib/core/engines/screenshot_engine.dart`
+- [ ] `lib/core/engines/smart_media_filter.dart`
+- [ ] `lib/core/engines/start_wallpaper_engine.dart`
+- [ ] `lib/core/engines/stream_downloader.dart`
+- [ ] `lib/core/engines/study_tools_engine.dart`
+- [ ] `lib/core/engines/subtitle_engine.dart`
+- [ ] `lib/core/engines/video_page_engine.dart`
+- [ ] `lib/core/engines/video_vault_engine.dart`
+- [ ] `lib/core/engines/web_video_adapter.dart`
+- [ ] `lib/core/engines/webview_policy.dart`
+- [ ] `lib/core/engines/webview_scripts.dart`
+- [ ] `lib/core/extractors/image_extractor.dart`
+- [ ] `lib/core/extractors/js_unpacker.dart`
+- [ ] `lib/core/extractors/universal_extractor.dart`
+- [ ] `lib/core/extractors/youtube_extractor.dart`
+- [ ] `lib/core/lang_service.dart`
+- [ ] `lib/core/native_bridge.dart`
+- [ ] `lib/core/rust_core_ffi.dart`
+- [ ] `lib/core/search_suggestions.dart`
+- [ ] `lib/core/social_extractor.dart`
+- [ ] `lib/core/sponsor_block.dart`
+- [ ] `lib/core/updater_service.dart`
+- [ ] `lib/main.dart`
