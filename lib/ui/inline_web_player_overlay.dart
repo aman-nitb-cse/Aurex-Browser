@@ -48,10 +48,8 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
   late final WebVideoAdapter _adapter;
   late final AnimationController _enterCtrl;
   late final AnimationController _pipMorphCtrl;
-  Timer? _veilTimer;
-
-  bool _veilVisible = true;
   bool _exiting = false;
+  bool _rotating = false;
   bool _forcedLandscape = false;
   bool _userOverrodeOrientation = false;
   bool _appliedAutoOrientation = false;
@@ -114,8 +112,6 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     if (widget.tab.incognito) {
       NativeBridge.setWindowSecure(true);
     }
-    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
-    unawaited(NativeBridge.setImmersiveSystemBars(true));
     final sb = widget.ctrl.sponsorBlockEngine;
     if (sb.enabled) {
       final vid = SponsorBlockEngine.extractYoutubeVideoId(widget.tab.url) ?? '';
@@ -130,13 +126,12 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     unawaited(_enter());
     unawaited(_loadPrefs());
     unawaited(_loadSponsorBlock());
-    _veilTimer = Timer(const Duration(milliseconds: 360), () {
-      if (mounted && _veilVisible) setState(() => _veilVisible = false);
-    });
   }
 
-  Future<void> _applyRespectedOrientation(int w, int h) async {
-    if (w <= 0 || h <= 0 || _userOverrodeOrientation || _appliedAutoOrientation || widget.ctrl.inPipMode) return;
+  Future<bool> _applyRespectedOrientation(int w, int h) async {
+    if (w <= 0 || h <= 0 || _userOverrodeOrientation || _appliedAutoOrientation || widget.ctrl.inPipMode) {
+      return _forcedLandscape;
+    }
     _appliedAutoOrientation = true;
     final wantLandscape = _cfg.autoLandscape && w >= h;
     if (wantLandscape) {
@@ -156,6 +151,7 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     await NativeBridge.setImmersiveSystemBars(true);
     if (mounted) setState(() {});
+    return wantLandscape;
   }
 
   Future<void> _restoreBrowserOrientation() async {
@@ -163,13 +159,6 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     await NativeBridge.setImmersiveSystemBars(false);
     await SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
-    Future<void>.delayed(const Duration(milliseconds: 350), () {
-      if (!widget.ctrl.inInlineWebPlayer && !MediaCoordinator.instance.isOwner(MediaOwner.playerVideo)) {
-        // Empty list resets Android requestedOrientation to SCREEN_ORIENTATION_UNSPECIFIED
-        // so the system Auto-Rotate / Portrait Lock setting is respected.
-        SystemChrome.setPreferredOrientations(const []);
-      }
-    });
   }
 
   Future<void> _loadPrefs() async {
@@ -207,15 +196,35 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
   }
 
   Future<void> _enter() async {
+    final ctrl = widget.ctrl;
+    final sw = Stopwatch()..start();
+    await ctrl.waitNextFrame();
+    if (!mounted || _exiting) return;
+    debugPrint('[AurexTiming][Fullscreen] enter_cover_painted=${sw.elapsedMilliseconds}ms');
+
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    await NativeBridge.setImmersiveSystemBars(true);
     await _adapter.enterPlayer(keepPlaying: true);
-    if (!mounted) return;
+    if (!mounted || _exiting) return;
+
     final inf = _adapter.info;
+    bool wantLand = false;
     if (inf.w > 0 && inf.h > 0) {
-      unawaited(_applyRespectedOrientation(inf.w, inf.h));
+      wantLand = await _applyRespectedOrientation(inf.w, inf.h);
     }
-    if (_veilVisible && inf.hasFrame && !inf.inAd) {
-      setState(() => _veilVisible = false);
-    }
+    if (!mounted || _exiting) return;
+
+    await ctrl.waitForFullscreenSettled(
+      wantLandscape: _appliedAutoOrientation ? wantLand : null,
+      wantImmersive: true,
+    );
+    if (!mounted || _exiting) return;
+    await ctrl.waitNextFrame();
+    await ctrl.waitNextFrame();
+    if (!mounted || _exiting) return;
+
+    debugPrint('[AurexTiming][Fullscreen] enter_revealed=${sw.elapsedMilliseconds}ms wantLand=$wantLand');
+    ctrl.setFullscreenPhase(FullscreenPhase.active, reason: 'enter_settled');
     unawaited(_refreshQualities(silent: true));
     unawaited(_refreshAudioTracks());
     unawaited(_refreshCaptions());
@@ -398,9 +407,6 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     if (!_appliedAutoOrientation && inf.w > 0 && inf.h > 0) {
       unawaited(_applyRespectedOrientation(inf.w, inf.h));
     }
-    if (_veilVisible && inf.hasFrame && !inf.inAd) {
-      _veilVisible = false;
-    }
     final curVid = SponsorBlockEngine.extractYoutubeVideoId(widget.tab.url) ?? '';
     if (curVid != _sbVideoId) {
       unawaited(_loadSponsorBlock());
@@ -412,9 +418,19 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
   }
 
   Future<void> _toggleOrientation() async {
+    if (_exiting || _rotating) return;
+    _rotating = true;
     _userOverrodeOrientation = true;
+    final ctrl = widget.ctrl;
+    final sw = Stopwatch()..start();
     final isLand = MediaQuery.orientationOf(context) == Orientation.landscape;
     _forcedLandscape = !isLand;
+    ctrl.setFullscreenPhase(FullscreenPhase.rotating, reason: 'toggle_orientation');
+    await ctrl.waitNextFrame();
+    if (!mounted || _exiting) {
+      _rotating = false;
+      return;
+    }
     if (_forcedLandscape) {
       await NativeBridge.setPlayerOrientationPolicy(true);
       await SystemChrome.setPreferredOrientations(const [
@@ -429,6 +445,23 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     }
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     await NativeBridge.setImmersiveSystemBars(true);
+    await ctrl.waitForFullscreenSettled(
+      wantLandscape: _forcedLandscape,
+      wantImmersive: true,
+    );
+    if (!mounted || _exiting) {
+      _rotating = false;
+      return;
+    }
+    final modeStr = _fitStringForMode(_aspectMode);
+    unawaited(_adapter.setFit(modeStr));
+    await ctrl.waitNextFrame();
+    await ctrl.waitNextFrame();
+    _rotating = false;
+    if (mounted && !_exiting) {
+      debugPrint('[AurexTiming][Fullscreen] rotate_revealed=${sw.elapsedMilliseconds}ms land=$_forcedLandscape');
+      ctrl.setFullscreenPhase(FullscreenPhase.active, reason: 'rotate_settled');
+    }
   }
 
   Future<void> _morphToPip({required bool systemPip}) async {
@@ -456,18 +489,16 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
   Future<void> _handleExit() async {
     if (_exiting) return;
     _exiting = true;
+    final ctrl = widget.ctrl;
+    final sw = Stopwatch()..start();
     HapticsEngine.fire(Hx.windowClose);
     final wasLandscape = _forcedLandscape ||
         (mounted && MediaQuery.orientationOf(context) == Orientation.landscape);
-    if (mounted && !MediaQuery.disableAnimationsOf(context)) {
-      await _enterCtrl.reverse().orCancel.catchError((_) {});
-    }
+    ctrl.setFullscreenPhase(FullscreenPhase.exiting, reason: 'handle_exit');
+    await ctrl.waitNextFrame();
+    debugPrint('[AurexTiming][Fullscreen] exit_cover_painted=${sw.elapsedMilliseconds}ms wasLand=$wasLandscape');
     await _adapter.exitPlayer();
-    if (wasLandscape) {
-      await _restoreBrowserOrientation();
-    } else {
-      unawaited(_restoreBrowserOrientation());
-    }
+    unawaited(ctrl.finishFullscreenExit(wasLandscape: wasLandscape, timingWatch: sw));
     widget.onClose();
   }
 
@@ -481,7 +512,6 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
 
   @override
   void dispose() {
-    _veilTimer?.cancel();
     _sbNoticeTimer?.cancel();
     _adapter.removeListener(_onAdapterTick);
     _adapter.dispose();
@@ -493,7 +523,7 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
     NativeBridge.setKeepScreenOn(false);
     NativeBridge.setWindowBrightness(-1.0);
     if (!_exiting) {
-      unawaited(_restoreBrowserOrientation());
+      unawaited(widget.ctrl.finishFullscreenExit(wasLandscape: _forcedLandscape));
     }
     super.dispose();
   }
@@ -601,8 +631,6 @@ class _InlineWebPlayerOverlayState extends State<InlineWebPlayerOverlay>
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (_veilVisible)
-                    const Positioned.fill(child: ColoredBox(color: Colors.black)),
                   AurexUnifiedPlayerHud(
                     key: _hudKey,
                     title: title,

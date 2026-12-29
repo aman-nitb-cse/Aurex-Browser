@@ -55,6 +55,8 @@ class NativeBridge {
     required void Function(Map<String, dynamic> state) onAudioPlayerState,
     void Function(Map<String, dynamic> state)? onCentralMediaState,
     void Function(String extId, String text, String bgColor)? onExtensionBadge,
+    void Function(Map<String, dynamic> metrics)? onWindowMetricsSettled,
+    void Function(bool active)? onNativeFullscreenChanged,
   }) {
     _ch.setMethodCallHandler((call) async {
       final args = call.arguments as Map?;
@@ -118,6 +120,12 @@ class NativeBridge {
         for (final cb in _powerListeners.toList()) {
           cb(charging);
         }
+      } else if (call.method == 'onWindowMetricsSettled') {
+        if (args != null) {
+          onWindowMetricsSettled?.call(Map<String, dynamic>.from(args));
+        }
+      } else if (call.method == 'onNativeFullscreenChanged') {
+        onNativeFullscreenChanged?.call((args?['active'] as bool?) ?? false);
       }
     });
   }

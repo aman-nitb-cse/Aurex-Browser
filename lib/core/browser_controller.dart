@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'aurex_blob_store.dart';
 import 'aurex_prefs.dart';
@@ -61,6 +62,8 @@ export 'download_manager.dart';
 
 part 'browser_controller_media.dart';
 part 'browser_controller_tools.dart';
+
+enum FullscreenPhase { idle, entering, active, rotating, exiting }
 
 class BrowserController extends ChangeNotifier {
   final AurexDownloadManager downloads = AurexDownloadManager();
@@ -149,6 +152,20 @@ class BrowserController extends ChangeNotifier {
   InlinePipData? inlinePip;
   int? inlineWebPlayerTabId;
   bool get inInlineWebPlayer => inlineWebPlayerTabId != null;
+  final ValueNotifier<FullscreenPhase> fullscreenPhaseNotifier = ValueNotifier<FullscreenPhase>(FullscreenPhase.idle);
+  FullscreenPhase get fullscreenPhase => fullscreenPhaseNotifier.value;
+  bool inNativeWebFullscreen = false;
+  bool get isFullscreenVideoActive =>
+      inInlineWebPlayer || inNativeWebFullscreen || fullscreenPhase != FullscreenPhase.idle;
+  bool get fullscreenCoverVisible =>
+      fullscreenPhase == FullscreenPhase.entering ||
+      fullscreenPhase == FullscreenPhase.rotating ||
+      fullscreenPhase == FullscreenPhase.exiting;
+  final StreamController<Map<String, dynamic>> _windowMetricsController =
+      StreamController<Map<String, dynamic>>.broadcast();
+  Map<String, dynamic>? _lastWindowMetrics;
+  int _fullscreenExitSeq = 0;
+  final List<({String msg, String? actionLabel, void Function()? onAction})> _deferredBlockedPopups = [];
   int? webAudioPlayerTabId;
   bool audioPlayerScreenOpen = false;
   BrowserTab? get webAudioPlayerTab {
@@ -941,6 +958,21 @@ class BrowserController extends ChangeNotifier {
         _bumpTabs();
         notifyListeners();
       },
+      onWindowMetricsSettled: (metrics) {
+        _lastWindowMetrics = metrics;
+        if (!_windowMetricsController.isClosed) {
+          _windowMetricsController.add(metrics);
+        }
+      },
+      onNativeFullscreenChanged: (active) {
+        if (inNativeWebFullscreen == active) return;
+        inNativeWebFullscreen = active;
+        debugPrint('[AurexTiming][Fullscreen] native_web_fullscreen active=$active');
+        if (!active) {
+          flushDeferredBlockedPopups();
+        }
+        notifyListeners();
+      },
     );
     if (initialShareDownloadUrl != null && initialShareDownloadUrl.isNotEmpty) {
       handleSharedDownloadUrl(initialShareDownloadUrl);
@@ -1448,6 +1480,98 @@ class BrowserController extends ChangeNotifier {
       _lastRunningDlCount = running;
       notifyListeners();
     }
+  }
+
+  void setFullscreenPhase(FullscreenPhase next, {String reason = ''}) {
+    if (fullscreenPhaseNotifier.value == next) return;
+    final prev = fullscreenPhaseNotifier.value;
+    fullscreenPhaseNotifier.value = next;
+    debugPrint('[AurexTiming][Fullscreen] phase ${prev.name}->${next.name} reason=$reason');
+    if (next == FullscreenPhase.idle) {
+      flushDeferredBlockedPopups();
+    }
+  }
+
+  Future<void> waitNextFrame() {
+    final c = Completer<void>();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!c.isCompleted) c.complete();
+    });
+    WidgetsBinding.instance.scheduleFrame();
+    return c.future;
+  }
+
+  Future<void> waitForFullscreenSettled({
+    bool? wantLandscape,
+    bool? wantImmersive,
+  }) async {
+    bool matches(Map<String, dynamic> m) {
+      final land = (m['landscape'] as bool?) ?? false;
+      final imm = (m['immersive'] as bool?) ?? false;
+      if (wantLandscape != null && land != wantLandscape) return false;
+      if (wantImmersive != null && imm != wantImmersive) return false;
+      return true;
+    }
+    final completer = Completer<void>();
+    StreamSubscription<Map<String, dynamic>>? sub;
+    Timer? safetyGuard;
+    sub = _windowMetricsController.stream.listen((m) {
+      if (matches(m) && !completer.isCompleted) {
+        completer.complete();
+      }
+    });
+    safetyGuard = Timer(const Duration(milliseconds: 900), () {
+      if (!completer.isCompleted) {
+        debugPrint('[AurexTiming][Fullscreen] metrics_wait_fallback wantLand=$wantLandscape wantImm=$wantImmersive last=$_lastWindowMetrics');
+        completer.complete();
+      }
+    });
+    try {
+      await completer.future;
+    } finally {
+      safetyGuard.cancel();
+      await sub.cancel();
+    }
+  }
+
+  Future<void> finishFullscreenExit({required bool wasLandscape, Stopwatch? timingWatch}) async {
+    final seq = ++_fullscreenExitSeq;
+    setFullscreenPhase(FullscreenPhase.exiting, reason: 'finish_exit_start');
+    await NativeBridge.setPlayerOrientationPolicy(false);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    await NativeBridge.setImmersiveSystemBars(false);
+    await SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
+    await waitForFullscreenSettled(
+      wantLandscape: false,
+      wantImmersive: false,
+    );
+    if (seq != _fullscreenExitSeq || inInlineWebPlayer) return;
+    await waitNextFrame();
+    await waitNextFrame();
+    if (seq != _fullscreenExitSeq || inInlineWebPlayer) return;
+    if (!MediaCoordinator.instance.isOwner(MediaOwner.playerVideo)) {
+      await SystemChrome.setPreferredOrientations(const []);
+    }
+    debugPrint('[AurexTiming][Fullscreen] exit_revealed=${timingWatch?.elapsedMilliseconds ?? -1}ms wasLand=$wasLandscape');
+    setFullscreenPhase(FullscreenPhase.idle, reason: 'exit_settled');
+  }
+
+  void notifyBlockedPopup(String msg, {String? actionLabel, void Function()? onAction}) {
+    if (isFullscreenVideoActive) {
+      _deferredBlockedPopups.removeWhere((e) => e.msg == msg);
+      _deferredBlockedPopups.add((msg: msg, actionLabel: actionLabel, onAction: onAction));
+      debugPrint('[AurexTiming][PopupToast] deferred_during_fullscreen count=${_deferredBlockedPopups.length} msg=$msg');
+      return;
+    }
+    notify(msg, actionLabel: actionLabel, onAction: onAction);
+  }
+
+  void flushDeferredBlockedPopups() {
+    if (isFullscreenVideoActive || _deferredBlockedPopups.isEmpty) return;
+    final latest = _deferredBlockedPopups.last;
+    _deferredBlockedPopups.clear();
+    debugPrint('[AurexTiming][PopupToast] flushed_after_fullscreen msg=${latest.msg}');
+    notify(latest.msg, actionLabel: latest.actionLabel, onAction: latest.onAction);
   }
 
   void notify(String msg, {String? actionLabel, void Function()? onAction}) {
@@ -4653,6 +4777,8 @@ class BrowserController extends ChangeNotifier {
     webControllers.clear();
     themeRevision.dispose();
     audioStateNotifier.dispose();
+    fullscreenPhaseNotifier.dispose();
+    unawaited(_windowMetricsController.close());
     ptrStateNotifier.dispose();
     toastNotifier.dispose();
     snackNotifier.dispose();

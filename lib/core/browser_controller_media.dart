@@ -3509,14 +3509,25 @@ extension BrowserControllerMedia on BrowserController {
       PipController.instance.close();
     }
     unawaited(webControllers[tab.id]?.setActive());
+    // Cover the viewport with the persistent black layer BEFORE system bars,
+    // SafeArea, orientation, or CSS layout change so the page never jumps.
+    setFullscreenPhase(FullscreenPhase.entering, reason: 'openInlineWebPlayer');
     inlineWebPlayerTabId = tab.id;
     syncActiveTabPipState(force: true);
     notifyListeners();
   }
 
-  void closeInlineWebPlayer() {
-    if (inlineWebPlayerTabId == null) return;
+  void closeInlineWebPlayer({bool keepCoverForExit = false}) {
+    if (inlineWebPlayerTabId == null) {
+      if (!keepCoverForExit && fullscreenPhase != FullscreenPhase.idle) {
+        setFullscreenPhase(FullscreenPhase.idle, reason: 'closeInlineWebPlayer_noop');
+      }
+      return;
+    }
     inlineWebPlayerTabId = null;
+    if (!keepCoverForExit) {
+      setFullscreenPhase(FullscreenPhase.idle, reason: 'closeInlineWebPlayer_immediate');
+    }
     syncActiveTabPipState(force: true);
     notifyListeners();
   }

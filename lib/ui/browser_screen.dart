@@ -954,9 +954,12 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             customBlur: ctrl.wallpaperBlur,
             wallpaperRev: ctrl.wallpaperRev,
             child: Scaffold(
-              backgroundColor: (ctrl.inInlineWebPlayer || ctrl.inPipMode) ? Colors.black : Colors.transparent,
+              backgroundColor: (ctrl.inInlineWebPlayer || ctrl.inPipMode || ctrl.fullscreenCoverVisible) ? Colors.black : Colors.transparent,
               resizeToAvoidBottomInset: false,
-              body: SafeArea(
+              body: Stack(
+                fit: StackFit.expand,
+                children: [
+                SafeArea(
                 left: !(ctrl.inInlineWebPlayer || ctrl.inPipMode),
                 top: !(ctrl.inInlineWebPlayer || ctrl.inPipMode),
                 right: !(ctrl.inInlineWebPlayer || ctrl.inPipMode),
@@ -1056,7 +1059,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                             ctrl: ctrl,
                             tab: pTab,
                             web: pWeb,
-                            onClose: () => ctrl.closeInlineWebPlayer(),
+                            onClose: () => ctrl.closeInlineWebPlayer(keepCoverForExit: true),
                             onMinimizeToMiniPip: () => ctrl.openLiveWebMiniPip(pTab),
                             onEnterSystemPip: () => unawaited(NativeBridge.enterBrowserPip()),
                             onHandoffToExo: () {
@@ -2260,6 +2263,30 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                 ),
                 ),
               ),
+              // Persistent full-bleed black fade cover above SafeArea & WebView.
+              // Survives InlineWebPlayerOverlay mount/unmount so enter, rotation, and exit
+              // never flash a page jump, black gap, or stretched/cropped WebView frame.
+              Positioned.fill(
+                child: ValueListenableBuilder<FullscreenPhase>(
+                  valueListenable: ctrl.fullscreenPhaseNotifier,
+                  builder: (_, phase, __) {
+                    final cover = phase == FullscreenPhase.entering ||
+                        phase == FullscreenPhase.rotating ||
+                        phase == FullscreenPhase.exiting;
+                    return IgnorePointer(
+                      ignoring: !cover,
+                      child: AnimatedOpacity(
+                        opacity: cover ? 1.0 : 0.0,
+                        duration: cover ? Duration.zero : const Duration(milliseconds: 160),
+                        curve: Curves.easeOut,
+                        child: const ColoredBox(color: Colors.black),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              ],
+              ),
             ),
           ),
         );
@@ -3378,7 +3405,7 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
                 : (isPopup ? 'Popup blocked' : 'Redirect blocked');
             final cleanUrl = url.trim();
             if (cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://')) {
-              ctrl.notify(
+              ctrl.notifyBlockedPopup(
                 label,
                 actionLabel: 'Open',
                 onAction: () {
@@ -3394,7 +3421,7 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
                 },
               );
             } else {
-              ctrl.notify(label);
+              ctrl.notifyBlockedPopup(label);
             }
           },
           onSslError: (host, url, reason) {

@@ -25,8 +25,12 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Build
 import android.util.Rational
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
+import android.util.Log
+import android.view.Choreographer
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -107,23 +111,91 @@ open class MainActivity : FlutterActivity(), PipHostActivity {
     @Volatile private var flutterImmersiveActive: Boolean = false
     @Volatile private var allowProgrammaticLandscape: Boolean = false
     private var immersiveReassertToken: Int = 0
+    private var metricsNotifyToken: Int = 0
+    private var immersiveLayoutListener: View.OnLayoutChangeListener? = null
 
     private fun isImmersiveActive(): Boolean = fullscreenContainer != null || flutterImmersiveActive
 
-    private fun reapplyImmersiveWithSettle() {
-        val token = ++immersiveReassertToken
-        AurexSystemBars.applyImmersive(window)
+    private fun clearImmersiveLayoutListener() {
+        immersiveLayoutListener?.let { listener ->
+            runCatching { window.decorView.removeOnLayoutChangeListener(listener) }
+        }
+        immersiveLayoutListener = null
+    }
+
+    private fun notifyWindowMetricsSettled(reason: String) {
+        val token = ++metricsNotifyToken
         val decor = window.decorView
-        decor.post {
-            if (token == immersiveReassertToken && isImmersiveActive() && !isInPipNow()) {
-                AurexSystemBars.applyImmersive(window)
+        val emit = Runnable {
+            if (token != metricsNotifyToken || isFinishing || isDestroyed) return@Runnable
+            Choreographer.getInstance().postFrameCallback {
+                if (token != metricsNotifyToken || isFinishing || isDestroyed) return@postFrameCallback
+                Choreographer.getInstance().postFrameCallback {
+                    if (token != metricsNotifyToken || isFinishing || isDestroyed) return@postFrameCallback
+                    val insets = ViewCompat.getRootWindowInsets(decor)
+                    val bars = insets?.getInsets(WindowInsetsCompat.Type.systemBars())
+                    val topInset = bars?.top ?: 0
+                    val bottomInset = bars?.bottom ?: 0
+                    val orient = resources.configuration.orientation
+                    val isLand = orient == Configuration.ORIENTATION_LANDSCAPE
+                    val w = decor.width
+                    val h = decor.height
+                    val imm = isImmersiveActive()
+                    Log.d(
+                        "AurexTiming",
+                        "[Fullscreen][Native] metrics_settled reason=$reason land=$isLand size=${w}x${h} insets=$topInset/$bottomInset immersive=$imm"
+                    )
+                    runCatching {
+                        nativeChannel?.invokeMethod(
+                            "onWindowMetricsSettled",
+                            mapOf(
+                                "width" to w,
+                                "height" to h,
+                                "landscape" to isLand,
+                                "insetTop" to topInset,
+                                "insetBottom" to bottomInset,
+                                "immersive" to imm,
+                                "reason" to reason
+                            )
+                        )
+                    }
+                }
             }
         }
-        decor.postDelayed({
+        decor.postOnAnimation(emit)
+    }
+
+    private fun reapplyImmersiveWithSettle(reason: String = "immersive") {
+        val token = ++immersiveReassertToken
+        clearImmersiveLayoutListener()
+        AurexSystemBars.applyImmersive(window)
+        val decor = window.decorView
+        decor.postOnAnimation {
             if (token == immersiveReassertToken && isImmersiveActive() && !isInPipNow()) {
                 AurexSystemBars.applyImmersive(window)
+                notifyWindowMetricsSettled(reason)
             }
-        }, 240L)
+        }
+        val listener = object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(
+                v: View, left: Int, top: Int, right: Int, bottom: Int,
+                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+            ) {
+                if (token != immersiveReassertToken || !isImmersiveActive() || isInPipNow()) {
+                    v.removeOnLayoutChangeListener(this)
+                    if (immersiveLayoutListener === this) immersiveLayoutListener = null
+                    return
+                }
+                if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+                    v.removeOnLayoutChangeListener(this)
+                    if (immersiveLayoutListener === this) immersiveLayoutListener = null
+                    AurexSystemBars.applyImmersive(window)
+                    notifyWindowMetricsSettled("${reason}_layout")
+                }
+            }
+        }
+        immersiveLayoutListener = listener
+        decor.addOnLayoutChangeListener(listener)
     }
     private fun isInPipNow(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
     @Volatile private var autoPipVideoPlaying: Boolean = false
@@ -300,8 +372,9 @@ open class MainActivity : FlutterActivity(), PipHostActivity {
         webViewFactory?.onConfigurationChanged()
         if (!isImmersiveActive() && !isInPipNow()) {
             applyTrueEdgeToEdge()
+            notifyWindowMetricsSettled("config_normal")
         } else if (isImmersiveActive() && !isInPipNow()) {
-            reapplyImmersiveWithSettle()
+            reapplyImmersiveWithSettle("config_immersive")
         }
     }
 
@@ -2176,15 +2249,17 @@ val ok = copyImageUrlToClipboard(imageUrl, referer, incognito)
     private fun setImmersiveSystemBars(immersive: Boolean) {
         flutterImmersiveActive = immersive
         if (immersive) {
-            reapplyImmersiveWithSettle()
+            reapplyImmersiveWithSettle("flutter_immersive")
         } else {
             immersiveReassertToken++
+            clearImmersiveLayoutListener()
             AurexSystemBars.applyNormal(window)
             applyTrueEdgeToEdge()
-            // Re-assert on next frame so async Flutter SystemChrome.edgeToEdge cannot leave legacy flags dirty
-            window.decorView.post {
+            // Re-assert on next animation frame and notify Flutter once insets/layout settle
+            window.decorView.postOnAnimation {
                 if (!isImmersiveActive() && !isInPipNow()) {
                     AurexSystemBars.applyNormal(window)
+                    notifyWindowMetricsSettled("flutter_normal")
                 }
             }
         }
@@ -2205,10 +2280,12 @@ val ok = copyImageUrlToClipboard(imageUrl, referer, incognito)
         fullscreenCallback = callback
         allowProgrammaticLandscape = true
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        reapplyImmersiveWithSettle()
+        reapplyImmersiveWithSettle("native_web_fullscreen_enter")
+        runCatching { nativeChannel?.invokeMethod("onNativeFullscreenChanged", mapOf("active" to true)) }
     }
 
     fun exitWebFullscreen() {
+        val hadContainer = fullscreenContainer != null
         val c = fullscreenContainer
         fullscreenContainer = null
         if (c != null) {
@@ -2220,8 +2297,13 @@ val ok = copyImageUrlToClipboard(imageUrl, referer, incognito)
         allowProgrammaticLandscape = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         immersiveReassertToken++
+        clearImmersiveLayoutListener()
         AurexSystemBars.applyNormal(window)
         applyTrueEdgeToEdge()
+        if (hadContainer) {
+            notifyWindowMetricsSettled("native_web_fullscreen_exit")
+            runCatching { nativeChannel?.invokeMethod("onNativeFullscreenChanged", mapOf("active" to false)) }
+        }
     }
 
     private fun suppressAutoPipForInternalLaunch(durationMs: Long = 1_400L) {

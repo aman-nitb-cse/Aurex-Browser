@@ -151,11 +151,30 @@ class AurexWebViewFactory(
                         wv.requestLayout()
                         wv.invalidate()
                     }
+                    // Wait for real layout bounds change rather than an arbitrary postDelayed(120L).
+                    wv.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                        override fun onLayoutChange(
+                            v: View, left: Int, top: Int, right: Int, bottom: Int,
+                            oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+                        ) {
+                            v.removeOnLayoutChangeListener(this)
+                            v.postOnAnimation {
+                                runCatching {
+                                    v.requestLayout()
+                                    v.invalidate()
+                                }
+                            }
+                        }
+                    })
                 }
             }
         }
-        mainHandler.post(relayout)
-        mainHandler.postDelayed(relayout, 120L)
+        val decor = activity.window?.decorView
+        if (decor != null) {
+            decor.postOnAnimation(relayout)
+        } else {
+            mainHandler.post(relayout)
+        }
     }
 
     fun exactPlatformWebView(tabId: Int): AurexPlatformWebView? = views[tabId]
