@@ -443,31 +443,35 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       final cachedBefore = focused.isHome ? null : widget.ctrl.tabSnapshotFor(focused.id);
       Uint8List? snap = cachedBefore;
       if (!focused.isHome) {
-        debugPrint('[AurexTiming][WebToTabs] capture_start tab=${focused.id}');
-        try {
-          await widget.ctrl.captureTabSnapshot(
-            focused,
-            force: true,
-            allowSurfaceCopy: true,
-          );
-        } catch (_) {}
-        if (!mounted) return;
-        snap = widget.ctrl.tabSnapshotFor(focused.id) ?? cachedBefore;
-        final usedFallback = snap != null && identical(snap, cachedBefore);
-        debugPrint(
-          '[AurexTiming][WebToTabs] capture_done=${sw.elapsedMilliseconds}ms bytes=${snap?.length ?? 0} fallback=$usedFallback',
-        );
         if (snap != null && snap.isNotEmpty) {
+          // Start motion within 1-2 frames using the already-cached snapshot (decoded via
+          // the shared 540px provider) and refresh in the background without blocking tap.
           decodedInfo = await TabsZoomCardPayload.decodeSnapshot(snap, context);
           if (!mounted) return;
           debugPrint(
-            '[AurexTiming][WebToTabs] decode_done=${sw.elapsedMilliseconds}ms ok=${decodedInfo != null} size=${decodedInfo?.image.width ?? 0}x${decodedInfo?.image.height ?? 0}',
+            '[AurexTiming][WebToTabs] fast_cached_decode=${sw.elapsedMilliseconds}ms bytes=${snap.length} ok=${decodedInfo != null}',
           );
+          unawaited(widget.ctrl.captureTabSnapshot(
+            focused,
+            force: true,
+            allowSurfaceCopy: false,
+            maxWidth: 540,
+          ));
+        } else {
+          // Cold tab with no cached snapshot yet: kick off background capture and use
+          // a clean fade instead of blocking tap or flashing a blank card.
+          debugPrint('[AurexTiming][WebToTabs] cold_no_cache_bg_capture tab=${focused.id}');
+          unawaited(widget.ctrl.captureTabSnapshot(
+            focused,
+            force: true,
+            allowSurfaceCopy: false,
+            maxWidth: 540,
+          ));
         }
       }
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       final clampedFrac = fromSwipeFrac.clamp(0.0, 1.0);
-      debugPrint('[AurexTiming][WebToTabs] route_push=${sw.elapsedMilliseconds}ms');
+      debugPrint('[AurexTiming][WebToTabs] route_push=${sw.elapsedMilliseconds}ms hasDecoded=${decodedInfo != null}');
       pushed = true;
       unawaited(Navigator.push<void>(
         context,
@@ -3270,10 +3274,15 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
               ctrl.recordHistory(url, tab.displayTitle);
             }
             if (url.startsWith('http') && tab.pageErrorCode == 0 && tab.pageErrorMessage == null) {
-              Future<void>.delayed(const Duration(milliseconds: 420), () {
+              Future<void>.delayed(const Duration(milliseconds: 420), () async {
                 if (!mounted || tab.navGen != finGen || tab.isHome) return;
                 if (tab.id == ctrl.focusedTab.id && (ModalRoute.of(context)?.isCurrent ?? true)) {
-                  unawaited(ctrl.captureTabSnapshot(tab, allowSurfaceCopy: true));
+                  await ctrl.captureTabSnapshot(tab, allowSurfaceCopy: false, maxWidth: 540);
+                  if (!mounted || tab.navGen != finGen) return;
+                  final s = ctrl.tabSnapshotFor(tab.id);
+                  if (s != null && s.isNotEmpty) {
+                    unawaited(precacheImage(TabsZoomCardPayload.imageProviderFor(s), context).catchError((_) {}));
+                  }
                 }
               });
             }

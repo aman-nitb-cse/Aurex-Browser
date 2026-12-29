@@ -3931,7 +3931,7 @@ class AurexPlatformWebView(
                 result.success(null)
             }
             "captureSnapshot" -> {
-                val reqWidth = (call.argument<Int>("maxWidth") ?: 360).coerceIn(180, 540)
+                val reqWidth = (call.argument<Int>("maxWidth") ?: 540).coerceIn(180, 720)
                 val allowSurfaceCopy = call.argument<Boolean>("allowSurfaceCopy") ?: false
                 val w = webView.width
                 val h = webView.height
@@ -3948,20 +3948,30 @@ class AurexPlatformWebView(
                         mainHandler.post { result.success(bytes) }
                     }
                 }
+                // Sample a 9x13 grid (117 points) so AMOLED pure-black dark pages with
+                // text/UI elements are not falsely rejected as blank captures.
                 fun isBitmapBlankOrBlack(bmp: Bitmap): Boolean {
                     val bw = bmp.width
                     val bh = bmp.height
                     if (bw <= 0 || bh <= 0) return true
-                    for (yi in 1..5) {
-                        val py = ((bh * yi) / 6).coerceIn(0, bh - 1)
-                        for (xi in 1..5) {
-                            val px = ((bw * xi) / 6).coerceIn(0, bw - 1)
+                    var firstPixel = 0
+                    var hasFirst = false
+                    for (yi in 1..13) {
+                        val py = ((bh * yi) / 14).coerceIn(0, bh - 1)
+                        for (xi in 1..9) {
+                            val px = ((bw * xi) / 10).coerceIn(0, bw - 1)
                             val c = bmp.getPixel(px, py)
                             val a = (c ushr 24) and 0xFF
                             val r = (c ushr 16) and 0xFF
                             val g = (c ushr 8) and 0xFF
                             val b = c and 0xFF
-                            if (a > 16 && (r >= 6 || g >= 6 || b >= 6)) return false
+                            if (a > 16 && (r >= 4 || g >= 4 || b >= 4)) return false
+                            if (!hasFirst) {
+                                firstPixel = c
+                                hasFirst = true
+                            } else if (c != firstPixel && a > 16) {
+                                return false
+                            }
                         }
                     }
                     return true

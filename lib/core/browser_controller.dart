@@ -223,7 +223,7 @@ class BrowserController extends ChangeNotifier {
     BrowserTab tab, {
     bool force = false,
     bool allowSurfaceCopy = false,
-    int maxWidth = 360,
+    int maxWidth = 540,
   }) {
     if (tab.isHome || tab.isSleeping || tab.pageErrorCode != 0 || tab.pageErrorMessage != null) {
       return Future<void>.value();
