@@ -23,14 +23,30 @@ Aurex-Browser/
 │   │   └── extractors/              # Universal & site-specific media extractors (YouTube, etc.)
 │   ├── theme/
 │   │   ├── aurex_theme.dart         # Liquid Glass theme tokens, colors, typography
-│   │   └── aurex_components.dart    # Shared Liquid Glass widgets & surfaces
+│   │   ├── aurex_components.dart    # Shared Liquid Glass buttons, scaffolds & selection bars
+│   │   └── components/              # Modular Liquid Glass component parts
+│   │       ├── glass_inputs.dart             # GlassToggle, GlassSlider, GlassSegmented, lens painter
+│   │       ├── settings_rows.dart            # SettingsSquircle, SettingsGroup, rows, animated switch/reveal
+│   │       ├── google_account_widgets.dart   # GoogleAvatarCache, avatars, brand badges, login card
+│   │       └── glass_overlays_and_dock.dart  # AurexToastPill, LiquidDockBar, GlassProgressBar, FloatingWindow
 │   └── ui/
 │       ├── browser_screen.dart      # Main browser viewport, omnibar, bottom bar, overlays
+│       ├── browser/                 # Modular browser screen parts
+│       │   ├── tab_webview_host.dart                # PlatformView WebView host & lifecycle bridge
+│       │   ├── browser_tab_swipe_widgets.dart       # Toolbar swipe surface & tab carousel viewport
+│       │   └── browser_address_pill_and_refresh.dart# Swipeable address pill, security painter, pull-to-refresh orb
 │       ├── tab_manager_sheet.dart   # Tab grid & switching UI
 │       ├── panels_sheet.dart        # History, bookmarks, downloads, tools sheets
+│       ├── panels/
+│       │   └── media_quality_sheet.dart # Liquid Glass MediaQualitySheet & quality cards
 │       ├── video_player_screen.dart # Fullscreen native inline video player host
 │       ├── inline_mini_player.dart  # Floating / inline mini video player
-│       ├── player_hud_widgets.dart  # Video player HUD, gestures, controls, fit/crop/fill
+│       ├── player_hud_widgets.dart  # Unified video player HUD state & gestures
+│       ├── player/                  # Modular player HUD parts
+│       │   ├── player_hud_models.dart           # PlayerMetrics, insets, track/quality/progress models
+│       │   ├── player_glass_controls.dart       # Liquid Glass layer, orbs, play/pause disc, HUD pills
+│       │   ├── player_scrubber_and_toasts.dart  # Morphing scrubber, SponsorBlock toast, panel chips
+│       │   └── player_buffer_and_subtitles.dart # Liquid buffer orb & subtitle overlay
 │       ├── audio_player_screen.dart # Background audio player UI
 │       ├── media_hub_screen.dart    # Central media library & vault UI
 │       ├── start_page.dart          # New tab / speed dial start page
@@ -108,11 +124,11 @@ All cross-layer communication runs over 4 explicit channels/PlatformViews, centr
 - `AurexInlinePlayerFactory.kt` (2,569 → 1,822 LOC) ✅ → Split into cohesive `player/` modules (`AurexLocalDataSources.kt`, `SeamlessPlayerHandoff.kt`, `ActiveInlinePlayerRegistry.kt`, `AurexPlayerMediaHelpers.kt`) in package `com.aurex.browser`
 
 ### Dart (Top Targets — Phase 5)
-- `lib/ui/player_hud_widgets.dart` (~5,181 LOC)
-- `lib/ui/browser_screen.dart` (~5,106 LOC)
-- `lib/core/browser_controller.dart` (~4,907 LOC)
-- `lib/ui/panels_sheet.dart` (~4,771 LOC)
-- `lib/theme/aurex_components.dart` (~4,498 LOC)
+- `lib/ui/player_hud_widgets.dart` (5,180 → 2,817 LOC) ✅ → Split into `lib/ui/player/` (4 cohesive parts)
+- `lib/ui/browser_screen.dart` (5,107 → 3,206 LOC) ✅ → Split into `lib/ui/browser/` (3 cohesive parts)
+- `lib/core/browser_controller.dart` (~4,912 LOC, already split with `_media` & `_tools` parts)
+- `lib/ui/panels_sheet.dart` (4,771 → 3,261 LOC) ✅ → Split `MediaQualitySheet` into `lib/ui/panels/media_quality_sheet.dart`
+- `lib/theme/aurex_components.dart` (4,498 → 1,307 LOC) ✅ → Split into `lib/theme/components/` (4 cohesive parts)
 - `lib/ui/media_hub_screen.dart` (~4,285 LOC)
 - `lib/core/download_manager.dart` (~3,255 LOC)
 - `lib/ui/video_player_screen.dart` (~2,082 LOC)
@@ -125,5 +141,5 @@ All cross-layer communication runs over 4 explicit channels/PlatformViews, centr
 - **Phase 2 (Bridge Contracts)** ✅: Centralize all Dart ↔ Kotlin MethodChannel and PlatformView identifiers into single-source-of-truth contract constants (`bridge_contracts.dart` + `AurexBridgeContracts.kt` + lockstep test).
 - **Phase 3 (Kotlin Player Split)** ✅: Split `AurexInlinePlayerFactory.kt` (2,569 → 1,822 LOC) into focused, cohesive modules under `player/` (`AurexLocalDataSources.kt`, `SeamlessPlayerHandoff.kt`, `ActiveInlinePlayerRegistry.kt`, `AurexPlayerMediaHelpers.kt`) while keeping `package com.aurex.browser`.
 - **Phase 4 (Kotlin WebView Split)** ✅: Split `AurexWebViewFactory.kt` (4,376 → 3,515 LOC) into focused, cohesive modules under `webview/` (`AurexWebViewUaHelper.kt`, `AurexWebViewBootScripts.kt`, `AurexWebViewMediaSniffer.kt`, `AurexExtensionPageShim.kt`, `AurexWebViewSnapshotter.kt`) while keeping `package com.aurex.browser`.
-- **Phase 5 (Dart Modularization)**: Break down oversized Dart UI/controller files into clean feature-focused modules and part files without altering UI or animations.
+- **Phase 5 (Dart Modularization)** ✅: Modularized the 4 largest Dart UI & Theme files (`player_hud_widgets.dart`, `browser_screen.dart`, `panels_sheet.dart`, `aurex_components.dart`) into 12 feature-focused `part` files across `ui/player/`, `ui/browser/`, `ui/panels/`, and `theme/components/` with 0 new analyzer diagnostics.
 - **Phase 6 (Final Hygiene)**: Dead-code cleanup, import/lint sweep, and final `ARCHITECTURE.md` update.
