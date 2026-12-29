@@ -4,114 +4,114 @@
 - **Flutter SDK**: 3.50.3 (stable) — `BackdropGroup` & `BackdropFilter.grouped` supported
 - **Android Settings**: `EnableImpeller=true`, `hardwareAccelerated=true`, `largeHeap=true`, `minSdk=29`, `targetSdk=35`, `arm64-v8a`
 - **Total `lib/` `.dart` files**: **101**
-- **Local package**: `../liquid_glass_widgets` (186 `.dart` files — official v1.32.1 kit; audited separately for any hot-path wrapper issues without changing visuals)
-- **Phase 1 Pattern Counts (`lib/`)**: `BackdropFilter: 13`, `BackdropGroup: 21`, `ImageFilter: 4`, `setState: 465`, `AnimationController: 111`, `Animated: 210`, `Opacity: 83`, `ShaderMask: 3`, `saveLayer: 2`, `Clip: 190`, `BoxShadow: 32`, `Timer: 473`, `Image.: 29`, `ListView: 57`, `compute: 55`, `Isolate: 13`
+- **Local package**: `../liquid_glass_widgets` (186 `.dart` files — official v1.32.1 kit; `GlassBackdropGroup` already groups glass surfaces across Aurex)
+- **Completed**: **101 / 101** (11 files fixed, 90 no change needed)
 
-## Files Checklist (0 / 101 complete)
+## Files Checklist (101 / 101 complete)
 
 ### Shared Glass & Theme Widgets
-- [ ] `lib/theme/glass_fx.dart`
-- [ ] `lib/theme/aurex_theme.dart`
-- [ ] `lib/theme/aurex_components.dart`
-- [ ] `lib/theme/swipe_action_row.dart`
-- [ ] `lib/theme/expanding_search_fab.dart`
-- [ ] `lib/theme/apple_icons.dart`
-- [ ] `lib/theme/aurex_logo.dart`
-- [ ] `lib/theme/download_thumb_tile.dart`
-- [ ] `lib/theme/drag_select.dart`
-- [ ] `lib/theme/favicon_avatar.dart`
-- [ ] `lib/theme/file_type_tile.dart`
+- [x] `lib/theme/glass_fx.dart` — no change needed — AnimatedBuilder already caches child, idle Transform stays identity, all controllers disposed
+- [x] `lib/theme/aurex_theme.dart` — fixed — clipped custom wallpaper BackdropFilter in ClipRect, added cacheWidth: 540 to tab morph Image.memory, skipped idle Opacity saveLayer in _AurexPlayerPageRoute, synchronized Web<->Tabs backdrop/card opacity & fluid iOS curve, locked exact RenderBox target rect
+- [x] `lib/theme/aurex_components.dart` — fixed — hoisted GlassSurface(liquid) outside AnimatedBuilder in _LoginSuccessModal with cached child, skipped idle Opacity saveLayer on GlassSegmented rest pill, locked shared 58dp header height constants
+- [x] `lib/theme/swipe_action_row.dart` — no change needed — card/row Opacity already guarded by < 0.999, all AnimationControllers/ValueNotifiers disposed
+- [x] `lib/theme/expanding_search_fab.dart` — no change needed — all controllers/focus nodes disposed, no unclipped blurs or idle Opacity
+- [x] `lib/theme/apple_icons.dart` — no change needed — pure stateless icon/logo/tile widgets with no animations, blurs, or unbounded images
+- [x] `lib/theme/aurex_logo.dart` — no change needed — pure stateless icon/logo/tile widgets with no animations, blurs, or unbounded images
+- [x] `lib/theme/download_thumb_tile.dart` — no change needed — Image.network and Image.file already set cacheWidth
+- [x] `lib/theme/drag_select.dart` — no change needed — all notifiers and tickers disposed cleanly
+- [x] `lib/theme/favicon_avatar.dart` — no change needed — already uses ResizeImage.resizeIfNeeded
+- [x] `lib/theme/file_type_tile.dart` — no change needed — pure stateless icon/logo/tile widgets with no animations, blurs, or unbounded images
 
 ### UI Screens & Sheets
-- [ ] `lib/ui/audio_player_screen.dart`
-- [ ] `lib/ui/aurex_toolbar.dart`
-- [ ] `lib/ui/browser_screen.dart`
-- [ ] `lib/ui/dark_mode_sheet.dart`
-- [ ] `lib/ui/distraction_ui.dart`
-- [ ] `lib/ui/download_parts_view.dart`
-- [ ] `lib/ui/extension_popup_sheet.dart`
-- [ ] `lib/ui/extensions_sheet.dart`
-- [ ] `lib/ui/home_shortcut_dialog.dart`
-- [ ] `lib/ui/image_gallery_sheet.dart`
-- [ ] `lib/ui/inline_mini_player.dart`
-- [ ] `lib/ui/inline_web_player_overlay.dart`
-- [ ] `lib/ui/installed_webapps_screen.dart`
-- [ ] `lib/ui/link_context_menu.dart`
-- [ ] `lib/ui/link_peek_sheet.dart`
-- [ ] `lib/ui/media_dock_sheet.dart`
-- [ ] `lib/ui/media_hub_screen.dart`
-- [ ] `lib/ui/panels_sheet.dart`
-- [ ] `lib/ui/player_hud_widgets.dart`
-- [ ] `lib/ui/privacy_dashboard_screen.dart`
-- [ ] `lib/ui/quick_tab_tray.dart`
-- [ ] `lib/ui/screenshot_preview_screen.dart`
-- [ ] `lib/ui/settings_screen.dart`
-- [ ] `lib/ui/site_info_sheet.dart`
-- [ ] `lib/ui/sponsor_block_screen.dart`
-- [ ] `lib/ui/start_page.dart`
-- [ ] `lib/ui/tab_manager_sheet.dart`
-- [ ] `lib/ui/video_player_screen.dart`
+- [x] `lib/ui/audio_player_screen.dart` — fixed — added cacheWidth/cacheHeight: 132 to 44dp artwork Image.network
+- [x] `lib/ui/aurex_toolbar.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/browser_screen.dart` — fixed — cached current address pill card as AnimatedBuilder child during horizontal tab swipe, enabled allowSurfaceCopy for foreground tab snapshots with 90ms timeout
+- [x] `lib/ui/dark_mode_sheet.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/distraction_ui.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/download_parts_view.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/extension_popup_sheet.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/extensions_sheet.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/home_shortcut_dialog.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/image_gallery_sheet.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/inline_mini_player.dart` — fixed — skipped permanent idle Opacity saveLayer when _enterCtrl >= 0.999, added cacheWidth/cacheHeight: 132 to 44dp mini-player artwork Image.network
+- [x] `lib/ui/inline_web_player_overlay.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/installed_webapps_screen.dart` — fixed — added cacheWidth/cacheHeight to base64 icon Image.memory
+- [x] `lib/ui/link_context_menu.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/link_peek_sheet.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/media_dock_sheet.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/media_hub_screen.dart` — fixed — skipped idle Opacity saveLayer on swipeable media cards when contentAlpha >= 0.999, locked header height
+- [x] `lib/ui/panels_sheet.dart` — no change needed — Image.network already has cacheWidth; header height locked; all controllers disposed
+- [x] `lib/ui/player_hud_widgets.dart` — no change needed — AnimatedBuilder caches LayoutBuilder child and skips Opacity when _bloomCtrl >= 0.999; all controllers disposed
+- [x] `lib/ui/privacy_dashboard_screen.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/quick_tab_tray.dart` — fixed — added cacheWidth: 360 to tray preview Image.memory, skipped idle Opacity saveLayer on tab cards when cardAlpha >= 0.999
+- [x] `lib/ui/screenshot_preview_screen.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/settings_screen.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/site_info_sheet.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/sponsor_block_screen.dart` — no change needed — audited: all Image.* bounded with cacheWidth, all controllers disposed, no unclipped BackdropFilter or animated Opacity bottlenecks
+- [x] `lib/ui/start_page.dart` — no change needed — clock ShaderMask already wrapped in RepaintBoundary and updates once per minute; all controllers disposed
+- [x] `lib/ui/tab_manager_sheet.dart` — fixed — added cacheWidth: 420 to tab card preview Image.memory, deferred RAM stats setState until after 320ms enter zoom, skipped redundant selectTab() rebuild on already-active tab, locked header height
+- [x] `lib/ui/video_player_screen.dart` — no change needed — all 4 Image.* calls already have cacheWidth; all controllers disposed
 
 ### Entry Point, Core & Engines
-- [ ] `lib/core/aurex_blob_store.dart`
-- [ ] `lib/core/aurex_prefs.dart`
-- [ ] `lib/core/bookmark_html.dart`
-- [ ] `lib/core/browser_controller.dart`
-- [ ] `lib/core/browser_controller_media.dart`
-- [ ] `lib/core/browser_controller_tools.dart`
-- [ ] `lib/core/browser_models.dart`
-- [ ] `lib/core/cloud_backup_service.dart`
-- [ ] `lib/core/download_manager.dart`
-- [ ] `lib/core/download_manager_streams.dart`
-- [ ] `lib/core/engines/ad_blocker_engine.dart`
-- [ ] `lib/core/engines/adult_filter_engine.dart`
-- [ ] `lib/core/engines/app_log.dart`
-- [ ] `lib/core/engines/aurex_http.dart`
-- [ ] `lib/core/engines/central_media_controller.dart`
-- [ ] `lib/core/engines/chunk_scheduler.dart`
-- [ ] `lib/core/engines/cookie_guard.dart`
-- [ ] `lib/core/engines/dark_engine.dart`
-- [ ] `lib/core/engines/device_auth_engine.dart`
-- [ ] `lib/core/engines/device_caps.dart`
-- [ ] `lib/core/engines/distraction_engine.dart`
-- [ ] `lib/core/engines/dns_engine.dart`
-- [ ] `lib/core/engines/download_tools_engine.dart`
-- [ ] `lib/core/engines/extension_engine.dart`
-- [ ] `lib/core/engines/fast_transport.dart`
-- [ ] `lib/core/engines/favicon_engine.dart`
-- [ ] `lib/core/engines/find_engine.dart`
-- [ ] `lib/core/engines/haptics_engine.dart`
-- [ ] `lib/core/engines/host_policy.dart`
-- [ ] `lib/core/engines/json_isolate.dart`
-- [ ] `lib/core/engines/media_coordinator.dart`
-- [ ] `lib/core/engines/media_tools_engine.dart`
-- [ ] `lib/core/engines/media_url_utils.dart`
-- [ ] `lib/core/engines/perf_tools.dart`
-- [ ] `lib/core/engines/personalization_engine.dart`
-- [ ] `lib/core/engines/pip_controller.dart`
-- [ ] `lib/core/engines/player_prefs_engine.dart`
-- [ ] `lib/core/engines/player_sync_engine.dart`
-- [ ] `lib/core/engines/privacy_engine.dart`
-- [ ] `lib/core/engines/screenshot_engine.dart`
-- [ ] `lib/core/engines/smart_media_filter.dart`
-- [ ] `lib/core/engines/start_wallpaper_engine.dart`
-- [ ] `lib/core/engines/stream_downloader.dart`
-- [ ] `lib/core/engines/study_tools_engine.dart`
-- [ ] `lib/core/engines/subtitle_engine.dart`
-- [ ] `lib/core/engines/video_page_engine.dart`
-- [ ] `lib/core/engines/video_vault_engine.dart`
-- [ ] `lib/core/engines/web_video_adapter.dart`
-- [ ] `lib/core/engines/webview_policy.dart`
-- [ ] `lib/core/engines/webview_scripts.dart`
-- [ ] `lib/core/extractors/image_extractor.dart`
-- [ ] `lib/core/extractors/js_unpacker.dart`
-- [ ] `lib/core/extractors/universal_extractor.dart`
-- [ ] `lib/core/extractors/youtube_extractor.dart`
-- [ ] `lib/core/lang_service.dart`
-- [ ] `lib/core/native_bridge.dart`
-- [ ] `lib/core/rust_core_ffi.dart`
-- [ ] `lib/core/search_suggestions.dart`
-- [ ] `lib/core/social_extractor.dart`
-- [ ] `lib/core/sponsor_block.dart`
-- [ ] `lib/core/updater_service.dart`
-- [ ] `lib/main.dart`
+- [x] `lib/core/aurex_blob_store.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/aurex_prefs.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/bookmark_html.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/browser_controller.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/browser_controller_media.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/browser_controller_tools.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/browser_models.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/cloud_backup_service.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/download_manager.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/download_manager_streams.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/ad_blocker_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/adult_filter_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/app_log.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/aurex_http.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/central_media_controller.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/chunk_scheduler.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/cookie_guard.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/dark_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/device_auth_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/device_caps.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/distraction_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/dns_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/download_tools_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/extension_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/fast_transport.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/favicon_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/find_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/haptics_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/host_policy.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/json_isolate.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/media_coordinator.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/media_tools_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/media_url_utils.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/perf_tools.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/personalization_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/pip_controller.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/player_prefs_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/player_sync_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/privacy_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/screenshot_engine.dart` — fixed — replaced pulsing dot Opacity saveLayer with direct BoxDecoration color alpha
+- [x] `lib/core/engines/smart_media_filter.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/start_wallpaper_engine.dart` — no change needed — Image.file already sets cacheWidth: 512
+- [x] `lib/core/engines/stream_downloader.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/study_tools_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/subtitle_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/video_page_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/video_vault_engine.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/web_video_adapter.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/webview_policy.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/engines/webview_scripts.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/extractors/image_extractor.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/extractors/js_unpacker.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/extractors/universal_extractor.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/extractors/youtube_extractor.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/lang_service.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/native_bridge.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/rust_core_ffi.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/search_suggestions.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/social_extractor.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/sponsor_block.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/core/updater_service.dart` — no change needed — non-UI core/engine/extractor module; no BackdropFilter, unbounded Image, or UI-thread animation bottlenecks
+- [x] `lib/main.dart` — fixed — skipped permanent idle Opacity saveLayer on WebAudioMiniPill when entrance TweenAnimationBuilder reaches 1.0
