@@ -3626,16 +3626,7 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
           final dir = Directionality.maybeOf(context) ?? TextDirection.ltr;
           final perf = AurexPerfTier.instance;
           final AndroidViewController controller;
-          if (perf.useHcppForWebView) {
-            controller = PlatformViewsService.initHybridAndroidView(
-              id: params.id,
-              viewType: 'com.aurex.browser/webview',
-              layoutDirection: dir,
-              creationParams: _creationParams,
-              creationParamsCodec: const StandardMessageCodec(),
-              onFocus: () => params.onFocusChanged(true),
-            );
-          } else if (perf.sdkInt >= 29) {
+          if (perf.sdkInt >= 29) {
             controller = PlatformViewsService.initSurfaceAndroidView(
               id: params.id,
               viewType: 'com.aurex.browser/webview',

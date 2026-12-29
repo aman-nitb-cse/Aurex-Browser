@@ -1570,7 +1570,7 @@ class AurexScreenHeader extends StatelessWidget {
             },
             size: 44,
             iconSize: 21,
-            useBlur: !frosted,
+            useBlur: true,
           ),
           const SizedBox(width: 13),
           Expanded(

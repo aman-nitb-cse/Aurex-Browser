@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../aurex_prefs.dart';
@@ -46,15 +45,7 @@ class AurexPerfTier extends ChangeNotifier {
   bool systemReducedMotion = false;
   bool thermalWarm = false;
   bool powerSaveMode = false;
-  bool hcppSupported = false;
-  /// Compile-time A/B switch (--dart-define=AUREX_HCPP=true) so TLHC remains
-  /// default until HCPP passes on-device A/B verification.
-  static const bool hcppExperimentEnabled =
-      bool.fromEnvironment('AUREX_HCPP', defaultValue: false);
-  bool get useHcppForWebView => hcppExperimentEnabled && hcppSupported && sdkInt >= 34;
-  String get webViewCompositionMode => useHcppForWebView
-      ? 'HCPP'
-      : (sdkInt >= 29 ? 'TLHC' : 'HC');
+  String get webViewCompositionMode => sdkInt >= 29 ? 'TLHC' : 'HC';
 
   bool get reducedMotion => userReducedMotion || systemReducedMotion;
   bool get low => tier == tierLow;
@@ -74,20 +65,6 @@ class AurexPerfTier extends ChangeNotifier {
     userReducedMotion = on;
     unawaited(NativeBridge.setReducedMotion(on));
     notifyListeners();
-  }
-
-  /// Probes Android 14+ Vulkan SurfaceControl (HCPP) availability once at boot
-  /// so PlatformViewLink can synchronously select initHybridAndroidView when A/B enabled.
-  Future<void> probeHcppSupport() async {
-    try {
-      hcppSupported = await HybridAndroidViewController.checkIfSupported();
-    } catch (_) {
-      hcppSupported = false;
-    }
-    AppLog.info(
-      'Perf',
-      'HCPP probe: supported=$hcppSupported experiment=$hcppExperimentEnabled mode=$webViewCompositionMode',
-    );
   }
 
   Future<void> refreshFromSystem() async {
