@@ -632,6 +632,8 @@ class AurexInlinePlatformPlayer(
     private val useSurfaceView: Boolean = (params["useSurfaceView"] as? Boolean) ?: false
     private val allowPip: Boolean = (params["allowPip"] as? Boolean) ?: true
     private var currentTitle: String = (params["title"] as? String).orEmpty()
+    private var currentResizeMode: Int = (params["resizeMode"] as? Number)?.toInt() ?: 2
+    private var currentVideoAspectRatio: Float = 0f
     private val playerView = (runCatching {
         val layoutRes = if (useSurfaceView) R.layout.aurex_surface_player_view else R.layout.aurex_texture_player_view
         LayoutInflater.from(appContext).inflate(layoutRes, null, false) as PlayerView
@@ -640,6 +642,8 @@ class AurexInlinePlatformPlayer(
         isClickable = false
         isFocusable = false
         isFocusableInTouchMode = false
+        clipChildren = true
+        clipToPadding = true
         setKeepContentOnPlayerReset(true)
         setShutterBackgroundColor(Color.TRANSPARENT)
         setOnTouchListener { _, _ -> false }
@@ -648,10 +652,17 @@ class AurexInlinePlatformPlayer(
             setApplyEmbeddedStyles(false)
             setApplyEmbeddedFontSizes(false)
         }
-        resizeMode = when ((params["resizeMode"] as? Number)?.toInt() ?: 2) {
-            0 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-            1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-            else -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        // On TextureView, keep the underlying SurfaceTexture fixed at MATCH_PARENT (RESIZE_MODE_FILL)
+        // and apply Fit/Crop/Fill via GPU scaleX/scaleY on exo_content_frame. Resizing TextureView
+        // bounds on Fit -> Crop causes a 1-frame stale-buffer snap before the new SurfaceTexture arrives.
+        resizeMode = if (!useSurfaceView) {
+            AspectRatioFrameLayout.RESIZE_MODE_FILL
+        } else {
+            when (currentResizeMode) {
+                0 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                else -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            }
         }
     }
     private val freezeOverlay = ImageView(appContext).apply {
@@ -663,6 +674,8 @@ class AurexInlinePlatformPlayer(
     }
     private val rootContainer = FrameLayout(appContext).apply {
         setBackgroundColor(Color.BLACK)
+        clipChildren = true
+        clipToPadding = true
         addView(
             playerView,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -673,6 +686,7 @@ class AurexInlinePlatformPlayer(
         )
         addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or_, ob ->
             if (!disposed && (r - l != or_ - ol || b - t != ob - ot)) {
+                if (!useSurfaceView) applyTextureAspectScale(animate = false)
                 ActiveInlinePlayerRegistry.notifyStateChanged()
             }
         }
@@ -777,6 +791,78 @@ class AurexInlinePlatformPlayer(
         }
     }
 
+    private fun updateVideoAspectRatio(videoSize: VideoSize) {
+        if (videoSize.width <= 0 || videoSize.height <= 0) return
+        var ar = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+        @Suppress("DEPRECATION")
+        val rot = videoSize.unappliedRotationDegrees
+        if (ar > 0f && (rot == 90 || rot == 270)) {
+            ar = 1f / ar
+        }
+        if (ar > 0f) {
+            currentVideoAspectRatio = ar
+            if (!useSurfaceView) applyTextureAspectScale(animate = false)
+        }
+    }
+
+    private fun applyTextureAspectScale(animate: Boolean) {
+        if (disposed || useSurfaceView) return
+        val contentFrame: View = (playerView.videoSurfaceView?.parent as? AspectRatioFrameLayout) ?: playerView
+        val containerW = (if (contentFrame.width > 1) contentFrame.width else playerView.width).toFloat()
+        val containerH = (if (contentFrame.height > 1) contentFrame.height else playerView.height).toFloat()
+        if (containerW <= 1f || containerH <= 1f) return
+        val videoAr = currentVideoAspectRatio
+        if (videoAr <= 0f) return
+        val containerAr = containerW / containerH
+        val targetSx: Float
+        val targetSy: Float
+        when (currentResizeMode) {
+            1 -> { // Fill (Stretch)
+                targetSx = 1f
+                targetSy = 1f
+            }
+            2 -> { // Crop (Zoom to Fill)
+                if (videoAr < containerAr) {
+                    targetSx = 1f
+                    targetSy = (containerAr / videoAr).coerceIn(1f, 12f)
+                } else {
+                    targetSx = (videoAr / containerAr).coerceIn(1f, 12f)
+                    targetSy = 1f
+                }
+            }
+            else -> { // Fit (Letterbox / Pillarbox)
+                if (videoAr < containerAr) {
+                    targetSx = (videoAr / containerAr).coerceIn(0.05f, 1f)
+                    targetSy = 1f
+                } else {
+                    targetSx = 1f
+                    targetSy = (containerAr / videoAr).coerceIn(0.05f, 1f)
+                }
+            }
+        }
+        contentFrame.animate().cancel()
+        contentFrame.pivotX = containerW * 0.5f
+        contentFrame.pivotY = containerH * 0.5f
+        if (!animate || !contentFrame.isAttachedToWindow) {
+            contentFrame.scaleX = targetSx
+            contentFrame.scaleY = targetSy
+            return
+        }
+        val curSx = contentFrame.scaleX
+        val curSy = contentFrame.scaleY
+        val sameBounds = kotlin.math.abs(targetSx - curSx) < 0.008f && kotlin.math.abs(targetSy - curSy) < 0.008f
+        if (sameBounds) {
+            contentFrame.scaleX = targetSx * 0.985f
+            contentFrame.scaleY = targetSy * 0.985f
+        }
+        contentFrame.animate()
+            .scaleX(targetSx)
+            .scaleY(targetSy)
+            .setDuration(if (sameBounds) 200L else 320L)
+            .setInterpolator(android.view.animation.PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f))
+            .start()
+    }
+
     private fun showFreezeBitmap(bmp: Bitmap, surfaceView: View) {
         if (disposed) {
             if (!bmp.isRecycled) bmp.recycle()
@@ -787,9 +873,14 @@ class AurexInlinePlatformPlayer(
         val svLoc = IntArray(2)
         rootContainer.getLocationInWindow(rootLoc)
         surfaceView.getLocationInWindow(svLoc)
-        val lp = FrameLayout.LayoutParams(surfaceView.width, surfaceView.height, Gravity.TOP or Gravity.START).apply {
-            leftMargin = (svLoc[0] - rootLoc[0]).coerceAtLeast(0)
-            topMargin = (svLoc[1] - rootLoc[1]).coerceAtLeast(0)
+        val cf: View = (playerView.videoSurfaceView?.parent as? AspectRatioFrameLayout) ?: playerView
+        val totalScaleX = if (cf !== playerView) cf.scaleX * playerView.scaleX else playerView.scaleX
+        val totalScaleY = if (cf !== playerView) cf.scaleY * playerView.scaleY else playerView.scaleY
+        val scaledW = (surfaceView.width * totalScaleX).toInt().coerceAtLeast(1)
+        val scaledH = (surfaceView.height * totalScaleY).toInt().coerceAtLeast(1)
+        val lp = FrameLayout.LayoutParams(scaledW, scaledH, Gravity.TOP or Gravity.START).apply {
+            leftMargin = svLoc[0] - rootLoc[0]
+            topMargin = svLoc[1] - rootLoc[1]
         }
         val prev = freezeBitmap
         freezeBitmap = bmp
@@ -1173,9 +1264,9 @@ class AurexInlinePlatformPlayer(
         if (x < 0 || y < 0) return null
         val vidW = currentVideoWidth()
         val vidH = currentVideoHeight()
-        if (vidW > 16 && vidH > 16 && playerView.resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+        if (vidW > 16 && vidH > 16 && currentResizeMode == 0) {
             val viewRatio = vw.toFloat() / vh.toFloat()
-            val vidRatio = vidW.toFloat() / vidH.toFloat()
+            val vidRatio = if (currentVideoAspectRatio > 0f) currentVideoAspectRatio else vidW.toFloat() / vidH.toFloat()
             if (vidRatio > viewRatio) {
                 val fittedH = (vw / vidRatio).toInt().coerceIn(40, vh)
                 val top = y + (vh - fittedH) / 2
@@ -1376,6 +1467,7 @@ class AurexInlinePlatformPlayer(
                 if (videoSize.width <= 0 || videoSize.height <= 0) return
                 main.post {
                     if (disposed) return@post
+                    updateVideoAspectRatio(videoSize)
                     ActiveInlinePlayerRegistry.notifyStateChanged()
                     runCatching {
                         channel.invokeMethod(
@@ -1676,6 +1768,7 @@ class AurexInlinePlatformPlayer(
                 if (disposed) return@post
                 val vs = exo.videoSize
                 if (vs.width > 0 && vs.height > 0) {
+                    updateVideoAspectRatio(vs)
                     runCatching {
                         channel.invokeMethod("onVideoSize", mapOf("width" to vs.width, "height" to vs.height))
                     }
@@ -2147,61 +2240,74 @@ class AurexInlinePlatformPlayer(
             "setResizeMode" -> {
                 val mode = (call.argument<Number>("mode")?.toInt()) ?: 0
                 val animate = (call.argument<Boolean>("animate")) ?: true
-                val nextMode = when (mode) {
-                    1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                    2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                    else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                val normalizedMode = when (mode) {
+                    1 -> 1
+                    2 -> 2
+                    else -> 0
                 }
-                if (playerView.resizeMode != nextMode) {
-                    val contentFrame: View = (playerView.videoSurfaceView?.parent as? AspectRatioFrameLayout) ?: playerView
-                    pendingResizePreDraw?.let { listener ->
-                        if (contentFrame.viewTreeObserver.isAlive) {
-                            contentFrame.viewTreeObserver.removeOnPreDrawListener(listener)
-                        }
-                        pendingResizePreDraw = null
+                if (!useSurfaceView) {
+                    if (currentResizeMode != normalizedMode) {
+                        currentResizeMode = normalizedMode
+                        applyTextureAspectScale(animate = animate)
                     }
-                    contentFrame.animate().cancel()
-                    if (!animate || contentFrame.width <= 0 || contentFrame.height <= 0 || !contentFrame.isAttachedToWindow) {
-                        contentFrame.scaleX = 1f
-                        contentFrame.scaleY = 1f
-                        contentFrame.resetPivot()
-                        playerView.resizeMode = nextMode
-                    } else {
-                        val curVisW = contentFrame.width.toFloat() * contentFrame.scaleX
-                        val curVisH = contentFrame.height.toFloat() * contentFrame.scaleY
-                        playerView.resizeMode = nextMode
-                        val vto = contentFrame.viewTreeObserver
-                        if (vto.isAlive) {
-                            val preDraw = object : android.view.ViewTreeObserver.OnPreDrawListener {
-                                override fun onPreDraw(): Boolean {
-                                    if (contentFrame.viewTreeObserver.isAlive) {
-                                        contentFrame.viewTreeObserver.removeOnPreDrawListener(this)
-                                    }
-                                    if (pendingResizePreDraw === this) { pendingResizePreDraw = null }
-                                    if (disposed) return true
-                                    val newW = contentFrame.width.toFloat()
-                                    val newH = contentFrame.height.toFloat()
-                                    if (newW > 1f && newH > 1f) {
-                                        val sx = (curVisW / newW).coerceIn(0.25f, 4.0f)
-                                        val sy = (curVisH / newH).coerceIn(0.25f, 4.0f)
-                                        contentFrame.pivotX = newW * 0.5f
-                                        contentFrame.pivotY = newH * 0.5f
-                                        val sameBounds = kotlin.math.abs(sx - 1f) < 0.008f && kotlin.math.abs(sy - 1f) < 0.008f
-                                        contentFrame.scaleX = if (sameBounds) 0.985f else sx
-                                        contentFrame.scaleY = if (sameBounds) 0.985f else sy
-                                        contentFrame.animate()
-                                            .scaleX(1f)
-                                            .scaleY(1f)
-                                            .setDuration(if (sameBounds) 200L else 320L)
-                                            .setInterpolator(android.view.animation.PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f))
-                                            .withEndAction { if (!disposed) contentFrame.resetPivot() }
-                                            .start()
-                                    }
-                                    return true
-                                }
+                } else {
+                    currentResizeMode = normalizedMode
+                    val nextMode = when (normalizedMode) {
+                        1 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                        2 -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    }
+                    if (playerView.resizeMode != nextMode) {
+                        val contentFrame: View = (playerView.videoSurfaceView?.parent as? AspectRatioFrameLayout) ?: playerView
+                        pendingResizePreDraw?.let { listener ->
+                            if (contentFrame.viewTreeObserver.isAlive) {
+                                contentFrame.viewTreeObserver.removeOnPreDrawListener(listener)
                             }
-                            pendingResizePreDraw = preDraw
-                            vto.addOnPreDrawListener(preDraw)
+                            pendingResizePreDraw = null
+                        }
+                        contentFrame.animate().cancel()
+                        if (!animate || contentFrame.width <= 0 || contentFrame.height <= 0 || !contentFrame.isAttachedToWindow) {
+                            contentFrame.scaleX = 1f
+                            contentFrame.scaleY = 1f
+                            contentFrame.resetPivot()
+                            playerView.resizeMode = nextMode
+                        } else {
+                            val curVisW = contentFrame.width.toFloat() * contentFrame.scaleX
+                            val curVisH = contentFrame.height.toFloat() * contentFrame.scaleY
+                            playerView.resizeMode = nextMode
+                            val vto = contentFrame.viewTreeObserver
+                            if (vto.isAlive) {
+                                val preDraw = object : android.view.ViewTreeObserver.OnPreDrawListener {
+                                    override fun onPreDraw(): Boolean {
+                                        if (contentFrame.viewTreeObserver.isAlive) {
+                                            contentFrame.viewTreeObserver.removeOnPreDrawListener(this)
+                                        }
+                                        if (pendingResizePreDraw === this) { pendingResizePreDraw = null }
+                                        if (disposed) return true
+                                        val newW = contentFrame.width.toFloat()
+                                        val newH = contentFrame.height.toFloat()
+                                        if (newW > 1f && newH > 1f) {
+                                            val sx = (curVisW / newW).coerceIn(0.25f, 4.0f)
+                                            val sy = (curVisH / newH).coerceIn(0.25f, 4.0f)
+                                            contentFrame.pivotX = newW * 0.5f
+                                            contentFrame.pivotY = newH * 0.5f
+                                            val sameBounds = kotlin.math.abs(sx - 1f) < 0.008f && kotlin.math.abs(sy - 1f) < 0.008f
+                                            contentFrame.scaleX = if (sameBounds) 0.985f else sx
+                                            contentFrame.scaleY = if (sameBounds) 0.985f else sy
+                                            contentFrame.animate()
+                                                .scaleX(1f)
+                                                .scaleY(1f)
+                                                .setDuration(if (sameBounds) 200L else 320L)
+                                                .setInterpolator(android.view.animation.PathInterpolator(0.22f, 1.0f, 0.36f, 1.0f))
+                                                .withEndAction { if (!disposed) contentFrame.resetPivot() }
+                                                .start()
+                                        }
+                                        return true
+                                    }
+                                }
+                                pendingResizePreDraw = preDraw
+                                vto.addOnPreDrawListener(preDraw)
+                            }
                         }
                     }
                 }
@@ -2432,10 +2538,10 @@ class AurexInlinePlatformPlayer(
         disposed = true
         ActiveInlinePlayerRegistry.unregister(this)
         tickScheduled = false
+        val cf: View = (playerView.videoSurfaceView?.parent as? AspectRatioFrameLayout) ?: playerView
+        cf.animate().cancel()
         pendingResizePreDraw?.let { listener ->
-            val cf: View = (playerView.videoSurfaceView?.parent as? AspectRatioFrameLayout) ?: playerView
             if (cf.viewTreeObserver.isAlive) cf.viewTreeObserver.removeOnPreDrawListener(listener)
-            cf.animate().cancel()
             pendingResizePreDraw = null
         }
         endQualitySwitchLock(resetSeekParams = false)
