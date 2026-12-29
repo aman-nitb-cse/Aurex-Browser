@@ -1,10 +1,8 @@
-import com.android.build.api.variant.LibraryAndroidComponentsExtension
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
-    id("kotlin-android")
     id("dev.flutter.flutter-gradle-plugin")
 }
 
@@ -24,31 +22,49 @@ val hasReleaseSigning = storeFileProp != null && storePassProp != null &&
 
 android {
     namespace = "com.aurex.browser"
-    compileSdk = 36
+    compileSdk = maxOf(35, flutter.compileSdkVersion)
 
     defaultConfig {
         applicationId = "com.aurex.browser"
-        minSdk = 26
+        minSdk = 29
         targetSdk = 35
-        versionCode = 14
+        versionCode = 23
         versionName = "5.0.0"
+        manifestPlaceholders["appName"] = "Aurex Browser"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    // Strip ~70 unused library locales (Aurex translates all 36 languages via bundled glossary)
+    androidResources {
+        localeFilters += listOf("en")
+    }
+
     signingConfigs {
-        if (hasReleaseSigning) {
-            create("release") {
-                storeFile = rootProject.file(storeFileProp!!)
-                storePassword = storePassProp
-                keyAlias = keyAliasProp
-                keyPassword = keyPassProp
+        val sf = storeFileProp
+        val sp = storePassProp
+        val ka = keyAliasProp
+        val kp = keyPassProp
+        if (sf != null && sp != null && ka != null && kp != null) {
+            create("aurex") {
+                storeFile = rootProject.file(sf)
+                storePassword = sp
+                keyAlias = ka
+                keyPassword = kp
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appName"] = "Aurex Debug"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -57,10 +73,41 @@ android {
                 "proguard-rules.pro"
             )
             signingConfig = if (hasReleaseSigning) {
-                signingConfigs.getByName("release")
+                signingConfigs.getByName("aurex")
             } else {
                 signingConfigs.getByName("debug")
             }
+        }
+    }
+
+    packaging {
+        dex {
+            useLegacyPackaging = true
+        }
+        jniLibs {
+            useLegacyPackaging = true
+            excludes += setOf("**/x86/**", "**/x86_64/**", "**/armeabi-v7a/**", "**/armeabi/**")
+        }
+        resources {
+            excludes += listOf(
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/**/LICENSE*",
+                "META-INF/**/NOTICE*",
+                "META-INF/*.kotlin_module",
+                "kotlin/**/*.kotlin_builtins",
+                "play-services-*.properties",
+                "okhttp3/internal/publicsuffix/NOTICE",
+                "DebugProbesKt.bin",
+                "kotlin-tooling-metadata.json",
+                "META-INF/com/android/build/gradle/app-metadata.properties",
+                "META-INF/version-control-info.textproto",
+                "META-INF/*.version",
+                "META-INF/proguard/*"
+            )
         }
     }
 
@@ -72,30 +119,23 @@ android {
 
 kotlin {
     compilerOptions {
-        jvmTarget.set(JvmTarget.JVM_17)
+        jvmTarget = JvmTarget.JVM_17
     }
 }
 
 dependencies {
-    implementation("com.google.android.gms:play-services-auth:21.3.0")
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.webkit:webkit:1.13.0")
+    implementation("androidx.browser:browser:1.8.0")
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
 
 flutter {
     source = "../.."
-}
-
-// Ensure all Android library plugins compile against at least SDK 36.
-rootProject.subprojects {
-    val sub = this
-    if (sub.name != "app") {
-        sub.plugins.withId("com.android.library") {
-            sub.extensions
-                .findByType(LibraryAndroidComponentsExtension::class.java)
-                ?.finalizeDsl { ext ->
-                    if ((ext.compileSdk ?: 0) < 36) {
-                        ext.compileSdk = 36
-                    }
-                }
-        }
-    }
 }
