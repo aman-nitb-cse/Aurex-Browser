@@ -964,15 +964,14 @@ class AurexPlayerPillButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final fg = highlighted ? kPlayerSpeedText : Colors.white;
     final radius = height * 0.5;
     final label = Text(
       text,
       maxLines: 1,
       softWrap: false,
       textAlign: TextAlign.center,
-      style: TextStyle(
-        color: fg,
+      style: const TextStyle(
+        color: Colors.white,
         fontSize: 12,
         fontWeight: FontWeight.w600,
         letterSpacing: -0.1,
@@ -4495,7 +4494,7 @@ class AurexUnifiedPlayerHudState extends State<AurexUnifiedPlayerHud>
                                 SizedBox(width: m.gap),
                                 AurexPlayerPillButton(
                                   text: formatPlayerSpeed(widget.speed),
-                                  highlighted: true,
+                                  highlighted: false,
                                   accent: widget.accent,
                                   height: m.pillHeight,
                                   fixedWidth: speedPillW,
@@ -4505,7 +4504,7 @@ class AurexUnifiedPlayerHudState extends State<AurexUnifiedPlayerHud>
                                   const SizedBox(width: 5),
                                   AurexPlayerPillButton(
                                     text: widget.activeQualityLabel.isEmpty ? 'Auto' : widget.activeQualityLabel,
-                                    highlighted: _panel == AurexPlayerPanel.quality,
+                                    highlighted: false,
                                     accent: widget.accent,
                                     height: m.pillHeight,
                                     fixedWidth: qualityPillW,
