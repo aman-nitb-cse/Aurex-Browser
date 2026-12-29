@@ -390,15 +390,14 @@ class _AurexMediaRouteObserver extends NavigatorObserver {
   @override
   void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
     if (route is PageRoute<dynamic>) {
-      final wasRoot = _pageStack.length <= 1;
       _pageStack.add(route);
       if (_shouldHideFor(route)) {
         _clearDeferredListener();
         _scheduleSync();
-      } else if (wasRoot && _pageStack.length == 2) {
-        // Wait for the pushed route (e.g. Settings) to finish sliding in before
-        // reparenting the live WebView into Mini-PiP — prevents solid-black BrowserScreen
-        // and SurfaceFlinger GPU stalls mid-transition.
+      } else if (_pageStack.length >= 2) {
+        // Wait for ANY pushed route transition (root->Settings, Settings->sub-page,
+        // Tabs, Library, etc.) to finish animating before running route-change
+        // controller syncs and notifications, preventing mid-transition hitches.
         _syncAfterRouteStatus(route, AnimationStatus.completed);
       } else {
         _clearDeferredListener();
@@ -411,10 +410,9 @@ class _AurexMediaRouteObserver extends NavigatorObserver {
   void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
     if (route is PageRoute<dynamic>) {
       _pageStack.remove(route);
-      if (_pageStack.length <= 1 && !_shouldHideFor(route)) {
-        // Wait for the popping route to finish sliding out before reparenting the
-        // live WebView back from Mini-PiP — prevents YouTube header flashes inside
-        // PiP and mid-slide GPU stalls.
+      if (!_shouldHideFor(route)) {
+        // Wait for ANY popping route transition to finish sliding out before
+        // running route-change syncs and notifications.
         _syncAfterRouteStatus(route, AnimationStatus.dismissed);
       } else {
         _clearDeferredListener();

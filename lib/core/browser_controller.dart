@@ -1194,6 +1194,29 @@ class BrowserController extends ChangeNotifier {
     }
   }
 
+  bool _disposed = false;
+  bool _notifyCoalescePending = false;
+  int coalescedNotifyDrops = 0;
+
+  /// Coalesces bursty same-turn notifyListeners() calls into a single notification
+  /// within the same microtask/frame so every dependent widget still updates once
+  /// without redundant full-tree rebuild cascades.
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    if (_notifyCoalescePending) {
+      coalescedNotifyDrops++;
+      return;
+    }
+    _notifyCoalescePending = true;
+    scheduleMicrotask(() {
+      _notifyCoalescePending = false;
+      if (!_disposed) {
+        super.notifyListeners();
+      }
+    });
+  }
+
   void _bumpSettings() => settingsRevision.value++;
   void _bumpTabs() => tabsRevision.value++;
 
@@ -4793,6 +4816,8 @@ class BrowserController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _notifyCoalescePending = false;
     unawaited(flushPendingMediaDeletes());
     _toastTimer?.cancel();
     _sbNoticeTimer?.cancel();

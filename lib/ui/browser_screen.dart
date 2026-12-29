@@ -836,6 +836,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     }
   }
 
+  Widget? _cachedHiddenBrowserTree;
+  int _browserRebuildCount = 0;
+  int _skippedHiddenRebuilds = 0;
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.ctrl;
@@ -843,6 +847,19 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
     return AnimatedBuilder(
       animation: ctrl,
       builder: (context, _) {
+        // When BrowserScreen is covered by a pushed route (Settings, Tabs, Library)
+        // and not in PiP, reuse the last built tree so background controller
+        // notifications never hitch the foreground route transition.
+        if (!isCurrentRoute && !ctrl.inPipMode && _cachedHiddenBrowserTree != null) {
+          _skippedHiddenRebuilds++;
+          return _cachedHiddenBrowserTree!;
+        }
+        _browserRebuildCount++;
+        if (_browserRebuildCount % 25 == 0) {
+          debugPrint(
+            '[AurexTiming][Rebuilds] BrowserScreen builds=$_browserRebuildCount skippedHidden=$_skippedHiddenRebuilds coalescedDrops=${ctrl.coalescedNotifyDrops}',
+          );
+        }
         final tab = ctrl.focusedTab;
         final p = AurexPalette.of(context);
         final dark = Theme.of(context).brightness == Brightness.dark;
@@ -883,7 +900,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
 
         AurexRouteTransitionGuard.homeHasActiveWebView = !tab.isHome || ctrl.splitActive || ctrl.inlinePip != null;
 
-        return PopScope(
+        final built = PopScope(
           canPop: false,
           onPopInvokedWithResult: (didPop, _) async {
             if (didPop) return;
@@ -2294,6 +2311,8 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
             ),
           ),
         );
+        _cachedHiddenBrowserTree = built;
+        return built;
       },
     );
   }
