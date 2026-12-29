@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import '../core/bridge_contracts.dart';
 import '../core/browser_controller.dart';
 import '../core/browser_models.dart';
 import '../core/native_bridge.dart';
@@ -147,7 +148,7 @@ class _LinkPeekSheetState extends State<LinkPeekSheet> {
                     borderRadius: BorderRadius.circular(18),
                     child: (!kIsWeb && Platform.isMacOS)
                         ? AppKitView(
-                            viewType: 'com.aurex.browser/webview',
+                            viewType: AurexBridgeContracts.webViewType,
                             creationParams: {
                               'initialUrl': widget.url,
                               'adblock': widget.ctrl.adblock,
@@ -161,7 +162,7 @@ class _LinkPeekSheetState extends State<LinkPeekSheet> {
                             },
                             creationParamsCodec: const StandardMessageCodec(),
                             onPlatformViewCreated: (id) {
-                              MethodChannel('com.aurex.browser/webview_$id').setMethodCallHandler((call) async {
+                              MethodChannel(AurexBridgeContracts.webViewChannel(id)).setMethodCallHandler((call) async {
                                 final m = (call.arguments as Map?) ?? const {};
                                 if (!mounted) return;
                                 if (call.method == 'onProgress') {
@@ -174,7 +175,7 @@ class _LinkPeekSheetState extends State<LinkPeekSheet> {
                             },
                           )
                         : PlatformViewLink(
-                            viewType: 'com.aurex.browser/webview',
+                            viewType: AurexBridgeContracts.webViewType,
                             surfaceFactory: (context, controller) => AndroidViewSurface(
                               controller: controller as AndroidViewController,
                               gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{
@@ -186,7 +187,7 @@ class _LinkPeekSheetState extends State<LinkPeekSheet> {
                             onCreatePlatformView: (params) {
                               final controller = PlatformViewsService.initSurfaceAndroidView(
                                 id: params.id,
-                                viewType: 'com.aurex.browser/webview',
+                                viewType: AurexBridgeContracts.webViewType,
                                 layoutDirection: TextDirection.ltr,
                                 creationParams: {
                                   'initialUrl': widget.url,
@@ -204,7 +205,7 @@ class _LinkPeekSheetState extends State<LinkPeekSheet> {
                               );
                               controller.addOnPlatformViewCreatedListener((id) {
                                 params.onPlatformViewCreated(id);
-                                MethodChannel('com.aurex.browser/webview_$id').setMethodCallHandler((call) async {
+                                MethodChannel(AurexBridgeContracts.webViewChannel(id)).setMethodCallHandler((call) async {
                                   final m = (call.arguments as Map?) ?? const {};
                                   if (!mounted) return;
                                   if (call.method == 'onProgress') {

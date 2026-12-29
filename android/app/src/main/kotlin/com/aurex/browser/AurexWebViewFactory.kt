@@ -379,7 +379,7 @@ class AurexPlatformWebView(
 ) : PlatformView, MethodChannel.MethodCallHandler {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val channel = MethodChannel(messenger, "com.aurex.browser/webview_$viewId")
+    private val channel = MethodChannel(messenger, AurexBridgeContracts.webViewChannel(viewId))
     private val flutterPrefs by lazy { activity.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE) }
 
     @Volatile private var adblockEnabled: Boolean = (params["adblock"] as? Boolean) ?: true

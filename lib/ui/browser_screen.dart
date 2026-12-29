@@ -13,6 +13,7 @@ import '../core/engines/fast_transport.dart';
 import '../core/engines/perf_tools.dart';
 import '../core/engines/find_engine.dart';
 import '../core/engines/screenshot_engine.dart';
+import '../core/bridge_contracts.dart';
 import '../core/browser_models.dart';
 import '../core/native_bridge.dart';
 import '../core/engines/favicon_engine.dart';
@@ -3598,7 +3599,7 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
     if (!kIsWeb && Platform.isMacOS) {
       return RepaintBoundary(
         child: AppKitView(
-          viewType: 'com.aurex.browser/webview',
+          viewType: AurexBridgeContracts.webViewType,
           creationParams: _creationParams,
           creationParamsCodec: const StandardMessageCodec(),
           gestureRecognizers: _gestureRecognizers,
@@ -3608,7 +3609,7 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
     }
     return RepaintBoundary(
       child: PlatformViewLink(
-        viewType: 'com.aurex.browser/webview',
+        viewType: AurexBridgeContracts.webViewType,
         surfaceFactory: (context, controller) {
           final isPipHosted = widget.pipMode ||
               widget.ctrl.overlayHostedTabId == widget.tab.id;
@@ -3629,7 +3630,7 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
           if (perf.sdkInt >= 29) {
             controller = PlatformViewsService.initSurfaceAndroidView(
               id: params.id,
-              viewType: 'com.aurex.browser/webview',
+              viewType: AurexBridgeContracts.webViewType,
               layoutDirection: dir,
               creationParams: _creationParams,
               creationParamsCodec: const StandardMessageCodec(),
@@ -3638,7 +3639,7 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
           } else {
             controller = PlatformViewsService.initExpensiveAndroidView(
               id: params.id,
-              viewType: 'com.aurex.browser/webview',
+              viewType: AurexBridgeContracts.webViewType,
               layoutDirection: dir,
               creationParams: _creationParams,
               creationParamsCodec: const StandardMessageCodec(),

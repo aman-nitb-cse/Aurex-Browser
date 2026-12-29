@@ -628,7 +628,7 @@ class AurexInlinePlatformPlayer(
 ) : PlatformView, MethodChannel.MethodCallHandler {
 
     private val main = Handler(Looper.getMainLooper())
-    private val channel = MethodChannel(messenger, "com.aurex.browser/inline_player_$viewId")
+    private val channel = MethodChannel(messenger, AurexBridgeContracts.inlinePlayerChannel(viewId))
     private val useSurfaceView: Boolean = (params["useSurfaceView"] as? Boolean) ?: false
     private val allowPip: Boolean = (params["allowPip"] as? Boolean) ?: true
     private var currentTitle: String = (params["title"] as? String).orEmpty()

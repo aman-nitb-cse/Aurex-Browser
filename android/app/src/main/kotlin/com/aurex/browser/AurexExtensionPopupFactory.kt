@@ -368,7 +368,7 @@ private class AurexExtensionPopupView(
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val channel = MethodChannel(messenger, "com.aurex.browser/extension_popup_$viewId")
+    private val channel = MethodChannel(messenger, AurexBridgeContracts.extensionPopupChannel(viewId))
     private val extId = (params["extId"] as? String).orEmpty()
     private val popupRelPath = (params["popupPath"] as? String).orEmpty().removePrefix("/")
     private val activeTabUrl = (params["tabUrl"] as? String).orEmpty()

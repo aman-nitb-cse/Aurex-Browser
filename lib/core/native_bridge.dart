@@ -1,10 +1,11 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'bridge_contracts.dart';
 import 'rust_core_ffi.dart';
 
 class NativeBridge {
-  static const _ch = MethodChannel('com.aurex.browser/native');
+  static const _ch = MethodChannel(AurexBridgeContracts.nativeChannel);
   static final Set<void Function(bool onWifi)> _networkListeners = {};
   static final Set<void Function(Map<String, dynamic> info)> _networkProfileListeners = {};
   static final Set<void Function(bool charging)> _powerListeners = {};
@@ -1565,7 +1566,7 @@ class AurexWebViewController {
     void Function()? onDistractionClear,
     void Function(String selector, String label, bool isModal)? onDistractionHide,
   }) {
-    _ch = MethodChannel('com.aurex.browser/webview_$viewId');
+    _ch = MethodChannel(AurexBridgeContracts.webViewChannel(viewId));
     _ch.setMethodCallHandler((call) async {
       final m = (call.arguments as Map?) ?? const {};
       switch (call.method) {

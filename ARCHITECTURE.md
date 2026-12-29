@@ -57,7 +57,10 @@ Aurex-Browser/
 
 ## 2. Dart ↔ Kotlin Bridge Contracts
 
-All cross-layer communication runs over 4 explicit channels/PlatformViews. Any change to channel names, view types, or method names MUST stay in lockstep across Dart and Kotlin (centralized in Phase 2):
+All cross-layer communication runs over 4 explicit channels/PlatformViews, centralized in single-source-of-truth contract files:
+- **Dart**: `lib/core/bridge_contracts.dart` (`AurexBridgeContracts`)
+- **Kotlin**: `android/app/src/main/kotlin/com/aurex/browser/AurexBridgeContracts.kt` (`AurexBridgeContracts`)
+- **Lockstep Test**: `test/bridge_contracts_test.dart`
 
 | Channel / View Type | Kind | Dart Side | Kotlin Side |
 |---|---|---|---|
@@ -106,8 +109,8 @@ All cross-layer communication runs over 4 explicit channels/PlatformViews. Any c
 
 ## 5. Six-Phase Re-Organization Roadmap
 
-- **Phase 1 (Safety Net & Map)**: Fix analyzer errors/warnings, fix real download notification ID type bug, repair `aurex_e2e_test.dart`, and establish `ARCHITECTURE.md`.
-- **Phase 2 (Bridge Contracts)**: Centralize all Dart ↔ Kotlin MethodChannel and PlatformView identifiers into single-source-of-truth contract constants.
+- **Phase 1 (Safety Net & Map)** ✅: Fix analyzer errors/warnings, fix real download notification ID type bug, repair `aurex_e2e_test.dart`, and establish `ARCHITECTURE.md`.
+- **Phase 2 (Bridge Contracts)** ✅: Centralize all Dart ↔ Kotlin MethodChannel and PlatformView identifiers into single-source-of-truth contract constants (`bridge_contracts.dart` + `AurexBridgeContracts.kt` + lockstep test).
 - **Phase 3 (Kotlin Player Split)**: Split `AurexInlinePlayerFactory.kt` into focused, cohesive files under `player/` (package `com.aurex.browser`).
 - **Phase 4 (Kotlin WebView Split)**: Split `AurexWebViewFactory.kt` into focused, cohesive files under `webview/` (package `com.aurex.browser`).
 - **Phase 5 (Dart Modularization)**: Break down oversized Dart UI/controller files into clean feature-focused modules and part files without altering UI or animations.

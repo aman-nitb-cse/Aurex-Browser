@@ -5,6 +5,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import '../core/bridge_contracts.dart';
 import '../core/browser_controller.dart';
 import '../core/browser_models.dart';
 import '../core/engines/haptics_engine.dart';
@@ -1617,7 +1618,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     return RepaintBoundary(
       child: PlatformViewLink(
         key: ValueKey('video_surface_${widget.request.hashCode}'),
-        viewType: 'com.aurex.browser/inline_player',
+        viewType: AurexBridgeContracts.inlinePlayerViewType,
         surfaceFactory: (context, controller) => AndroidViewSurface(
           controller: controller as AndroidViewController,
           gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
@@ -1626,7 +1627,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
         onCreatePlatformView: (params) {
           return PlatformViewsService.initSurfaceAndroidView(
             id: params.id,
-            viewType: 'com.aurex.browser/inline_player',
+            viewType: AurexBridgeContracts.inlinePlayerViewType,
             layoutDirection: TextDirection.ltr,
             creationParams: {
               'url': first.url,
@@ -1654,7 +1655,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
           )
             ..addOnPlatformViewCreatedListener((viewId) {
               params.onPlatformViewCreated(viewId);
-              final ch = MethodChannel('com.aurex.browser/inline_player_$viewId');
+              final ch = MethodChannel(AurexBridgeContracts.inlinePlayerChannel(viewId));
               ch.setMethodCallHandler((call) async {
                 if (!mounted) return;
                 final m = (call.arguments as Map?) ?? const {};

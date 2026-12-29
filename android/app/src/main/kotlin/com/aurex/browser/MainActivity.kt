@@ -525,7 +525,7 @@ open class MainActivity : FlutterActivity(), PipHostActivity {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         flutterEngine.platformViewsController.registry.registerViewFactory(
-            "com.aurex.browser/webview",
+            AurexBridgeContracts.WEBVIEW_VIEW_TYPE,
             AurexWebViewFactory(this, flutterEngine.dartExecutor.binaryMessenger).also {
                 webViewFactory = it
                 if (!isStandalonePlayerActivity()) {
@@ -534,11 +534,11 @@ open class MainActivity : FlutterActivity(), PipHostActivity {
             }
         )
         flutterEngine.platformViewsController.registry.registerViewFactory(
-            "com.aurex.browser/inline_player",
+            AurexBridgeContracts.INLINE_PLAYER_VIEW_TYPE,
             AurexInlinePlayerFactory(flutterEngine.dartExecutor.binaryMessenger)
         )
         flutterEngine.platformViewsController.registry.registerViewFactory(
-            "com.aurex.browser/extension_popup",
+            AurexBridgeContracts.EXTENSION_POPUP_VIEW_TYPE,
             AurexExtensionPopupFactory(flutterEngine.dartExecutor.binaryMessenger)
         )
         AurexExtensionBackgroundHost.onBadgeChanged = { extId, text, bgColor ->
@@ -684,7 +684,7 @@ open class MainActivity : FlutterActivity(), PipHostActivity {
         ActiveInlinePlayerRegistry.onStateChanged = {
             runOnUiThread { refreshSystemPipParams() }
         }
-        nativeChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.aurex.browser/native").apply {
+        nativeChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AurexBridgeContracts.NATIVE_CHANNEL).apply {
             setMethodCallHandler { call, result ->
                 when (call.method) {
                     "consumeInitialUrl" -> {

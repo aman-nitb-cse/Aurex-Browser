@@ -7,6 +7,7 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart' as lgw;
+import '../core/bridge_contracts.dart';
 import '../core/browser_controller.dart';
 import '../core/browser_models.dart';
 import '../core/engines/central_media_controller.dart';
@@ -606,7 +607,7 @@ class _InlineMiniPlayerOverlayState extends State<InlineMiniPlayerOverlay>
     }
     return PlatformViewLink(
       key: ValueKey('inline_pip_${widget.data.id}'),
-      viewType: 'com.aurex.browser/inline_player',
+      viewType: AurexBridgeContracts.inlinePlayerViewType,
       surfaceFactory: (context, controller) => AndroidViewSurface(
         controller: controller as AndroidViewController,
         gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
@@ -615,7 +616,7 @@ class _InlineMiniPlayerOverlayState extends State<InlineMiniPlayerOverlay>
       onCreatePlatformView: (params) {
         return PlatformViewsService.initSurfaceAndroidView(
           id: params.id,
-          viewType: 'com.aurex.browser/inline_player',
+          viewType: AurexBridgeContracts.inlinePlayerViewType,
           layoutDirection: TextDirection.ltr,
           creationParams: {
             'url': widget.data.url,
@@ -633,7 +634,7 @@ class _InlineMiniPlayerOverlayState extends State<InlineMiniPlayerOverlay>
         )
           ..addOnPlatformViewCreatedListener((viewId) {
             params.onPlatformViewCreated(viewId);
-            final ch = MethodChannel('com.aurex.browser/inline_player_$viewId');
+            final ch = MethodChannel(AurexBridgeContracts.inlinePlayerChannel(viewId));
             ch.setMethodCallHandler((call) async {
               if (!mounted) return;
               if (call.method == 'onState' || call.method == 'onProgress') {
