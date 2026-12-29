@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.SystemClock
 import android.print.PrintManager
+import android.util.Log
 import android.view.MotionEvent
 import android.view.PixelCopy
 import android.view.SurfaceView
