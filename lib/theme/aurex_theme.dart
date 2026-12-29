@@ -1302,6 +1302,30 @@ class AurexTabsTransition {
   }
 }
 
+class _MorphCardRRectClipper extends CustomClipper<RRect> {
+  final double width;
+  final double height;
+  final double radius;
+
+  const _MorphCardRRectClipper({
+    required this.width,
+    required this.height,
+    required this.radius,
+  });
+
+  @override
+  RRect getClip(Size size) => RRect.fromRectAndRadius(
+        Rect.fromLTWH(0.0, 0.0, width, height),
+        Radius.circular(radius),
+      );
+
+  @override
+  bool shouldReclip(covariant _MorphCardRRectClipper oldClipper) =>
+      oldClipper.width != width ||
+      oldClipper.height != height ||
+      oldClipper.radius != radius;
+}
+
 class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
   final TabsZoomCardPayload? enterPayload;
   Rect? _resolvedEnterTargetRect;
@@ -1391,21 +1415,32 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
       return const SizedBox.shrink();
     }
     final clampedR = radius.clamp(0.0, 64.0);
-    return Positioned.fromRect(
-      rect: rect,
+    // Pure GPU Transform + ClipRRect over a fixed sourceSize box: zero per-frame
+    // Positioned/FittedBox layout passes while preserving exact top-center cover crop.
+    final scale = (rect.width / sourceSize.width).clamp(0.05, 4.0);
+    final clipH = (rect.height / scale).clamp(1.0, sourceSize.height);
+    final unscaledR = (clampedR / scale).clamp(0.0, 200.0);
+    final matrix = Matrix4.identity()
+      ..translateByDouble(rect.left, rect.top, 0.0, 1.0)
+      ..scaleByDouble(scale, scale, 1.0, 1.0);
+    return Positioned(
+      left: 0,
+      top: 0,
+      width: sourceSize.width,
+      height: sourceSize.height,
       child: IgnorePointer(
-        child: Opacity(
-          opacity: opacity,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(clampedR),
-            child: FittedBox(
-              fit: BoxFit.cover,
-              alignment: Alignment.topCenter,
-              child: SizedBox(
+        child: Transform(
+          alignment: Alignment.topLeft,
+          transform: matrix,
+          child: Opacity(
+            opacity: opacity,
+            child: ClipRRect(
+              clipper: _MorphCardRRectClipper(
                 width: sourceSize.width,
-                height: sourceSize.height,
-                child: cachedLayer,
+                height: clipH,
+                radius: unscaledR,
               ),
+              child: cachedLayer,
             ),
           ),
         ),
@@ -1444,31 +1479,34 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
           final topPad = MediaQuery.paddingOf(context).top;
           final defaultViewport = Rect.fromLTRB(0.0, topPad, size.width, size.height);
 
-          // Synchronized grid backdrop opacity + subtle depth scale with constant tree depth
-          // (RenderOpacity skips saveLayer at 1.0, and TabManagerSheet State never remounts).
-          final double gridOpacity;
+          final isDark = Theme.of(context).brightness == Brightness.dark;
+          final bgBase = isDark ? DaybreakWall.darkBase : DaybreakWall.lightBase;
+          // Opaque background from frame 1 + cheap scrim reveal instead of a full-screen
+          // Opacity saveLayer over TabManagerSheet (eliminates per-frame offscreen copy).
+          final double scrimAlpha;
+          final double baseAlpha;
           final double gridScale;
           if (isSettled) {
-            gridOpacity = raw >= 0.5 ? 1.0 : 0.0;
+            scrimAlpha = 0.0;
+            baseAlpha = raw >= 0.5 ? 1.0 : 0.0;
             gridScale = 1.0;
           } else if (isReverse) {
             final p = (1.0 - raw).clamp(0.0, 1.0);
-            final fadeT = ((p - 0.60) / 0.36).clamp(0.0, 1.0);
-            gridOpacity = (1.0 - Curves.easeInOut.transform(fadeT)).clamp(0.0, 1.0);
+            final fadeT = ((p - 0.62) / 0.38).clamp(0.0, 1.0);
+            scrimAlpha = (0.45 * Curves.easeOut.transform(p)).clamp(0.0, 0.45);
+            baseAlpha = (1.0 - Curves.easeInOut.transform(fadeT)).clamp(0.0, 1.0);
             gridScale = 1.0 - 0.045 * Curves.easeOut.transform(p);
           } else {
             final fadeT = (raw / 0.42).clamp(0.0, 1.0);
-            gridOpacity = Curves.easeOutCubic.transform(fadeT).clamp(0.0, 1.0);
+            scrimAlpha = (1.0 - Curves.easeOutCubic.transform(fadeT)).clamp(0.0, 1.0);
+            baseAlpha = 1.0;
             gridScale = 0.955 + 0.045 * _enterCurve.transform(raw);
           }
 
-          final backdropLayer = Opacity(
-            opacity: gridOpacity,
-            child: Transform.scale(
-              scale: gridScale,
-              alignment: Alignment.center,
-              child: pageChild,
-            ),
+          final backdropLayer = Transform.scale(
+            scale: gridScale,
+            alignment: Alignment.center,
+            child: pageChild,
           );
 
           Widget morphOverlay = const SizedBox.shrink();
@@ -1591,7 +1629,13 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
             fit: StackFit.expand,
             clipBehavior: Clip.none,
             children: [
+              if (baseAlpha > 0.005)
+                ColoredBox(color: bgBase.withValues(alpha: baseAlpha)),
               backdropLayer,
+              if (scrimAlpha > 0.005)
+                IgnorePointer(
+                  child: ColoredBox(color: bgBase.withValues(alpha: scrimAlpha)),
+                ),
               morphOverlay,
             ],
           );
