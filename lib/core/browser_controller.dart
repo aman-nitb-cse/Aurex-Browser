@@ -192,47 +192,51 @@ class BrowserController extends ChangeNotifier {
   final ValueNotifier<int> tabPreviewRevision = ValueNotifier<int>(0);
   final Map<int, Uint8List> _tabSnapshots = {};
   final Map<int, int> _tabSnapshotLastMs = {};
-  final Set<int> _tabSnapshotInFlight = {};
+  final Map<int, Future<void>> _tabSnapshotFutures = {};
 
   Uint8List? tabSnapshotFor(int tabId) => _tabSnapshots[tabId];
 
   void clearTabSnapshot(int tabId) {
     _tabSnapshots.remove(tabId);
     _tabSnapshotLastMs.remove(tabId);
-    _tabSnapshotInFlight.remove(tabId);
+    _tabSnapshotFutures.remove(tabId);
   }
 
-  Future<void> captureTabSnapshot(BrowserTab tab, {bool force = false, bool allowSurfaceCopy = false}) async {
+  Future<void> captureTabSnapshot(BrowserTab tab, {bool force = false, bool allowSurfaceCopy = false}) {
     if (tab.isHome || tab.isSleeping || tab.pageErrorCode != 0 || tab.pageErrorMessage != null) {
-      return;
+      return Future<void>.value();
     }
     final id = tab.id;
-    if (_tabSnapshotInFlight.contains(id)) return;
+    final inFlight = _tabSnapshotFutures[id];
+    if (inFlight != null) return inFlight;
     final now = DateTime.now().millisecondsSinceEpoch;
     if (!force) {
       final prev = _tabSnapshotLastMs[id] ?? 0;
-      if (now - prev < 900) return;
+      if (now - prev < 900) return Future<void>.value();
     }
     final wv = webControllers[id];
-    if (wv == null) return;
-    _tabSnapshotInFlight.add(id);
-    try {
-      final bytes = await wv.captureSnapshot(maxWidth: 360, allowSurfaceCopy: allowSurfaceCopy);
-      if (bytes != null && bytes.isNotEmpty && tabs.any((t) => t.id == id)) {
-        _tabSnapshots.remove(id);
-        _tabSnapshots[id] = bytes;
-        _tabSnapshotLastMs[id] = DateTime.now().millisecondsSinceEpoch;
-        while (_tabSnapshots.length > 28) {
-          final oldestKey = _tabSnapshots.keys.first;
-          if (oldestKey == id) break;
-          _tabSnapshots.remove(oldestKey);
-          _tabSnapshotLastMs.remove(oldestKey);
+    if (wv == null) return Future<void>.value();
+    final future = () async {
+      try {
+        final bytes = await wv.captureSnapshot(maxWidth: 360, allowSurfaceCopy: allowSurfaceCopy);
+        if (bytes != null && bytes.isNotEmpty && tabs.any((t) => t.id == id)) {
+          _tabSnapshots.remove(id);
+          _tabSnapshots[id] = bytes;
+          _tabSnapshotLastMs[id] = DateTime.now().millisecondsSinceEpoch;
+          while (_tabSnapshots.length > 28) {
+            final oldestKey = _tabSnapshots.keys.first;
+            if (oldestKey == id) break;
+            _tabSnapshots.remove(oldestKey);
+            _tabSnapshotLastMs.remove(oldestKey);
+          }
+          tabPreviewRevision.value++;
         }
-        tabPreviewRevision.value++;
+      } finally {
+        _tabSnapshotFutures.remove(id);
       }
-    } finally {
-      _tabSnapshotInFlight.remove(id);
-    }
+    }();
+    _tabSnapshotFutures[id] = future;
+    return future;
   }
   final ValueNotifier<int> mediaRevision = ValueNotifier<int>(0);
   final ValueNotifier<int> settingsRevision = ValueNotifier<int>(0);

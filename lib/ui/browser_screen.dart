@@ -426,7 +426,10 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
   Future<void> _openTabs({double fromSwipeFrac = 0.0}) async {
     if (_openingTabs || ModalRoute.of(context)?.isCurrent != true) return;
     _openingTabs = true;
+    ImageInfo? decodedInfo;
+    var pushed = false;
     try {
+      final sw = Stopwatch()..start();
       if (_editingUrl) _stopEditing();
       if (_menuOpen || _qualityOpen) {
         setState(() {
@@ -437,39 +440,53 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
       final focused = widget.ctrl.focusedTab;
       final viewportRect = _currentWebViewportRect();
       final isDark = Theme.of(context).brightness == Brightness.dark;
-      Uint8List? snap = focused.isHome ? null : widget.ctrl.tabSnapshotFor(focused.id);
+      final cachedBefore = focused.isHome ? null : widget.ctrl.tabSnapshotFor(focused.id);
+      Uint8List? snap = cachedBefore;
       if (!focused.isHome) {
+        debugPrint('[AurexTiming][WebToTabs] capture_start tab=${focused.id}');
         try {
-          await widget.ctrl
-              .captureTabSnapshot(focused, force: true, allowSurfaceCopy: true)
-              .timeout(const Duration(milliseconds: 90));
+          await widget.ctrl.captureTabSnapshot(
+            focused,
+            force: true,
+            allowSurfaceCopy: true,
+          );
         } catch (_) {}
         if (!mounted) return;
-        snap = widget.ctrl.tabSnapshotFor(focused.id) ?? snap;
+        snap = widget.ctrl.tabSnapshotFor(focused.id) ?? cachedBefore;
+        final usedFallback = snap != null && identical(snap, cachedBefore);
+        debugPrint(
+          '[AurexTiming][WebToTabs] capture_done=${sw.elapsedMilliseconds}ms bytes=${snap?.length ?? 0} fallback=$usedFallback',
+        );
         if (snap != null && snap.isNotEmpty) {
-          try {
-            await precacheImage(MemoryImage(snap), context)
-                .timeout(const Duration(milliseconds: 35));
-          } catch (_) {}
+          decodedInfo = await TabsZoomCardPayload.decodeSnapshot(snap, context);
+          if (!mounted) return;
+          debugPrint(
+            '[AurexTiming][WebToTabs] decode_done=${sw.elapsedMilliseconds}ms ok=${decodedInfo != null} size=${decodedInfo?.image.width ?? 0}x${decodedInfo?.image.height ?? 0}',
+          );
         }
       }
       if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
       final clampedFrac = fromSwipeFrac.clamp(0.0, 1.0);
+      debugPrint('[AurexTiming][WebToTabs] route_push=${sw.elapsedMilliseconds}ms');
+      pushed = true;
       unawaited(Navigator.push<void>(
         context,
         AurexPageRoute.tabsZoom(
           TabManagerSheet(ctrl: widget.ctrl),
           enterPayload: TabsZoomCardPayload(
-            snapshot: snap,
+            snapshot: decodedInfo != null ? snap : null,
+            decodedImage: decodedInfo,
             viewportRect: viewportRect,
             startScale: 1.0 - 0.16 * clampedFrac,
             startTranslateY: -26.0 * clampedFrac,
             cardRadius: 13.0,
             fallbackBg: isDark ? const Color(0xFF0E121E) : const Color(0xFFF2F5FB),
+            timingWatch: sw,
           ),
         ),
       ));
     } finally {
+      if (!pushed) decodedInfo?.dispose();
       _openingTabs = false;
     }
   }

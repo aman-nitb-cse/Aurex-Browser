@@ -1198,23 +1198,69 @@ class _AurexPlayerPageRoute<T> extends PageRouteBuilder<T> {
 }
 
 class TabsZoomCardPayload {
+  static const int snapshotCacheWidth = 540;
+
   final Uint8List? snapshot;
+  final ImageInfo? decodedImage;
   final Rect? cardRect;
   final Rect? viewportRect;
   final double startScale;
   final double startTranslateY;
   final double cardRadius;
   final Color fallbackBg;
+  final Stopwatch? timingWatch;
+  bool _disposed = false;
 
-  const TabsZoomCardPayload({
+  TabsZoomCardPayload({
     this.snapshot,
+    this.decodedImage,
     this.cardRect,
     this.viewportRect,
     this.startScale = 1.0,
     this.startTranslateY = 0.0,
     this.cardRadius = kCardRadius,
     this.fallbackBg = const Color(0xFF0E121E),
+    this.timingWatch,
   });
+
+  /// Canonical resized ImageProvider shared across Web->Tabs, TabManagerSheet grid cards,
+  /// and Tabs->Web so all three hit the exact same Flutter ImageCache key.
+  static ImageProvider<Object> imageProviderFor(Uint8List bytes) =>
+      ResizeImage.resizeIfNeeded(snapshotCacheWidth, null, MemoryImage(bytes));
+
+  /// Awaits the real ImageStream decode callback for [bytes] using the canonical
+  /// [imageProviderFor] key and returns a cloned [ImageInfo] ready for synchronous
+  /// first-frame painting via [RawImage].
+  static Future<ImageInfo?> decodeSnapshot(Uint8List bytes, BuildContext context) {
+    if (bytes.isEmpty) return Future<ImageInfo?>.value(null);
+    final provider = imageProviderFor(bytes);
+    final config = createLocalImageConfiguration(context);
+    final stream = provider.resolve(config);
+    final completer = Completer<ImageInfo?>();
+    late final ImageStreamListener listener;
+    listener = ImageStreamListener(
+      (ImageInfo info, bool synchronousCall) {
+        stream.removeListener(listener);
+        if (!completer.isCompleted) {
+          completer.complete(info.clone());
+        }
+      },
+      onError: (Object error, StackTrace? stackTrace) {
+        stream.removeListener(listener);
+        if (!completer.isCompleted) {
+          completer.complete(null);
+        }
+      },
+    );
+    stream.addListener(listener);
+    return completer.future;
+  }
+
+  void disposeDecodedImage() {
+    if (_disposed) return;
+    _disposed = true;
+    decodedImage?.dispose();
+  }
 }
 
 class AurexTabsTransition {
@@ -1233,6 +1279,7 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
   Widget? _cachedEnterLayer;
   Widget? _cachedExitLayer;
   TabsZoomCardPayload? _cachedExitPayloadRef;
+  bool _loggedEnterFirstFrame = false;
 
   // Fluid iOS-style ease-out: smooth launch without a jarring Frame-1 teleport,
   // gliding cleanly to rest at the exact card or viewport rect.
@@ -1261,20 +1308,33 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
       return _cachedExitLayer!;
     }
     final bytes = payload.snapshot;
+    final decoded = payload.decodedImage;
+    final Widget imageWidget;
+    if (decoded != null) {
+      // Pre-decoded ui.Image paints synchronously on frame 0 — zero blank/dark frame.
+      imageWidget = RawImage(
+        image: decoded.image,
+        fit: BoxFit.cover,
+        alignment: Alignment.topCenter,
+        filterQuality: FilterQuality.medium,
+      );
+    } else if (bytes != null && bytes.isNotEmpty) {
+      imageWidget = Image(
+        image: TabsZoomCardPayload.imageProviderFor(bytes),
+        fit: BoxFit.cover,
+        alignment: Alignment.topCenter,
+        gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
+      );
+    } else {
+      imageWidget = const SizedBox.shrink();
+    }
     final layer = RepaintBoundary(
       child: Stack(
         fit: StackFit.expand,
         children: [
           ColoredBox(color: payload.fallbackBg),
-          if (bytes != null && bytes.isNotEmpty)
-            Image.memory(
-              bytes,
-              fit: BoxFit.cover,
-              alignment: Alignment.topCenter,
-              cacheWidth: 540,
-              gaplessPlayback: true,
-              filterQuality: FilterQuality.medium,
-            ),
+          imageWidget,
         ],
       ),
     );
@@ -1389,8 +1449,8 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
             final exit = _resolvedExitCard;
             final startRect = exit?.cardRect;
             final hasSnap = exit != null &&
-                exit.snapshot != null &&
-                exit.snapshot!.isNotEmpty &&
+                (exit.decodedImage != null ||
+                    (exit.snapshot != null && exit.snapshot!.isNotEmpty)) &&
                 startRect != null;
             if (hasSnap) {
               final endRect = exit.viewportRect ??
@@ -1412,7 +1472,21 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
             }
           } else {
             final enter = enterPayload;
-            if (enter != null && enter.snapshot != null && enter.snapshot!.isNotEmpty) {
+            final hasEnterImage = enter != null &&
+                (enter.decodedImage != null ||
+                    (enter.snapshot != null && enter.snapshot!.isNotEmpty));
+            if (hasEnterImage) {
+              if (!_loggedEnterFirstFrame) {
+                _loggedEnterFirstFrame = true;
+                final sw = enter.timingWatch;
+                final firstRaw = raw;
+                final hasDecoded = enter.decodedImage != null;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  debugPrint(
+                    '[AurexTiming][WebToTabs] first_frame_painted=${sw?.elapsedMilliseconds ?? -1}ms anim_raw=${firstRaw.toStringAsFixed(3)} decoded=$hasDecoded',
+                  );
+                });
+              }
               final v = _enterCurve.transform(raw);
               if (!_enterTargetRectExact) {
                 if (enter.cardRect != null) {
@@ -1491,6 +1565,7 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
     _cachedEnterLayer = null;
     _cachedExitLayer = null;
     _cachedExitPayloadRef = null;
+    _loggedEnterFirstFrame = false;
     AurexHaptics.windowOpen();
     return super.didPush();
   }
@@ -1503,6 +1578,9 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
 
   @override
   void dispose() {
+    enterPayload?.disposeDecodedImage();
+    _resolvedExitCard?.disposeDecodedImage();
+    AurexTabsTransition.exitCard?.disposeDecodedImage();
     AurexTabsTransition.exitCard = null;
     _resolvedEnterTargetRect = null;
     _enterTargetRectExact = false;
