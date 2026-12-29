@@ -2,7 +2,7 @@
 
 Aurex Browser is a high-performance Android browser built with a three-layer architecture:
 - **Flutter / Dart (`lib/`)**: Liquid Glass UI (`liquid_glass_widgets v1.32.1`), state management, tab/download/media orchestration, and extractors (~107k LOC).
-- **Android / Kotlin (`android/app/src/main/kotlin/com/aurex/browser/`)**: Native WebView host, Media3/ExoPlayer inline video player, PiP & background media services, AdBlocker/FilterEngine, extension runtime, and download service (~45k LOC, 54 files).
+- **Android / Kotlin (`android/app/src/main/kotlin/com/aurex/browser/`)**: Native WebView host, Media3/ExoPlayer inline video player, PiP & background media services, AdBlocker/FilterEngine, extension runtime, and download service (~45k LOC, 59 files).
 - **Rust FFI (`lib/core/rust_core_ffi.dart`)**: High-speed native parsing, filtering, and crypto/data primitives compiled for `arm64-v8a`.
 
 ---
@@ -41,6 +41,12 @@ Aurex-Browser/
 │   ├── MainActivity.kt              # FlutterActivity + com.aurex.browser/native handler
 │   ├── AurexBridgeContracts.kt      # Single-source-of-truth MethodChannel & PlatformView IDs
 │   ├── AurexWebViewFactory.kt       # PlatformView factory & JS/native bridge for tabs
+│   ├── webview/                     # Cohesive WebView modules (package com.aurex.browser)
+│   │   ├── AurexWebViewUaHelper.kt       # Chrome version detection, UA presets, Client Hints & Accept-Language
+│   │   ├── AurexWebViewBootScripts.kt    # Document-start JS boot script assembly (dark, guard, sniff, PiP)
+│   │   ├── AurexWebViewMediaSniffer.kt   # Stream URL classification, unwanted filter & HTTP Range prober
+│   │   ├── AurexExtensionPageShim.kt     # chrome.*/browser.* extension page shim & blob download JS
+│   │   └── AurexWebViewSnapshotter.kt    # Tab snapshot capture (webView.draw + PixelCopy fallback)
 │   ├── AurexWebView.kt              # Customized WebView subclass & touch/scroll handling
 │   ├── AurexWebScripts.kt           # Injected web scripts (dark mode, media hooks, etc.)
 │   ├── AurexPipScripts.kt           # Media/PiP scripts & strict Fit/Crop/Fill video framing
@@ -98,7 +104,7 @@ All cross-layer communication runs over 4 explicit channels/PlatformViews, centr
 ## 4. Oversized Files Targeted for Modularization
 
 ### Kotlin (Top Targets)
-- `AurexWebViewFactory.kt` (~4,376 LOC) → Phase 4 split into cohesive `webview/` files (same package `com.aurex.browser`)
+- `AurexWebViewFactory.kt` (4,376 → 3,515 LOC) ✅ → Split into cohesive `webview/` modules (`AurexWebViewUaHelper.kt`, `AurexWebViewBootScripts.kt`, `AurexWebViewMediaSniffer.kt`, `AurexExtensionPageShim.kt`, `AurexWebViewSnapshotter.kt`) in package `com.aurex.browser`
 - `AurexInlinePlayerFactory.kt` (2,569 → 1,822 LOC) ✅ → Split into cohesive `player/` modules (`AurexLocalDataSources.kt`, `SeamlessPlayerHandoff.kt`, `ActiveInlinePlayerRegistry.kt`, `AurexPlayerMediaHelpers.kt`) in package `com.aurex.browser`
 
 ### Dart (Top Targets — Phase 5)
@@ -118,6 +124,6 @@ All cross-layer communication runs over 4 explicit channels/PlatformViews, centr
 - **Phase 1 (Safety Net & Map)** ✅: Fix analyzer errors/warnings, fix real download notification ID type bug, repair `aurex_e2e_test.dart`, and establish `ARCHITECTURE.md`.
 - **Phase 2 (Bridge Contracts)** ✅: Centralize all Dart ↔ Kotlin MethodChannel and PlatformView identifiers into single-source-of-truth contract constants (`bridge_contracts.dart` + `AurexBridgeContracts.kt` + lockstep test).
 - **Phase 3 (Kotlin Player Split)** ✅: Split `AurexInlinePlayerFactory.kt` (2,569 → 1,822 LOC) into focused, cohesive modules under `player/` (`AurexLocalDataSources.kt`, `SeamlessPlayerHandoff.kt`, `ActiveInlinePlayerRegistry.kt`, `AurexPlayerMediaHelpers.kt`) while keeping `package com.aurex.browser`.
-- **Phase 4 (Kotlin WebView Split)**: Split `AurexWebViewFactory.kt` into focused, cohesive files under `webview/` (package `com.aurex.browser`).
+- **Phase 4 (Kotlin WebView Split)** ✅: Split `AurexWebViewFactory.kt` (4,376 → 3,515 LOC) into focused, cohesive modules under `webview/` (`AurexWebViewUaHelper.kt`, `AurexWebViewBootScripts.kt`, `AurexWebViewMediaSniffer.kt`, `AurexExtensionPageShim.kt`, `AurexWebViewSnapshotter.kt`) while keeping `package com.aurex.browser`.
 - **Phase 5 (Dart Modularization)**: Break down oversized Dart UI/controller files into clean feature-focused modules and part files without altering UI or animations.
 - **Phase 6 (Final Hygiene)**: Dead-code cleanup, import/lint sweep, and final `ARCHITECTURE.md` update.

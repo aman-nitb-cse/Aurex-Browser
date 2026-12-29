@@ -7,7 +7,6 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Rect
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -18,8 +17,6 @@ import android.os.SystemClock
 import android.print.PrintManager
 import android.util.Log
 import android.view.MotionEvent
-import android.view.PixelCopy
-import android.view.SurfaceView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -41,7 +38,6 @@ import android.webkit.WebViewClient
 import androidx.core.content.ContextCompat
 import androidx.webkit.ScriptHandler
 import androidx.webkit.ProfileStore
-import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -53,10 +49,7 @@ import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.Locale
@@ -454,31 +447,8 @@ class AurexPlatformWebView(
     private val autoRedirectUrls = HashSet<String>()
     @Volatile private var websiteLangTag: String = (params["websiteLang"] as? String).orEmpty().trim()
 
-    private fun formatAcceptLanguageHeader(rawTag: String): String? {
-        val tag = rawTag.trim()
-        if (tag.isEmpty() || tag.equals("auto", true)) return null
-        val base = tag.substringBefore('-')
-        val sb = StringBuilder(tag)
-        if (base != tag) sb.append(',').append(base).append(";q=0.9")
-        if (!base.equals("en", true)) sb.append(",en;q=0.5")
-        return sb.toString()
-    }
-
-    private fun websiteLanguageJs(): String {
-        val tag = websiteLangTag.trim()
-        if (tag.isEmpty() || tag.equals("auto", true)) return ""
-        val safeTag = tag.replace(SAFE_TAG_RE, "")
-        if (safeTag.isEmpty()) return ""
-        val base = safeTag.substringBefore('-')
-        val langsJs = if (base != safeTag) "['$safeTag','$base']" else "['$safeTag']"
-        return "(function(){try{var L=$langsJs;" +
-            "Object.defineProperty(Navigator.prototype,'language',{get:function(){return L[0];},configurable:true});" +
-            "Object.defineProperty(Navigator.prototype,'languages',{get:function(){return L.slice();},configurable:true});" +
-            "}catch(e){}})();"
-    }
-
     private fun injectWebsiteLanguageScript() {
-        val js = websiteLanguageJs()
+        val js = AurexWebViewUaHelper.websiteLanguageJs(websiteLangTag)
         if (js.isNotEmpty()) runCatching { webView.evaluateJavascript(js, null) }
     }
     @Volatile private var textZoomPercent: Int = ((params["textZoom"] as? Number)?.toInt() ?: 100).coerceIn(60, 200)
@@ -570,19 +540,6 @@ class AurexPlatformWebView(
     private var ptrStartY = 0f
     private var ptrDownAtMs = 0L
     private var ptrLastSent = 0f
-
-    private val chromeFullVer: String get() = cachedChromeFullVer
-    private val chromeMajor: String get() = cachedChromeMajor
-
-    private val mobileUa: String
-        get() = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeMajor.0.0.0 Mobile Safari/537.36"
-
-    private val desktopUa: String
-        get() = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeMajor.0.0.0 Safari/537.36"
-
-    private val safariIosUa: String = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
-
-    private val firefoxUa: String = "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0"
 
     init {
         factory.register(viewId, this)
@@ -682,7 +639,7 @@ class AurexPlatformWebView(
                 "https://.youtube.com",
                 "PREF=$prefVal; Domain=.youtube.com; Path=/; Max-Age=31536000; SameSite=Lax"
             )
-            MEDIA_PROBE_EXEC.execute { runCatching { cm.flush() } }
+            AurexWebViewMediaSniffer.MEDIA_PROBE_EXEC.execute { runCatching { cm.flush() } }
         }
     }
 
@@ -699,7 +656,7 @@ class AurexPlatformWebView(
             if (gpcEnabled) hdr["Sec-GPC"] = "1"
             if (dntEnabled) hdr["DNT"] = "1"
         }
-        formatAcceptLanguageHeader(websiteLangTag)?.let { hdr["Accept-Language"] = it }
+        AurexWebViewUaHelper.formatAcceptLanguageHeader(websiteLangTag)?.let { hdr["Accept-Language"] = it }
         cancelPendingRetry()
         activeErrorOnCurrentLoad = false
         webView.stopLoading()
@@ -767,104 +724,12 @@ class AurexPlatformWebView(
             if (gpcEnabled) hdr["Sec-GPC"] = "1"
             if (dntEnabled) hdr["DNT"] = "1"
         }
-        formatAcceptLanguageHeader(websiteLangTag)?.let { hdr["Accept-Language"] = it }
+        AurexWebViewUaHelper.formatAcceptLanguageHeader(websiteLangTag)?.let { hdr["Accept-Language"] = it }
         webView.loadUrl(url, hdr)
     }
 
-    private fun buildBrandList(): List<UserAgentMetadata.BrandVersion> = listOf(
-        UserAgentMetadata.BrandVersion.Builder().setBrand("Chromium").setMajorVersion(chromeMajor).setFullVersion(chromeFullVer).build(),
-        UserAgentMetadata.BrandVersion.Builder().setBrand("Google Chrome").setMajorVersion(chromeMajor).setFullVersion(chromeFullVer).build(),
-        UserAgentMetadata.BrandVersion.Builder().setBrand("Not(A:Brand").setMajorVersion("24").setFullVersion("24.0.0.0").build()
-    )
-
-    private data class ResolvedUaConfig(
-        val targetUa: String,
-        val preferredOverrideUa: String?,
-        val isDesktop: Boolean,
-        val isChrome: Boolean,
-        val allowOnHandsOff: Boolean,
-        val key: String
-    )
-
-    private fun resolveUaConfig(targetUrl: String): ResolvedUaConfig {
-        val forceCwsDesktop = AurexWebStoreBridge.isChromeWebStoreUrl(targetUrl)
-        val preset = uaPreset.lowercase(Locale.US)
-        val hasExplicitPreset = preset != "auto" && preset.isNotBlank()
-        return when {
-            forceCwsDesktop -> ResolvedUaConfig(
-                targetUa = desktopUa,
-                preferredOverrideUa = desktopUa,
-                isDesktop = true,
-                isChrome = true,
-                allowOnHandsOff = false,
-                key = "cws_desktop|$desktopUa"
-            )
-            preset == "chrome_desktop" -> ResolvedUaConfig(
-                targetUa = desktopUa,
-                preferredOverrideUa = desktopUa,
-                isDesktop = true,
-                isChrome = true,
-                allowOnHandsOff = true,
-                key = "chrome_desktop|$desktopUa"
-            )
-            preset == "chrome_mobile" -> ResolvedUaConfig(
-                targetUa = mobileUa,
-                preferredOverrideUa = mobileUa,
-                isDesktop = false,
-                isChrome = true,
-                allowOnHandsOff = true,
-                key = "chrome_mobile|$mobileUa"
-            )
-            preset == "safari_ios" -> ResolvedUaConfig(
-                targetUa = safariIosUa,
-                preferredOverrideUa = safariIosUa,
-                isDesktop = false,
-                isChrome = false,
-                allowOnHandsOff = true,
-                key = "safari_ios|$safariIosUa"
-            )
-            preset == "firefox" -> ResolvedUaConfig(
-                targetUa = firefoxUa,
-                preferredOverrideUa = firefoxUa,
-                isDesktop = false,
-                isChrome = false,
-                allowOnHandsOff = true,
-                key = "firefox|$firefoxUa"
-            )
-            preset == "custom" && customUaString.isNotBlank() -> {
-                val cUa = customUaString
-                val isDesk = !cUa.contains("Mobile", ignoreCase = true) && !cUa.contains("Android", ignoreCase = true) && !cUa.contains("iPhone", ignoreCase = true)
-                val isChr = cUa.contains("Chrome/", ignoreCase = true) && !cUa.contains("Firefox/", ignoreCase = true)
-                ResolvedUaConfig(
-                    targetUa = cUa,
-                    preferredOverrideUa = cUa,
-                    isDesktop = isDesk,
-                    isChrome = isChr,
-                    allowOnHandsOff = true,
-                    key = "custom|$cUa"
-                )
-            }
-            desktopMode -> ResolvedUaConfig(
-                targetUa = desktopUa,
-                preferredOverrideUa = desktopUa,
-                isDesktop = true,
-                isChrome = true,
-                allowOnHandsOff = hasExplicitPreset,
-                key = "auto_desktop|$desktopUa"
-            )
-            else -> ResolvedUaConfig(
-                targetUa = mobileUa,
-                preferredOverrideUa = null,
-                isDesktop = false,
-                isChrome = true,
-                allowOnHandsOff = false,
-                key = "auto_mobile|$mobileUa"
-            )
-        }
-    }
-
     private fun applyUaAndHints(targetUrl: String = currentPageUrl) {
-        val cfg = resolveUaConfig(targetUrl)
+        val cfg = AurexWebViewUaHelper.resolveUaConfig(targetUrl, uaPreset, customUaString, desktopMode)
         val host = runCatching { Uri.parse(targetUrl).host }.getOrNull()
         val handsOff = if (host.isNullOrBlank()) currentPageHandsOff else AurexAdBlocker.isHandsOffHost(host)
         val effectiveKey = "${cfg.key}|ho=$handsOff"
@@ -881,37 +746,7 @@ class AurexPlatformWebView(
         if (webView.settings.userAgentString != cfg.targetUa) {
             webView.settings.userAgentString = cfg.targetUa
         }
-        runCatching {
-            if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
-                val b = UserAgentMetadata.Builder()
-                    .setMobile(!cfg.isDesktop)
-                if (cfg.isChrome) {
-                    b.setBrandVersionList(buildBrandList())
-                        .setFullVersion(chromeFullVer)
-                    if (cfg.isDesktop) {
-                        b.setPlatform("Windows")
-                            .setPlatformVersion("15.0.0")
-                            .setArchitecture("x86")
-                            .setModel("")
-                            .setBitness(64)
-                            .setWow64(false)
-                    } else {
-                        b.setPlatform("Android")
-                            .setPlatformVersion("${Build.VERSION.RELEASE}.0.0")
-                    }
-                } else {
-                    val isIos = cfg.targetUa.contains("iPhone", ignoreCase = true) || cfg.targetUa.contains("iPad", ignoreCase = true)
-                    val plat = when {
-                        isIos -> "iOS"
-                        cfg.isDesktop -> "Windows"
-                        else -> "Android"
-                    }
-                    b.setBrandVersionList(emptyList())
-                        .setPlatform(plat)
-                }
-                WebSettingsCompat.setUserAgentMetadata(webView.settings, b.build())
-            }
-        }
+        AurexWebViewUaHelper.applyUaMetadata(webView.settings, cfg)
     }
 
     private fun applyNativeDarkSettings(enabled: Boolean) {
@@ -1019,13 +854,7 @@ class AurexPlatformWebView(
         applyNativeDarkSettings(darkWebEnabled)
         runCatching {
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-                val preDarkBootJs = """(function(){try{if(window!==window.top)return;var B=window.AurexDark;if(!B||typeof B.cfg!=='function')return;var h=(location.hostname||'').toLowerCase();var raw=B.cfg(h);window.__axPreDarkCfg={h:h,raw:raw||''};if(!raw)return;var c=JSON.parse(raw);if(!c)return;window.__axWantScheme=c.on?'dark':(c.light?'light':'');if(!window.__axMatchMediaHooked&&typeof window.matchMedia==='function'){window.__axMatchMediaHooked=true;var oMM=window.matchMedia.bind(window);window.matchMedia=function(q){var res=oMM(q);if(typeof q==='string'&&/prefers-color-scheme/i.test(q)){var sc=window.__axWantScheme;if(sc==='dark'||sc==='light'){var want=(sc==='dark'&&/dark/i.test(q))||(sc==='light'&&/light/i.test(q));try{return {matches:want,media:q,onchange:null,addListener:function(){},removeListener:function(){},addEventListener:function(){},removeEventListener:function(){},dispatchEvent:function(){return false;}};}catch(e){}}}return res;};}if(!c.on||c.mode==='off')return;var bg=c.bg||'#121418',sf=c.sf||'#191D24',bd=c.bd||'#2E3542',fg=c.fg||'#ECEFF4',mu=c.mu||'#A6B0C2',lk=c.lk||'#7CC0FF';var isYt=/(^|\.)youtube\.com$/i.test(h);var isWiki=/(^|\.)(wikipedia|wikimedia|wiktionary|wikiquote|wikibooks|wikisource|wikinews|wikiversity|wikivoyage|wikidata|mediawiki)\.org$/i.test(h);if(isWiki){try{document.documentElement.classList.remove('skin-theme-clientpref-day','skin-theme-clientpref-os');document.documentElement.classList.add('skin-theme-clientpref-night');}catch(e){}}var css='';if(c.mode==='filter'&&!c.nativeDark){var inv=c.preset==='oled'?'1.00':(c.preset==='sepia'?'0.90':'0.895');var br=(typeof c.br==='number'?c.br:1).toFixed(2),ct=(typeof c.ct==='number'?c.ct:1.05).toFixed(2);var sp=c.preset==='sepia'?Math.max(c.sp||0,0.28):(c.preset==='oled'&&(c.sp||0)<=0.05?0:(c.sp||0));var gs=c.gs||0;var flt='invert('+inv+') hue-rotate(180deg) brightness('+br+') contrast('+ct+')'+(sp>0.01?' sepia('+sp.toFixed(2)+')':'')+(gs>0.01?' grayscale('+gs.toFixed(2)+')':'');css='html,:root{color-scheme:dark!important;background-color:'+bg+'!important;filter:'+flt+'!important;}body{background-color:#ffffff!important;}img,video,canvas,iframe,embed,object,svg image,[role="img"]{filter:invert(1) hue-rotate(180deg)!important;}picture img,picture video,iframe img,svg svg,video:fullscreen{filter:none!important;}';}else{css='html,:root{color-scheme:dark!important;background-color:'+bg+'!important;color:'+fg+'!important;}body{background-color:'+bg+'!important;color:'+fg+'!important;}';if(!c.nativeDark&&c.mode!=='nativeOnly'){var EX=':not(img):not(video):not(picture):not(canvas):not(svg):not(iframe):not([role="img"]):not([data-ax-sb]):not(.__axSbLayer):not(.__axSbMark):not([data-ax-d])';css+=':where(main,section,article,aside,div,table,thead,tbody,tfoot,tr,td,ul,ol,li,dl,dd,dt,form,fieldset,details,summary,blockquote,figure,figcaption)'+EX+'{background-color:'+bg+'!important;color:'+fg+'!important;border-color:'+bd+'!important;}'+':where(header,nav,footer,th,thead tr,tr:nth-child(even),input,textarea,select,button,pre,code,dialog,[role="dialog"],[role="menu"])'+EX+'{background-color:'+sf+'!important;color:'+fg+'!important;border-color:'+bd+'!important;}'+'a:link:not([data-ax-d]){color:'+lk+'!important;}';}if(isYt){try{document.documentElement.setAttribute('dark','');}catch(e){}css+='ytm-app{background-color:'+bg+'!important;color:'+fg+'!important;--yt-spec-base-background:'+bg+'!important;--yt-spec-raised-background:'+sf+'!important;--yt-spec-menu-background:'+sf+'!important;--yt-spec-text-primary:'+fg+'!important;--yt-spec-text-secondary:'+mu+'!important;--yt-spec-icon-active-other:'+fg+'!important;--yt-spec-10-percent-layer:'+bd+'!important;}';}}var _pdOk=false;if(typeof CSSStyleSheet==='function'&&'adoptedStyleSheets' in document){try{var _pdS=window.__axPreDarkSheet||(window.__axPreDarkSheet=new CSSStyleSheet());_pdS.replaceSync(css);if(document.adoptedStyleSheets.indexOf(_pdS)<0)document.adoptedStyleSheets=document.adoptedStyleSheets.concat([_pdS]);_pdOk=true;}catch(eS){}}if(!_pdOk){var _insPd=function(){try{if(!document.head)return;var s=document.getElementById('__ax_pre_dark');if(!s){s=document.createElement('style');s.id='__ax_pre_dark';s.textContent=css;document.head.appendChild(s);}}catch(e){}};if(document.head)_insPd();else document.addEventListener('DOMContentLoaded',_insPd,{once:true});}}catch(e){}})();"""
-                val genScript = AurexAdBlocker.genericScript()
-                val noTapHighlightJs = """(function(){try{var css='*,*::before,*::after{-webkit-tap-highlight-color:transparent!important;tap-highlight-color:transparent!important;}';if(typeof CSSStyleSheet==='function'&&'adoptedStyleSheets' in document){try{var sh=new CSSStyleSheet();sh.replaceSync(css);document.adoptedStyleSheets=document.adoptedStyleSheets.concat([sh]);return;}catch(eS){}}function add(){if(!document.head||document.getElementById('__ax_no_tap_hl'))return;var s=document.createElement('style');s.id='__ax_no_tap_hl';s.textContent=css;document.head.appendChild(s);}if(document.head)add();else document.addEventListener('DOMContentLoaded',add,{once:true});}catch(e){}})();"""
-                val videoVisGuardJs = """(function(){try{if(window.__axVidVisGuard)return;window.__axVidVisGuard=1;var h=(location.hostname||'').toLowerCase();var isYt=/(^|\.)youtu(\.be|be(-nocookie)?\.com)$/.test(h);if(!isYt)return;var ID='__ax_vid_vis_guard';var SKIP=':not(.progress-bar-line):not(.progress-bar-played):not(.progress-bar-loaded):not(.progress-bar-playhead-dot):not([class*="progress-bar-"]):not([class*="ytProgressBar"]):not(.ytp-play-progress):not(.ytp-load-progress):not(.ytp-scrubber-button):not([class*="sb-"]):not([id^="__axSb"]):not(.__axSbLayer):not(.__axSbMark):not([class*="__axSb"]):not([data-ax-sb]):not(.previewbar):not([class*="sponsorBlock"]):not([role="switch"]):not(.ytm-autonav-toggle-button-container):not([class*="autonav-toggle"]):not([class*="toggle-button"]):not([role="menu"]):not([role="dialog"]):not([role="listbox"]):not(.ytp-popup):not(.ytp-panel)';var CSS='html body #player-container-id,html body #player,html body #movie_player,html body #shorts-player,html body .html5-video-player,html body .html5-video-container,html body #player-control-container,html body ytm-custom-control,html body #player-control-overlay,html body .player-controls-background-container,html body .player-controls-content,html body .player-controls-top,html body .player-controls-middle,html body .player-controls-bottom,html body .player-controls-pb,html body .ytm-autonav-bar,html body #movie_player .ytp-chrome-top,html body #movie_player .ytp-chrome-bottom,html body #movie_player .ytp-gradient-top,html body #movie_player .ytp-gradient-bottom{background-color:transparent!important;background-image:none!important;--darkreader-inline-bgcolor:transparent!important;--darkreader-inline-bgimage:none!important;box-shadow:none!important;}'+'html body #player-control-overlay *'+SKIP+',html body ytm-custom-control *'+SKIP+',html body #movie_player .ytp-chrome-top *'+SKIP+',html body #movie_player .ytp-chrome-bottom *'+SKIP+'{background-color:transparent!important;background-image:none!important;--darkreader-inline-bgcolor:transparent!important;--darkreader-inline-bgimage:none!important;box-shadow:none!important;}'+'html body #player-control-overlay .player-controls-background{background-color:transparent!important;background-image:none!important;--darkreader-inline-bgcolor:transparent!important;--darkreader-inline-bgimage:none!important;}'+'html body #player-control-overlay.fadein .player-controls-background{background-color:rgba(0,0,0,0.38)!important;}'+'html body #player-control-overlay .time-display,html body #player-control-overlay button,html body #player-control-overlay ytm-paid-content-overlay-renderer{text-shadow:0 1px 3px rgba(0,0,0,0.75)!important;}'+'html body #movie_player video,html body #shorts-player video,html body .html5-video-player video,html body video.html5-main-video{opacity:1!important;visibility:visible!important;filter:none!important;-webkit-filter:none!important;background:transparent!important;--darkreader-inline-bgcolor:transparent!important;}';function ensureLast(){try{var p=document.head||document.documentElement;if(!p)return;var s=document.getElementById(ID);if(!s){s=document.createElement('style');s.id=ID;s.textContent=CSS;p.appendChild(s);}else if(p.lastElementChild!==s){p.appendChild(s);}}catch(e){}}ensureLast();if(!document.head)document.addEventListener('DOMContentLoaded',ensureLast,{once:true});var mo=new MutationObserver(function(muts){for(var i=0;i<muts.length;i++){var added=muts[i].addedNodes;for(var j=0;j<added.length;j++){var n=added[j];if(n&&n.nodeType===1&&(n.tagName==='STYLE'||n.tagName==='LINK')&&n.id!==ID){ensureLast();return;}}}});var target=document.head||document.documentElement;if(target)mo.observe(target,{childList:true});document.addEventListener('DOMContentLoaded',function(){try{if(document.head){mo.observe(document.head,{childList:true});ensureLast();}}catch(e){}},{once:true});}catch(e){}})();"""
-                val uaCompatBootJs = buildUaCompatBootJs()
-                val usePlayerBootJs = "window.__axUseAurexPlayer=${if (useAurexPlayerEnabled) "true" else "false"};"
-                val bootScript = "if(location.protocol==='http:'||location.protocol==='https:'){\n$noTapHighlightJs\n;\n$uaCompatBootJs\n;\nif(window===window.top){\n$videoVisGuardJs\n;\n${AurexDistractionCache.BOOT_JS}\n}\n;\nif(!${AurexAdBlocker.HANDS_OFF_FRAME_JS}){\n$preDarkBootJs\n;\n$usePlayerBootJs\n;\n${AurexWebScripts.CHROME_COMPAT_AND_SNIFF_JS}\n;\n${AurexAdBlocker.AD_REQUEST_GUARD_JS}\n;\n${AurexAdBlocker.POPUP_GUARD_JS}\n;\n${AurexPipScripts.PIP_JS}\n;\nif(window===window.top){\n${AurexWebScripts.MEDIA_TRACKER_JS}\n;\n${AurexAdBlocker.ANTI_ADBLOCK_JS}\n;\n$genScript\n;\nif(/(^|\\.)youtu(\\.be|be(-nocookie)?\\.com)\$/i.test(location.hostname||\"\")){\n${AurexAdBlocker.YT_PRUNE_JS}\n}\n}\n}else{\n${AurexWebScripts.HANDS_OFF_SNIFF_JS}\n}\n}"
+                val bootScript = AurexWebViewBootScripts.buildDocumentStartBootScript(useAurexPlayerEnabled)
                 WebViewCompat.addDocumentStartJavaScript(webView, bootScript, setOf("*"))
                 val dynBoot = (params["dynamicBootJs"] as? String).orEmpty()
                 if (dynBoot.isNotEmpty()) installDynamicBootScript(dynBoot)
@@ -1362,8 +1191,8 @@ class AurexPlatformWebView(
                 if (checkVideo) {
                     val path = uri.path
                     if (path != null) {
-                        val staticAsset = isLikelyStaticAsset(path)
-                        val disguisedHint = isDisguisedManifestHint(url, accept)
+                        val staticAsset = AurexWebViewMediaSniffer.isLikelyStaticAsset(path)
+                        val disguisedHint = AurexWebViewMediaSniffer.isDisguisedManifestHint(url, accept)
                         if (!staticAsset || disguisedHint) {
                             val isYtVid = path.equals("/videoplayback", ignoreCase = true) && reqHost.endsWith("googlevideo.com", true)
                             if (isYtVid) {
@@ -1374,7 +1203,7 @@ class AurexPlatformWebView(
                             } else if (path.endsWith(".vtt", ignoreCase = true) || path.endsWith(".srt", ignoreCase = true)) {
                                 sendEvent("onSubtitleDetected", mapOf("url" to url))
                             } else {
-                                val kind = classifyMediaUrl(url, accept)
+                                val kind = AurexWebViewMediaSniffer.classifyMediaUrl(url, accept)
                                 if (kind != null) {
                                     val reqRef = hdrs?.get("Referer") ?: hdrs?.get("referer").orEmpty()
                                     val reqOrigin = hdrs?.get("Origin") ?: hdrs?.get("origin").orEmpty()
@@ -1387,7 +1216,7 @@ class AurexPlatformWebView(
                                         uLow.contains("signature=") || uLow.contains("expires=") ||
                                         uLow.contains("hdnea=") || uLow.contains("googlevideo.com") ||
                                         uLow.contains(".m4s") || uLow.contains(".ts?") || uLow.endsWith(".ts")
-                                    if (rangeHdr != null && rangeHdr.startsWith("bytes=", true) && !skipRangeProbe && !isUnwantedMediaUrl(url)) {
+                                    if (rangeHdr != null && rangeHdr.startsWith("bytes=", true) && !skipRangeProbe && !AurexWebViewMediaSniffer.isUnwantedMediaUrl(url)) {
                                         val reqRef = hdrs?.get("Referer") ?: hdrs?.get("referer").orEmpty()
                                         val reqOrigin = hdrs?.get("Origin") ?: hdrs?.get("origin").orEmpty()
                                         val reqUa = hdrs?.get("User-Agent") ?: hdrs?.get("user-agent").orEmpty()
@@ -1836,7 +1665,7 @@ class AurexPlatformWebView(
             batch.append(AurexWebScripts.BLOB_DOWNLOAD_NAME_HOOK_JS).append("\n")
         }
         if (includeLang) {
-            val langJs = websiteLanguageJs()
+            val langJs = AurexWebViewUaHelper.websiteLanguageJs(websiteLangTag)
             if (langJs.isNotEmpty()) batch.append(langJs).append("\n")
         }
         val handsOff = AurexAdBlocker.isHandsOffHost(host)
@@ -2139,15 +1968,6 @@ class AurexPlatformWebView(
         }
     }
 
-    private fun isLikelyStaticAsset(path: String): Boolean {
-        val dot = path.lastIndexOf('.')
-        if (dot < 0 || dot >= path.length - 1) return false
-        return when (path.substring(dot + 1).lowercase(Locale.US)) {
-            "js", "mjs", "css", "png", "jpg", "jpeg", "webp", "gif", "svg", "ico", "woff", "woff2", "ttf", "otf", "html", "htm" -> true
-            else -> false
-        }
-    }
-
     private var lastPopupToastAt: Long = 0L
     private var lastPopupToastHost: String = ""
 
@@ -2183,75 +2003,9 @@ class AurexPlatformWebView(
         }
     }
 
-    private fun isDisguisedManifestHint(url: String, accept: String?): Boolean {
-        val acc = accept.orEmpty().lowercase(Locale.US)
-        if (acc.contains("mpegurl") || acc.contains("dash+xml")) return true
-        val low = url.lowercase(Locale.US)
-        return low.contains(".m3u8") ||
-            low.contains(".mpd") ||
-            low.contains("mpegurl") ||
-            low.contains("dash+xml") ||
-            low.contains("/master.txt") ||
-            low.contains("/playlist.txt") ||
-            low.contains("/index-v1") ||
-            low.contains("format=m3u8") ||
-            low.contains("format=mpd")
-    }
-
-    private fun deriveOriginFromUrl(raw: String): String {
-        val u = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return ""
-        val scheme = u.scheme?.lowercase(Locale.US) ?: return ""
-        if (scheme != "http" && scheme != "https") return ""
-        val host = u.host?.takeIf { it.isNotBlank() } ?: return ""
-        val port = u.port
-        val defaultPort = if (scheme == "https") 443 else 80
-        return if (port > 0 && port != defaultPort) "$scheme://$host:$port" else "$scheme://$host"
-    }
-
-    private fun isUnwantedMediaUrl(url: String, bypassExt: Boolean = false): Boolean {
-        val low = url.lowercase(Locale.US)
-        if (!bypassExt) {
-            val path = low.substringBefore('#').substringBefore('?')
-            if (path.endsWith(".gif") || path.endsWith(".gifv") || path.endsWith(".webp") || path.endsWith(".apng") || path.endsWith(".lottie")) return true
-        }
-        if (low.contains("tenor.com") || low.contains("giphy.com") || low.contains("gfycat.com") || low.contains("klipy.co") || low.contains("twimg.com/tweet_video")) return true
-        if (low.contains("doubleclick.net") || low.contains("googlesyndication.com") || low.contains("imasdk.googleapis.com") || low.contains("teads.tv") || low.contains("taboola.com") || low.contains("outbrain.com") || low.contains("criteo.com") || low.contains("innovid.com")) return true
-        if (low.contains("/ads/") || low.contains("/adserver") || low.contains("/vast/") || low.contains("/vpaid/")) return true
-        return UNWANTED_MEDIA_RE.containsMatchIn(low)
-    }
-
-    private fun classifyMediaUrl(url: String, accept: String? = null): String? {
-        val low = url.lowercase(Locale.US)
-        val path = low.substringBefore('#').substringBefore('?')
-        if (path.endsWith(".ts") || path.endsWith(".m4s") || path.endsWith(".cmfv") || path.endsWith(".cmfa") || path.endsWith(".vtt") || path.endsWith(".srt")) return null
-        if (path.endsWith("/init.mp4") || low.contains("/segment") || low.contains("/chunk-")) return null
-        val acc = accept.orEmpty().lowercase(Locale.US)
-        val kind = when {
-            path.endsWith(".m3u8") || path.endsWith("/master.txt") || path.endsWith("/playlist.txt") || low.contains(".m3u8?") || low.contains("format=m3u8") || low.contains("mpegurl") || low.contains(".ism/manifest(format=m3u8") || acc.contains("mpegurl") -> "HLS"
-            path.endsWith(".mpd") || low.contains(".mpd?") || low.contains("format=mpd") || low.contains("dash+xml") || low.contains(".ism/manifest(format=mpd") || acc.contains("dash+xml") -> "DASH"
-            path.endsWith(".mp4") || path.endsWith(".m4v") || path.endsWith(".mov") || path.endsWith(".mkv") || low.contains("mime=video/mp4") || low.contains("mime=video%2fmp4") -> "MP4"
-            path.endsWith(".webm") || low.contains("mime=video/webm") || low.contains("mime=video%2fwebm") -> "WEBM"
-            path.endsWith(".mp3") || path.endsWith(".m4a") || path.endsWith(".aac") || path.endsWith(".ogg") || path.endsWith(".oga") || path.endsWith(".opus") || path.endsWith(".flac") || path.endsWith(".wav") || low.contains("mime=audio/") || low.contains("mime=audio%2f") -> "AUDIO"
-            acc.startsWith("video/") -> if (acc.contains("webm")) "WEBM" else "MP4"
-            acc.startsWith("audio/") -> "AUDIO"
-            else -> null
-        } ?: return null
-        return if (isUnwantedMediaUrl(url)) null else kind
-    }
-
-    private fun isYoutubeBrowseFeedUrl(url: String): Boolean {
-        if (url.isBlank()) return false
-        val u = runCatching { Uri.parse(url) }.getOrNull() ?: return false
-        val h = u.host?.lowercase(Locale.US).orEmpty()
-        if (h == "music.youtube.com") return false
-        if (h != "youtube.com" && h != "m.youtube.com" && h != "www.youtube.com" && !h.endsWith(".youtube.com")) return false
-        val p = (u.path ?: "/").lowercase(Locale.US)
-        return !(p.startsWith("/watch") || p.startsWith("/shorts") || p.startsWith("/live") || p.startsWith("/embed") || p.startsWith("/clip"))
-    }
-
     private fun captureYoutubePlayback(uri: Uri, reqReferer: String = "", reqUa: String = "", reqOrigin: String = "") {
         if (uri.getQueryParameter("ump") == "1" || uri.getQueryParameter("srfvp") == "1") return
-        if (isYoutubeBrowseFeedUrl(currentPageUrl)) return
+        if (AurexWebViewMediaSniffer.isYoutubeBrowseFeedUrl(currentPageUrl)) return
         val mime = uri.getQueryParameter("mime").orEmpty().lowercase(Locale.US)
         val kind = when {
             mime.startsWith("video/") -> "YT_VID"
@@ -2282,22 +2036,6 @@ class AurexPlatformWebView(
         reportStream(cleanUrl, kind, clen, reqReferer = reqReferer, reqUa = reqUa, reqOrigin = reqOrigin)
     }
 
-    private fun sameRegistrableSite(hostA: String?, hostB: String?): Boolean {
-        val a = hostA?.trim()?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
-        val b = hostB?.trim()?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
-        if (a.isEmpty() || b.isEmpty()) return false
-        if (a == b) return true
-        fun baseDomain(h: String): String {
-            val parts = h.split('.')
-            if (parts.size <= 2) return h
-            val last = parts.last()
-            val sld = parts[parts.size - 2]
-            val take = if (last.length == 2 && sld in setOf("co", "com", "org", "net", "gov", "edu", "ac")) 3 else 2
-            return parts.takeLast(minOf(parts.size, take)).joinToString(".")
-        }
-        return baseDomain(a) == baseDomain(b)
-    }
-
     private fun probeRangeMediaAsync(url: String, reqReferer: String, reqUa: String, reqOrigin: String) {
         if (disposed.get() || !url.startsWith("http", true) || url.length > 4096) return
         val alreadySeen = synchronized(seenStreams) { url in seenStreams }
@@ -2307,59 +2045,18 @@ class AurexPlatformWebView(
             probedMediaUrls.add(url)
         }
         if (!freshProbe) return
-        val pageUrlSnap = currentPageUrl
-        val incognitoSnap = incognitoMode
-        val effRef = reqReferer.trim().ifBlank { pageUrlSnap }
-        val effUa = reqUa.trim().ifBlank { mobileUa }
-        MEDIA_PROBE_EXEC.execute {
-            if (disposed.get()) return@execute
-            var conn: HttpURLConnection? = null
-            try {
-                conn = (URL(url).openConnection() as? HttpURLConnection) ?: return@execute
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = true
-                conn.connectTimeout = 3500
-                conn.readTimeout = 3500
-                conn.setRequestProperty("Range", "bytes=0-511")
-                conn.setRequestProperty("User-Agent", effUa)
-                if (effRef.startsWith("http", true)) conn.setRequestProperty("Referer", effRef)
-                if (reqOrigin.startsWith("http", true)) conn.setRequestProperty("Origin", reqOrigin)
-                val pageHost = runCatching { Uri.parse(pageUrlSnap).host }.getOrNull()
-                val urlHost = runCatching { Uri.parse(url).host }.getOrNull()
-                if (!incognitoSnap && !AurexAdBlocker.isHandsOffHost(pageHost) && !AurexAdBlocker.isHandsOffHost(urlHost)) {
-                    val ck = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull().orEmpty()
-                    if (ck.isNotBlank()) conn.setRequestProperty("Cookie", ck)
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) return@execute
-                val ct = conn.contentType.orEmpty().lowercase(Locale.US)
-                val cr = conn.getHeaderField("Content-Range").orEmpty()
-                val totalSize = cr.substringAfter('/', "").trim().toLongOrNull()
-                    ?: conn.contentLengthLong.takeIf { it > 0L && code == 200 }
-                    ?: -1L
-                val buf = ByteArray(512)
-                val n = runCatching { conn.inputStream.use { it.read(buf) } }.getOrDefault(0)
-                val headText = if (n > 0) String(buf, 0, n, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\t', '\r', '\n') else ""
-                val isMp4Magic = n >= 8 && buf[4] == 'f'.code.toByte() && buf[5] == 't'.code.toByte() && buf[6] == 'y'.code.toByte() && buf[7] == 'p'.code.toByte()
-                val isEbmlMagic = n >= 4 && buf[0] == 0x1A.toByte() && buf[1] == 0x45.toByte() && buf[2] == 0xDF.toByte() && buf[3] == 0xA3.toByte()
-                val kind = when {
-                    ct.contains("mpegurl") || headText.startsWith("#EXTM3U") -> "HLS"
-                    ct.contains("dash+xml") || headText.contains("<MPD") -> "DASH"
-                    ct.startsWith("video/") || isMp4Magic || isEbmlMagic -> {
-                        if (totalSize in 1L..163839L) null
-                        else if (ct.contains("webm") || isEbmlMagic) "WEBM" else "MP4"
-                    }
-                    ct.startsWith("audio/") -> {
-                        if (totalSize in 1L..28671L) null else "AUDIO"
-                    }
-                    else -> null
-                } ?: return@execute
-                reportStream(url, kind, totalSize, reqReferer = reqReferer, reqUa = effUa, reqOrigin = reqOrigin)
-            } catch (_: Throwable) {
-            } finally {
-                runCatching { conn?.disconnect() }
+        AurexWebViewMediaSniffer.probeRangeMediaAsync(
+            url = url,
+            reqReferer = reqReferer,
+            reqUa = reqUa,
+            reqOrigin = reqOrigin,
+            pageUrlSnap = currentPageUrl,
+            incognitoSnap = incognitoMode,
+            isDisposed = { disposed.get() },
+            onDetected = { u, kind, totalSize, ref, effUa, origin ->
+                reportStream(u, kind, totalSize, reqReferer = ref, reqUa = effUa, reqOrigin = origin)
             }
-        }
+        )
     }
 
     private fun reportStream(
@@ -2372,12 +2069,12 @@ class AurexPlatformWebView(
         reqOrigin: String = ""
     ) {
         if (!url.startsWith("http", true) || url.length > 4096) return
-        if (isUnwantedMediaUrl(url, bypassExt = inlinePlaylist.isNotEmpty())) return
+        if (AurexWebViewMediaSniffer.isUnwantedMediaUrl(url, bypassExt = inlinePlaylist.isNotEmpty())) return
         if ((kind == "MP4" || kind == "WEBM") && sizeBytes in 1L..163839L) return
         if (kind == "AUDIO" && sizeBytes in 1L..28671L) return
         val effReferer = reqReferer.trim().ifBlank { currentPageUrl }
         val effOrigin = reqOrigin.trim().takeIf { it.startsWith("http", true) }
-            ?: if (reqReferer.isNotBlank() && reqReferer != currentPageUrl) deriveOriginFromUrl(reqReferer) else ""
+            ?: if (reqReferer.isNotBlank() && reqReferer != currentPageUrl) AurexWebViewMediaSniffer.deriveOriginFromUrl(reqReferer) else ""
         val dedupeTag = if (effOrigin.isNotEmpty()) "$url|$effOrigin" else url
         val added = synchronized(seenStreams) {
             if (seenStreams.size > 128) seenStreams.clear()
@@ -2391,12 +2088,12 @@ class AurexPlatformWebView(
             if (direct.isNotBlank()) direct
             else {
                 val refHost = runCatching { Uri.parse(effReferer).host }.getOrNull()
-                if (effReferer.startsWith("http", true) && sameRegistrableSite(urlHost, refHost) && !AurexAdBlocker.isHandsOffHost(refHost)) {
+                if (effReferer.startsWith("http", true) && AurexWebViewMediaSniffer.sameRegistrableSite(urlHost, refHost) && !AurexAdBlocker.isHandsOffHost(refHost)) {
                     runCatching { CookieManager.getInstance().getCookie(effReferer) }.getOrNull().orEmpty()
                 } else ""
             }
         } else ""
-        val effUa = reqUa.trim().ifBlank { webView.settings.userAgentString ?: mobileUa }
+        val effUa = reqUa.trim().ifBlank { webView.settings.userAgentString ?: AurexWebViewUaHelper.mobileUa }
         sendEvent("onStreamDetected", mapOf(
             "url" to url,
             "kind" to kind,
@@ -2789,13 +2486,7 @@ class AurexPlatformWebView(
             val rawHtml = file.readText(Charsets.UTF_8)
             val manifestJson = AurexExtensionEngine.getCachedManifestJson(extId)
             val i18nJson = AurexExtensionEngine.getCachedLocaleMessagesJson(extId, compact = false)
-            val shimTag = "<script>" + buildExtPageShimJs(extId, manifestJson, i18nJson) + "</script>"
-            val headMatch = HEAD_OPEN_TAG_RE.find(rawHtml)
-            val injected = if (headMatch != null) {
-                rawHtml.substring(0, headMatch.range.last + 1) + shimTag + rawHtml.substring(headMatch.range.last + 1)
-            } else {
-                shimTag + rawHtml
-            }
+            val injected = AurexExtensionPageShim.injectShimIntoHtml(rawHtml, extId, manifestJson, i18nJson)
             mainHandler.post {
                 if (disposed.get()) return@post
                 AurexExtensionBackgroundHost.syncEnabled(activity.applicationContext)
@@ -2827,288 +2518,6 @@ class AurexPlatformWebView(
                 ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
             )
         }.getOrNull()
-    }
-
-    private fun buildExtPageShimJs(extId: String, manifestJson: String, i18nJson: String): String {
-        val qId = JSONObject.quote(extId)
-        val qManifest = JSONObject.quote(manifestJson)
-        val qI18n = JSONObject.quote(i18nJson)
-        val qBase = JSONObject.quote("https://aurex-ext.local/$extId/")
-        val qTok = JSONObject.quote(AurexExtensionEngine.BRIDGE_TOKEN)
-        val dollar = "$"
-        return """(function(){
-            try{
-                window.addEventListener('error',function(ev){try{console.error('[ExtPageError]',ev&&ev.message,ev&&ev.filename,ev&&ev.lineno);}catch(e){}});
-                window.addEventListener('unhandledrejection',function(ev){try{console.error('[ExtPageReject]',ev&&ev.reason&&(ev.reason.stack||ev.reason.message||String(ev.reason)));}catch(e){}});
-                var EXT_ID=$qId;
-                var BASE=$qBase;
-                var MANIFEST={};try{MANIFEST=JSON.parse($qManifest);}catch(e){}
-                var I18N={};try{I18N=JSON.parse($qI18n);}catch(e){}
-                var B=window.AurexExtBridge;
-                var TOK=$qTok;
-                function mkEvent(){
-                    var ls=[];
-                    return {
-                        addListener:function(fn){if(typeof fn==='function'&&ls.indexOf(fn)<0)ls.push(fn);},
-                        removeListener:function(fn){var i=ls.indexOf(fn);if(i>=0)ls.splice(i,1);},
-                        hasListener:function(fn){return ls.indexOf(fn)>=0;},
-                        hasListeners:function(){return ls.length>0;},
-                        _emit:function(){var a=arguments;ls.slice().forEach(function(fn){try{fn.apply(null,a);}catch(e){console.error('[ExtPageEvent]',e);}});}
-                    };
-                }
-                var ports={};
-                var reqCbs={};
-                var reqSeq=1;
-                var onMessageEv=mkEvent();
-                var onConnectEv=mkEvent();
-                var onStorageChangedEv=mkEvent();
-                window.__axDeliverPortMsg=function(pid,msgJson){
-                    try{var p=ports[pid];if(!p)return;var data=null;try{data=JSON.parse(msgJson);}catch(e){data=msgJson;}p.onMessage._emit(data,p);}catch(e){}
-                };
-                window.__axDeliverPortDisconnect=function(pid){
-                    try{var p=ports[pid];if(!p)return;delete ports[pid];p.onDisconnect._emit(p);}catch(e){}
-                };
-                window.__axDeliverRuntimeMsg=function(msgJson){
-                    try{var data=null;try{data=JSON.parse(msgJson);}catch(e){data=msgJson;}onMessageEv._emit(data,{id:EXT_ID,url:BASE},function(){});}catch(e){}
-                };
-                window.__axDeliverRuntimeReply=function(rid,respJson){
-                    try{var cb=reqCbs[rid];if(!cb)return;delete reqCbs[rid];var v=undefined;if(respJson&&respJson!=='undefined'){try{v=JSON.parse(respJson);}catch(e){v=respJson;}}cb(v);}catch(e){}
-                };
-                function mkStorageArea(areaName){
-                    var a=areaName==='sync'?'sync':'local';
-                    if(areaName==='session'){
-                        var smem={};
-                        return {
-                            get:function(keys,cb){
-                                var k=keys,c=cb;
-                                if(typeof keys==='function'){c=keys;k=null;}
-                                var out={};
-                                if(k==null){Object.keys(smem).forEach(function(key){out[key]=smem[key];});}
-                                else if(typeof k==='string'){if(k in smem)out[k]=smem[k];}
-                                else if(Array.isArray(k)){k.forEach(function(key){if(key in smem)out[key]=smem[key];});}
-                                else if(typeof k==='object'){Object.keys(k).forEach(function(key){out[key]=(key in smem)?smem[key]:k[key];});}
-                                if(typeof c==='function')setTimeout(function(){c(out);},0);
-                                return Promise.resolve(out);
-                            },
-                            set:function(items,cb){
-                                if(items&&typeof items==='object')Object.keys(items).forEach(function(key){smem[key]=items[key];});
-                                if(typeof cb==='function')setTimeout(function(){cb();},0);
-                                return Promise.resolve();
-                            },
-                            remove:function(keys,cb){
-                                (Array.isArray(keys)?keys:[keys]).forEach(function(key){delete smem[key];});
-                                if(typeof cb==='function')setTimeout(function(){cb();},0);
-                                return Promise.resolve();
-                            },
-                            clear:function(cb){smem={};if(typeof cb==='function')setTimeout(function(){cb();},0);return Promise.resolve();},
-                            getBytesInUse:function(keys,cb){var c=typeof keys==='function'?keys:cb;if(typeof c==='function')setTimeout(function(){c(0);},0);return Promise.resolve(0);}
-                        };
-                    }
-                    return {
-                        get:function(keys,cb){
-                            var k=keys,c=cb;
-                            if(typeof keys==='function'){c=keys;k=null;}
-                            var out={};
-                            try{
-                                var kj=k==null?'':(typeof k==='string'?JSON.stringify([k]):(Array.isArray(k)?JSON.stringify(k):JSON.stringify(Object.keys(k))));
-                                var raw=B&&B.storageGetArea?B.storageGetArea(TOK,EXT_ID,a,kj):(B&&B.storageGet?B.storageGet(TOK,EXT_ID,kj):'{}');
-                                var parsed=JSON.parse(raw||'{}');
-                                if(k&&typeof k==='object'&&!Array.isArray(k)){
-                                    Object.keys(k).forEach(function(key){out[key]=(key in parsed)?parsed[key]:k[key];});
-                                }else{out=parsed;}
-                            }catch(e){}
-                            if(typeof c==='function')setTimeout(function(){c(out);},0);
-                            return Promise.resolve(out);
-                        },
-                        set:function(items,cb){
-                            try{
-                                var raw=JSON.stringify(items||{});
-                                if(B&&B.storageSetArea)B.storageSetArea(TOK,EXT_ID,a,raw);
-                                else if(B&&B.storageSet)B.storageSet(TOK,EXT_ID,raw);
-                                var ch={};Object.keys(items||{}).forEach(function(k){ch[k]={newValue:items[k]};});
-                                onStorageChangedEv._emit(ch,a);
-                            }catch(e){}
-                            if(typeof cb==='function')setTimeout(function(){cb();},0);
-                            return Promise.resolve();
-                        },
-                        remove:function(keys,cb){
-                            try{
-                                var arr=Array.isArray(keys)?keys:[keys];
-                                var s=JSON.stringify(arr);
-                                if(B&&B.storageRemoveArea)B.storageRemoveArea(TOK,EXT_ID,a,s);
-                                else if(B&&B.storageRemove)B.storageRemove(TOK,EXT_ID,s);
-                            }catch(e){}
-                            if(typeof cb==='function')setTimeout(function(){cb();},0);
-                            return Promise.resolve();
-                        },
-                        clear:function(cb){
-                            try{
-                                if(B&&B.storageClearArea)B.storageClearArea(TOK,EXT_ID,a);
-                                else if(B&&B.storageClear)B.storageClear(TOK,EXT_ID);
-                            }catch(e){}
-                            if(typeof cb==='function')setTimeout(function(){cb();},0);
-                            return Promise.resolve();
-                        },
-                        getBytesInUse:function(keys,cb){
-                            var c=typeof keys==='function'?keys:cb;
-                            if(typeof c==='function')setTimeout(function(){c(0);},0);
-                            return Promise.resolve(0);
-                        }
-                    };
-                }
-                function getI18nMsg(key,subs){
-                    if(key==='@@ui_locale')return 'en';
-                    if(key==='@@bidi_dir')return 'ltr';
-                    if(key==='@@extension_id')return EXT_ID;
-                    var entry=I18N[key];
-                    if(!entry||!entry.message)return '';
-                    var msg=String(entry.message);
-                    var arr=subs==null?[]:(Array.isArray(subs)?subs:[subs]);
-                    if(entry.placeholders){
-                        Object.keys(entry.placeholders).forEach(function(pk){
-                            var content=String((entry.placeholders[pk]&&entry.placeholders[pk].content)||'');
-                            var m=content.match(/^\\$dollar(\\d+)$dollar/);
-                            var rep=m?(arr[parseInt(m[1],10)-1]||''):content;
-                            msg=msg.replace(new RegExp('\\$dollar'+pk+'\\$dollar','gi'),String(rep));
-                        });
-                    }
-                    for(var i=0;i<arr.length;i++){msg=msg.replace(new RegExp('\\$dollar'+(i+1),'g'),String(arr[i]));}
-                    return msg;
-                }
-                function sendMsgImpl(extOrMsg,maybeMsg,maybeOpts,maybeCb){
-                    var msg=extOrMsg,cb=null;
-                    if(typeof extOrMsg==='string'&&arguments.length>=2){msg=maybeMsg;cb=typeof maybeOpts==='function'?maybeOpts:maybeCb;}
-                    else{cb=typeof maybeMsg==='function'?maybeMsg:(typeof maybeOpts==='function'?maybeOpts:maybeCb);}
-                    var rid='pg_'+(reqSeq++)+'_'+Date.now();
-                    return new Promise(function(resolve){
-                        reqCbs[rid]=function(resp){
-                            if(typeof cb==='function'){try{cb(resp);}catch(e){}}
-                            resolve(resp);
-                        };
-                        try{
-                            if(B&&B.sendRuntimeMessageAsync)B.sendRuntimeMessageAsync(TOK,EXT_ID,rid,JSON.stringify(msg==null?null:msg));
-                            else if(B&&B.sendRuntimeMessage){B.sendRuntimeMessage(TOK,EXT_ID,JSON.stringify(msg==null?null:msg));reqCbs[rid](undefined);}
-                        }catch(e){reqCbs[rid](undefined);}
-                    });
-                }
-                function queryTabsImpl(q,cb){
-                    var arr=[];
-                    try{var raw=B&&B.tabsQuery?B.tabsQuery(TOK,JSON.stringify(q||{})):'[]';arr=JSON.parse(raw||'[]');}catch(e){arr=[];}
-                    if(typeof cb==='function')setTimeout(function(){cb(arr);},0);
-                    return Promise.resolve(arr);
-                }
-                var runtimeObj={
-                    id:EXT_ID,
-                    lastError:null,
-                    getURL:function(p){return BASE+String(p||'').replace(/^\/+/,'');},
-                    getManifest:function(){return MANIFEST;},
-                    connect:function(extOrInfo,maybeInfo){
-                        var info=(typeof extOrInfo==='string')?(maybeInfo||{}):(extOrInfo||{});
-                        var pname=String(info.name||'options');
-                        var pid='pgport_'+(reqSeq++)+'_'+Date.now();
-                        var port={
-                            name:pname,
-                            sender:{id:EXT_ID,url:location.href},
-                            onMessage:mkEvent(),
-                            onDisconnect:mkEvent(),
-                            postMessage:function(m){try{if(B&&B.portPostMessage)B.portPostMessage(TOK,pid,JSON.stringify(m==null?null:m));}catch(e){}},
-                            disconnect:function(){try{delete ports[pid];if(B&&B.portDisconnect)B.portDisconnect(TOK,pid);}catch(e){}}
-                        };
-                        ports[pid]=port;
-                        try{if(B&&B.portOpen)B.portOpen(TOK,EXT_ID,pid,pname);}catch(e){}
-                        return port;
-                    },
-                    sendMessage:sendMsgImpl,
-                    onMessage:onMessageEv,
-                    onConnect:onConnectEv,
-                    onInstalled:mkEvent(),
-                    onStartup:mkEvent(),
-                    getPlatformInfo:function(cb){var info={os:'android',arch:'arm64',nacl_arch:'arm'};if(typeof cb==='function')cb(info);return Promise.resolve(info);},
-                    getBrowserInfo:function(cb){var info={name:'Chrome',vendor:'Google',version:${JSONObject.quote(chromeFullVer)},buildID:''};if(typeof cb==='function')cb(info);return Promise.resolve(info);},
-                    getBackgroundPage:function(cb){if(typeof cb==='function')cb(null);return Promise.resolve(null);},
-                    setUninstallURL:function(url,cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    requestUpdateCheck:function(cb){if(typeof cb==='function')cb('no_update',{});return Promise.resolve({status:'no_update'});},
-                    restart:function(){},
-                    onUpdateAvailable:mkEvent(),
-                    onSuspend:mkEvent(),
-                    onSuspendCanceled:mkEvent(),
-                    onRestartRequired:mkEvent(),
-                    onMessageExternal:mkEvent(),
-                    onConnectExternal:mkEvent(),
-                    openOptionsPage:function(cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    reload:function(){try{location.reload();}catch(e){}}
-                };
-                var tabsObj={
-                    query:queryTabsImpl,
-                    get:function(id,cb){return queryTabsImpl({}).then(function(a){var t=a[0]||{id:id||1,url:location.href,title:document.title||'',active:true,windowId:1};if(typeof cb==='function')cb(t);return t;});},
-                    getCurrent:function(cb){var t={id:1,url:location.href,title:document.title||'',active:true,windowId:1};if(typeof cb==='function')cb(t);return Promise.resolve(t);},
-                    create:function(props,cb){var u=(props&&props.url)||'';if(u&&u.indexOf('http')!==0)u=runtimeObj.getURL(u);try{if(u&&B&&B.openTab)B.openTab(TOK,u);}catch(e){}var t={id:2,url:u,active:true,windowId:1};if(typeof cb==='function')cb(t);return Promise.resolve(t);},
-                    update:function(id,props,cb){var t={id:id||1,url:(props&&props.url)||location.href,active:true,windowId:1};if(typeof cb==='function')cb(t);return Promise.resolve(t);},
-                    remove:function(id,cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    reload:function(id,props,cb){try{if(B&&B.reloadActiveTab)B.reloadActiveTab(TOK);}catch(e){}if(typeof cb==='function')cb();return Promise.resolve();},
-                    sendMessage:function(tid,msg,opts,cb){var c=typeof opts==='function'?opts:cb;return sendMsgImpl(msg,c);},
-                    onUpdated:mkEvent(),
-                    onActivated:mkEvent(),
-                    onRemoved:mkEvent(),
-                    onCreated:mkEvent()
-                };
-                var winObj={id:1,focused:true,top:0,left:0,width:window.innerWidth||412,height:window.innerHeight||915,incognito:false,type:'normal',state:'normal'};
-                var windowsObj={
-                    WINDOW_ID_NONE:-1,
-                    WINDOW_ID_CURRENT:-2,
-                    getCurrent:function(opts,cb){var c=typeof opts==='function'?opts:cb;if(typeof c==='function')c(winObj);return Promise.resolve(winObj);},
-                    getLastFocused:function(opts,cb){var c=typeof opts==='function'?opts:cb;if(typeof c==='function')c(winObj);return Promise.resolve(winObj);},
-                    getAll:function(opts,cb){var c=typeof opts==='function'?opts:cb;if(typeof c==='function')c([winObj]);return Promise.resolve([winObj]);},
-                    create:function(d,cb){if(d&&d.url&&B&&B.openTab)B.openTab(TOK,d.url);if(typeof cb==='function')cb(winObj);return Promise.resolve(winObj);},
-                    update:function(id,d,cb){if(typeof cb==='function')cb(winObj);return Promise.resolve(winObj);},
-                    remove:function(id,cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    onFocusChanged:mkEvent(),
-                    onCreated:mkEvent(),
-                    onRemoved:mkEvent()
-                };
-                var fontsList=[
-                    {fontId:'Roboto',displayName:'Roboto'},
-                    {fontId:'Noto Sans',displayName:'Noto Sans'},
-                    {fontId:'Arial',displayName:'Arial'},
-                    {fontId:'Georgia',displayName:'Georgia'},
-                    {fontId:'Times New Roman',displayName:'Times New Roman'},
-                    {fontId:'Courier New',displayName:'Courier New'},
-                    {fontId:'Verdana',displayName:'Verdana'},
-                    {fontId:'sans-serif',displayName:'Sans Serif'},
-                    {fontId:'serif',displayName:'Serif'},
-                    {fontId:'monospace',displayName:'Monospace'}
-                ];
-                var actionObj={
-                    setIcon:function(d,cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    setBadgeText:function(d,cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    setBadgeBackgroundColor:function(d,cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    setTitle:function(d,cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    setPopup:function(d,cb){if(typeof cb==='function')cb();return Promise.resolve();},
-                    getPopup:function(d,cb){if(typeof cb==='function')cb('');return Promise.resolve('');},
-                    onClicked:mkEvent()
-                };
-                var chromeObj={
-                    runtime:runtimeObj,
-                    storage:{local:mkStorageArea('local'),sync:mkStorageArea('sync'),session:mkStorageArea('session'),managed:mkStorageArea('managed'),onChanged:onStorageChangedEv},
-                    i18n:{getMessage:getI18nMsg,getUILanguage:function(){return 'en-US';},getAcceptLanguages:function(cb){var l=['en-US','en'];if(typeof cb==='function')cb(l);return Promise.resolve(l);}},
-                    tabs:tabsObj,
-                    windows:windowsObj,
-                    fontSettings:{getFontList:function(cb){if(typeof cb==='function')cb(fontsList);return Promise.resolve(fontsList);}},
-                    commands:{getAll:function(cb){if(typeof cb==='function')cb([]);return Promise.resolve([]);},onCommand:mkEvent()},
-                    extension:{getURL:runtimeObj.getURL,getBackgroundPage:function(){return null;},getViews:function(){return [window];},inIncognitoContext:false,isAllowedIncognitoAccess:function(cb){if(typeof cb==='function')cb(true);return Promise.resolve(true);},isAllowedFileSchemeAccess:function(cb){if(typeof cb==='function')cb(false);return Promise.resolve(false);}},
-                    management:{getSelf:function(cb){var s={id:EXT_ID,name:MANIFEST.name||EXT_ID,version:MANIFEST.version||'1.0',enabled:true,type:'extension',installType:'normal'};if(typeof cb==='function')cb(s);return Promise.resolve(s);}},
-                    permissions:{contains:function(p,cb){if(typeof cb==='function')cb(true);return Promise.resolve(true);},getAll:function(cb){var r={permissions:[],origins:['<all_urls>']};if(typeof cb==='function')cb(r);return Promise.resolve(r);},request:function(p,cb){if(typeof cb==='function')cb(true);return Promise.resolve(true);},remove:function(p,cb){if(typeof cb==='function')cb(true);return Promise.resolve(true);},onAdded:mkEvent(),onRemoved:mkEvent()},
-                    action:actionObj,
-                    browserAction:actionObj,
-                    alarms:{create:function(){},clear:function(n,cb){if(typeof cb==='function')cb(true);return Promise.resolve(true);},clearAll:function(cb){if(typeof cb==='function')cb(true);return Promise.resolve(true);},get:function(n,cb){if(typeof cb==='function')cb(undefined);return Promise.resolve(undefined);},getAll:function(cb){if(typeof cb==='function')cb([]);return Promise.resolve([]);},onAlarm:mkEvent()},
-                    contextMenus:{create:function(p,cb){if(typeof cb==='function')cb();return (p&&p.id)||'1';},update:function(i,p,cb){if(typeof cb==='function')cb();return Promise.resolve();},remove:function(i,cb){if(typeof cb==='function')cb();return Promise.resolve();},removeAll:function(cb){if(typeof cb==='function')cb();return Promise.resolve();},onClicked:mkEvent()},
-                    webNavigation:{onCommitted:mkEvent(),onCompleted:mkEvent(),onBeforeNavigate:mkEvent(),onHistoryStateUpdated:mkEvent()},
-                    scripting:{executeScript:function(d,cb){if(typeof cb==='function')cb([]);return Promise.resolve([]);},insertCSS:function(d,cb){if(typeof cb==='function')cb();return Promise.resolve();},removeCSS:function(d,cb){if(typeof cb==='function')cb();return Promise.resolve();},registerContentScripts:function(s,cb){if(typeof cb==='function')cb();return Promise.resolve();},unregisterContentScripts:function(f,cb){if(typeof cb==='function')cb();return Promise.resolve();},getRegisteredContentScripts:function(f,cb){if(typeof cb==='function')cb([]);return Promise.resolve([]);}}
-                };
-                window.chrome=chromeObj;
-                window.browser=chromeObj;
-            }catch(e){console.error('[ExtPageShimInit]',e);}
-        })();"""
     }
 
     inner class ExtensionJsBridge {
@@ -3331,52 +2740,7 @@ class AurexPlatformWebView(
 
 
     private fun startBlobDownloadJs(blobUrl: String, disposition: String, mime: String) {
-        val qUrl = JSONObject.quote(blobUrl)
-        val qDisp = JSONObject.quote(disposition)
-        val qMime = JSONObject.quote(mime)
-        val qPage = JSONObject.quote(currentPageUrl)
-        val js = """(function(){
-            try{
-                var B=window.AurexBlobDl;if(!B)return;
-                var sid='b_'+Date.now()+'_'+Math.floor(Math.random()*99999);
-                var u=$qUrl,disp=$qDisp,hintMime=$qMime,pageUrl=$qPage;
-                var suggested='';
-                try{
-                    if(window.__axBlobNames&&window.__axBlobNames[u])suggested=window.__axBlobNames[u];
-                    if(!suggested){
-                        var a=document.querySelector('a[href="'+u.replace(/"/g,'\\"')+'"][download]');
-                        if(a&&(a.download||a.getAttribute('download')))suggested=a.download||a.getAttribute('download');
-                    }
-                }catch(e){}
-                fetch(u).then(function(r){
-                    if(!r.ok)throw new Error('Blob HTTP '+r.status);
-                    return r.blob();
-                }).then(function(blob){
-                    var total=blob.size||0;
-                    var effMime=(blob.type||hintMime||'application/octet-stream');
-                    B.onStart(sid,u,suggested,disp,effMime,total,pageUrl,document.title||'');
-                    var CHUNK=196608,off=0;
-                    function next(){
-                        if(off>=total){B.onEnd(sid);return;}
-                        var slice=blob.slice(off,Math.min(total,off+CHUNK));
-                        var fr=new FileReader();
-                        fr.onload=function(){
-                            try{
-                                var s=String(fr.result||'');
-                                var comma=s.indexOf(',');
-                                var b64=comma>=0?s.slice(comma+1):s;
-                                B.onChunk(sid,b64);
-                                off+=slice.size;
-                                setTimeout(next,0);
-                            }catch(err){B.onError(sid,String(err));}
-                        };
-                        fr.onerror=function(){B.onError(sid,'Blob read failed');};
-                        fr.readAsDataURL(slice);
-                    }
-                    next();
-                }).catch(function(err){B.onError(sid,String(err));});
-            }catch(e){}
-        })();"""
+        val js = AurexExtensionPageShim.buildBlobDownloadJs(blobUrl, disposition, mime, currentPageUrl)
         mainHandler.post { runCatching { webView.evaluateJavascript(js, null) } }
     }
 
@@ -3934,167 +3298,14 @@ class AurexPlatformWebView(
             "captureSnapshot" -> {
                 val reqWidth = (call.argument<Int>("maxWidth") ?: 540).coerceIn(180, 720)
                 val allowSurfaceCopy = call.argument<Boolean>("allowSurfaceCopy") ?: false
-                val w = webView.width
-                val h = webView.height
-                if (w <= 0 || h <= 0) {
-                    result.success(null)
-                    return
-                }
-                val scale = (reqWidth.toFloat() / w.toFloat()).coerceAtMost(1f)
-                val tw = (w * scale).toInt().coerceAtLeast(1)
-                val th = (h * scale).toInt().coerceAtLeast(1)
-                val replied = AtomicBoolean(false)
-                fun finish(bytes: ByteArray?) {
-                    if (replied.compareAndSet(false, true)) {
-                        mainHandler.post { result.success(bytes) }
-                    }
-                }
-                // Sample a 9x13 grid (117 points) so AMOLED pure-black dark pages with
-                // text/UI elements are not falsely rejected as blank captures.
-                fun isBitmapBlankOrBlack(bmp: Bitmap): Boolean {
-                    val bw = bmp.width
-                    val bh = bmp.height
-                    if (bw <= 0 || bh <= 0) return true
-                    var firstPixel = 0
-                    var hasFirst = false
-                    for (yi in 1..13) {
-                        val py = ((bh * yi) / 14).coerceIn(0, bh - 1)
-                        for (xi in 1..9) {
-                            val px = ((bw * xi) / 10).coerceIn(0, bw - 1)
-                            val c = bmp.getPixel(px, py)
-                            val a = (c ushr 24) and 0xFF
-                            val r = (c ushr 16) and 0xFF
-                            val g = (c ushr 8) and 0xFF
-                            val b = c and 0xFF
-                            if (a > 16 && (r >= 4 || g >= 4 || b >= 4)) return false
-                            if (!hasFirst) {
-                                firstPixel = c
-                                hasFirst = true
-                            } else if (c != firstPixel && a > 16) {
-                                return false
-                            }
-                        }
-                    }
-                    return true
-                }
-                fun findFlutterSurfaceView(root: View): SurfaceView? {
-                    var best: SurfaceView? = null
-                    var bestArea = 0L
-                    val stack = ArrayDeque<View>()
-                    stack.add(root)
-                    while (stack.isNotEmpty()) {
-                        val v = stack.removeLast()
-                        if (v.visibility != View.VISIBLE) continue
-                        if (v is SurfaceView && v.holder?.surface?.isValid == true && v.width > 0 && v.height > 0) {
-                            val cls = v.javaClass.name
-                            if (cls.contains("FlutterSurfaceView")) return v
-                            val area = v.width.toLong() * v.height.toLong()
-                            if (area > bestArea) {
-                                bestArea = area
-                                best = v
-                            }
-                        }
-                        if (v is ViewGroup) {
-                            for (i in 0 until v.childCount) { stack.add(v.getChildAt(i)) }
-                        }
-                    }
-                    return best
-                }
-                val captureStartNs = System.nanoTime()
-                fun encodeAndFinish(bmp: Bitmap, source: String) {
-                    MEDIA_PROBE_EXEC.execute {
-                        val bytes = runCatching {
-                            val baos = java.io.ByteArrayOutputStream(24 * 1024)
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 78, baos)
-                            baos.toByteArray()
-                        }.getOrNull()
-                        runCatching { bmp.recycle() }
-                        val elapsedMs = (System.nanoTime() - captureStartNs) / 1_000_000L
-                        Log.d("AurexTiming", "[Snapshot] source=$source bytes=${bytes?.size ?: 0} elapsed=${elapsedMs}ms")
-                        finish(bytes)
-                    }
-                }
-                fun trySurfacePixelCopyFallback() {
-                    if (!allowSurfaceCopy || Build.VERSION.SDK_INT < 26 || !webView.isAttachedToWindow || webView.visibility != View.VISIBLE) {
-                        finish(null)
-                        return
-                    }
-                    val decor = activity.window?.decorView
-                    val sv = decor?.let { findFlutterSurfaceView(it) }
-                    if (sv == null || sv.width <= 0 || sv.height <= 0) {
-                        finish(null)
-                        return
-                    }
-                    val wvLoc = IntArray(2)
-                    val svLoc = IntArray(2)
-                    webView.getLocationInWindow(wvLoc)
-                    sv.getLocationInWindow(svLoc)
-                    val relX = wvLoc[0] - svLoc[0]
-                    val relY = wvLoc[1] - svLoc[1]
-                    val srcRect = Rect(
-                        relX.coerceAtLeast(0),
-                        relY.coerceAtLeast(0),
-                        (relX + w).coerceAtMost(sv.width),
-                        (relY + h).coerceAtMost(sv.height)
-                    )
-                    if (srcRect.width() < (w * 0.5f).toInt().coerceAtLeast(1) ||
-                        srcRect.height() < (h * 0.5f).toInt().coerceAtLeast(1)
-                    ) {
-                        finish(null)
-                        return
-                    }
-                    val dstScale = (reqWidth.toFloat() / srcRect.width().toFloat()).coerceAtMost(1f)
-                    val dstW = (srcRect.width() * dstScale).toInt().coerceAtLeast(1)
-                    val dstH = (srcRect.height() * dstScale).toInt().coerceAtLeast(1)
-                    val dstBmp = runCatching { Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888) }.getOrNull()
-                    if (dstBmp == null) {
-                        finish(null)
-                        return
-                    }
-                    try {
-                        PixelCopy.request(sv, srcRect, dstBmp, { copyRes ->
-                            if (copyRes == PixelCopy.SUCCESS) {
-                                MEDIA_PROBE_EXEC.execute {
-                                    if (isBitmapBlankOrBlack(dstBmp)) {
-                                        runCatching { dstBmp.recycle() }
-                                        finish(null)
-                                    } else {
-                                        encodeAndFinish(dstBmp, "PixelCopyFallback")
-                                    }
-                                }
-                            } else {
-                                runCatching { dstBmp.recycle() }
-                                finish(null)
-                            }
-                        }, mainHandler)
-                    } catch (_: Throwable) {
-                        runCatching { dstBmp.recycle() }
-                        finish(null)
-                    }
-                }
-                // Capture pure WebView content first via webView.draw() so Flutter overlays
-                // (floating capsule toolbar, MediaFab) are never baked into the tab snapshot.
-                // Only fall back to FlutterSurfaceView PixelCopy if webView.draw() is blank/black
-                // (e.g. hardware-only WebGL/DRM surface).
-                val swBmp = runCatching {
-                    Bitmap.createBitmap(tw, th, Bitmap.Config.RGB_565).also { b ->
-                        val c = android.graphics.Canvas(b)
-                        c.scale(scale, scale)
-                        webView.draw(c)
-                    }
-                }.getOrNull()
-                if (swBmp != null) {
-                    MEDIA_PROBE_EXEC.execute {
-                        if (isBitmapBlankOrBlack(swBmp)) {
-                            runCatching { swBmp.recycle() }
-                            mainHandler.post { trySurfacePixelCopyFallback() }
-                        } else {
-                            encodeAndFinish(swBmp, "webView.draw")
-                        }
-                    }
-                } else {
-                    trySurfacePixelCopyFallback()
-                }
+                AurexWebViewSnapshotter.captureSnapshot(
+                    activity = activity,
+                    webView = webView,
+                    mainHandler = mainHandler,
+                    reqWidth = reqWidth,
+                    allowSurfaceCopy = allowSurfaceCopy,
+                    onResult = { bytes -> result.success(bytes) }
+                )
             }
             "setActive" -> {
                 factory.setActiveView(viewId)
@@ -4297,80 +3508,8 @@ class AurexPlatformWebView(
     }
 
     companion object {
-        private val MEDIA_PROBE_EXEC = Executors.newFixedThreadPool(2) { r ->
-            Thread(r, "aurex-media-probe").apply { isDaemon = true }
-        }
-        private val cachedChromeFullVer: String by lazy {
-            val pkgVer = if (Build.VERSION.SDK_INT >= 26) {
-                runCatching { WebView.getCurrentWebViewPackage()?.versionName }.getOrNull()
-            } else null
-            pkgVer?.takeIf { it.contains('.') } ?: "136.0.0.0"
-        }
-        private val cachedChromeMajor: String by lazy {
-            cachedChromeFullVer.substringBefore('.').takeIf { it.toIntOrNull() in 80..400 } ?: "136"
-        }
         private val EMPTY_BYTES = ByteArray(0)
         private val EMPTY_JSON_BYTES = "{}".toByteArray()
         private val CORS_HEADERS = mapOf("Access-Control-Allow-Origin" to "*")
-        private val SAFE_TAG_RE = Regex("[^A-Za-z0-9-]")
-        private val HEAD_OPEN_TAG_RE = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
-        private val UNWANTED_MEDIA_RE = Regex(
-            "(?:^|[/_.?&-])(?:sfx|sound[-_]?effects?|ui[-_]?sounds?|click[-_]?sounds?|notification[-_]?sound|hover[-_]?sound|pop[-_]?sound|ui[-_]?chime|chime[-_]?sound|ui[-_]?ding|ding[-_]?(?:sound|sfx)|beep[-_]?(?:sound|sfx)|whoosh[-_]?(?:sound|sfx)|storyboard|sprite[-_]?(?:sheet|anim|thumb|preview)|hover[-_]?preview|thumb[-_]?preview|mini[-_]?preview|vpreview|preroll|pre[-_]?roll|midroll|postroll|ad[-_]?video|ad[-_]?break|vast[-_]?(?:ad|tag|video|xml)|vpaid|hero[-_]?bg|bg[-_]?video|background[-_]?video|ambient[-_]?(?:bg|video|loop)|decorative[-_]?(?:vid|video|bg|loop|anim)|banner[-_]?vid|banner[-_]?video|lottie|(?:loading|ui)[-_]?(?:spinner|loader)|(?:spinner|loader|skeleton|placeholder)[-_]?(?:anim|vid|video|bg|loop|ui)|avatar[-_]?(?:loop|anim|vid|video|clip)|sticker[-_]?(?:pack|anim|loop|vid)|emoji[-_]?(?:anim|loop|vid)|promo[-_]?(?:vid|video|bg|loop)|marketing[-_]?(?:vid|video|bg|loop)|homepage[-_]?(?:vid|video|bg|loop)|landing[-_]?(?:vid|video|bg|loop)|teaser[-_]?(?:vid|video|clip|loop)|reel[-_]?preview|card[-_]?preview|hover[-_]?(?:vid|video)|gifv?)(?:[/_.?&#-]|$)",
-            RegexOption.IGNORE_CASE
-        )
-
-        private fun buildUaCompatBootJs(): String {
-            val maj = cachedChromeMajor
-            val full = cachedChromeFullVer
-            val androidVer = "${Build.VERSION.RELEASE}.0.0"
-            return """(function(){
-try{
- if(navigator.webdriver===true){
-  Object.defineProperty(Navigator.prototype,'webdriver',{get:function(){return false;},configurable:true});
- }
-}catch(e){}
-try{
- var ua=String(navigator.userAgent||'');
- var isChr=/Chrome\/(\d+)/i.test(ua)&&!/Firefox\//i.test(ua);
- if(!isChr)return;
- var m=ua.match(/Chrome\/(\d+)/i);
- var maj=(m&&m[1])||'$maj';
- var full=(maj==='$maj')?'$full':(maj+'.0.0.0');
- var isMob=/Mobile|Android/i.test(ua);
- var plat=isMob?'Android':'Windows';
- var platVer=isMob?'$androidVer':'15.0.0';
- var brands=[{brand:'Chromium',version:maj},{brand:'Google Chrome',version:maj},{brand:'Not(A:Brand',version:'24'}];
- var fullList=[{brand:'Chromium',version:full},{brand:'Google Chrome',version:full},{brand:'Not(A:Brand',version:'24.0.0.0'}];
- var cur=navigator.userAgentData;
- var needsFix=!cur||!Array.isArray(cur.brands)||cur.brands.length<2||cur.brands.some(function(b){return !b||/webview/i.test(String(b.brand||''));})||cur.mobile!==isMob||String(cur.platform||'')!==plat;
- if(needsFix){
-  var uad={
-   brands:brands,
-   mobile:isMob,
-   platform:plat,
-   getHighEntropyValues:function(hints){
-    var out={brands:brands,mobile:isMob,platform:plat};
-    if(Array.isArray(hints)){
-     for(var i=0;i<hints.length;i++){
-      var k=hints[i];
-      if(k==='architecture')out.architecture=isMob?'':'x86';
-      else if(k==='bitness')out.bitness=isMob?'':'64';
-      else if(k==='fullVersionList')out.fullVersionList=fullList;
-      else if(k==='model')out.model='';
-      else if(k==='platformVersion')out.platformVersion=platVer;
-      else if(k==='uaFullVersion')out.uaFullVersion=full;
-      else if(k==='wow64')out.wow64=false;
-     }
-    }
-    return Promise.resolve(out);
-   },
-   toJSON:function(){return {brands:brands,mobile:isMob,platform:plat};}
-  };
-  Object.defineProperty(Navigator.prototype,'userAgentData',{get:function(){return uad;},configurable:true});
- }
-}catch(e){}
-})();"""
-        }
-
     }
 }
