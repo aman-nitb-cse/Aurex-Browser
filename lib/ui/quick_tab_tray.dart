@@ -1372,12 +1372,10 @@ class _QuickSquareSwipeCardState extends State<_QuickSquareSwipeCard> with Singl
               offset: Offset(0, _dy),
               child: Transform.scale(
                 scale: cardScale,
-                child: cardAlpha >= 0.999
-                    ? widget.childBuilder(_armed)
-                    : Opacity(
-                        opacity: cardAlpha,
-                        child: widget.childBuilder(_armed),
-                      ),
+                child: Opacity(
+                  opacity: cardAlpha,
+                  child: widget.childBuilder(_armed),
+                ),
               ),
             ),
           ],

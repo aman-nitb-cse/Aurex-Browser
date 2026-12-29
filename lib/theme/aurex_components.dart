@@ -1154,12 +1154,10 @@ class _GlassSegmentedState extends State<GlassSegmented>
                         width: segW,
                         height: innerH,
                         child: IgnorePointer(
-                          child: restPillOpacity >= 0.999
-                              ? DecoratedBox(decoration: thumbDecoration)
-                              : Opacity(
-                                  opacity: restPillOpacity,
-                                  child: DecoratedBox(decoration: thumbDecoration),
-                                ),
+                          child: Opacity(
+                            opacity: restPillOpacity,
+                            child: DecoratedBox(decoration: thumbDecoration),
+                          ),
                         ),
                       ),
                     Positioned.fill(
@@ -3700,9 +3698,7 @@ class _GoogleLoginSuccessCardState extends State<_GoogleLoginSuccessCard> with S
                             ),
                           ),
                           const SizedBox(height: 14),
-                          textT >= 0.999
-                              ? movedText
-                              : Opacity(opacity: textT, child: movedText),
+                          Opacity(opacity: textT, child: movedText),
                         ],
                       );
                     },

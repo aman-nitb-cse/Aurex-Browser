@@ -641,20 +641,17 @@ class _AppFloatingMediaLayer extends StatelessWidget {
                       ctrl: ctrl,
                       onReturnToBrowserRoot: _popToBrowserRoot,
                     ),
-                    builder: (_, t, child) {
-                      if (t >= 0.999) return child!;
-                      return Opacity(
-                        opacity: t.clamp(0.0, 1.0),
-                        child: Transform.translate(
-                          offset: Offset(0, (1.0 - t) * 18.0),
-                          child: Transform.scale(
-                            scale: 0.94 + 0.06 * t,
-                            alignment: Alignment.bottomCenter,
-                            child: child,
-                          ),
+                    builder: (_, t, child) => Opacity(
+                      opacity: t.clamp(0.0, 1.0),
+                      child: Transform.translate(
+                        offset: Offset(0, (1.0 - t) * 18.0),
+                        child: Transform.scale(
+                          scale: 0.94 + 0.06 * t,
+                          alignment: Alignment.bottomCenter,
+                          child: child,
                         ),
-                      );
-                    },
+                      ),
+                    ),
                   ),
                 ),
               if (showNativeAudioBar)

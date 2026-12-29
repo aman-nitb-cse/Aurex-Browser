@@ -812,7 +812,6 @@ class _InlineMiniPlayerOverlayState extends State<InlineMiniPlayerOverlay>
                         animation: _enterCtrl,
                         builder: (context, child) {
                           final t = _enterCtrl.value;
-                          if (t >= 0.999) return child!;
                           final scale = (0.86 + 0.14 * t).clamp(0.75, 1.08);
                           final dy = (1.0 - t) * 14.0;
                           final Widget moved = Transform.translate(
@@ -1845,8 +1844,7 @@ class _AudioPillArtworkState extends State<_AudioPillArtwork>
                       widget.thumbUrl,
                       width: 44,
                       height: 44,
-                      cacheWidth: 132,
-                      cacheHeight: 132,
+                      cacheWidth: 220,
                       fit: BoxFit.cover,
                       gaplessPlayback: true,
                       errorBuilder: (_, __, ___) => _musicCoverFallback(),

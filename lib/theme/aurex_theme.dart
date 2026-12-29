@@ -1164,18 +1164,18 @@ class _AurexPlayerPageRoute<T> extends PageRouteBuilder<T> {
                   final opacity = isReverse
                       ? v.clamp(0.0, 1.0)
                       : (raw * 1.65).clamp(0.0, 1.0);
-                  final scaled = Transform.scale(
-                    scale: scale,
-                    alignment: Alignment.center,
-                    child: cached!,
-                  );
                   return Stack(
                     fit: StackFit.expand,
                     children: [
                       ColoredBox(color: Colors.black.withValues(alpha: opacity)),
-                      opacity >= 0.999
-                          ? scaled
-                          : Opacity(opacity: opacity, child: scaled),
+                      Opacity(
+                        opacity: opacity,
+                        child: Transform.scale(
+                          scale: scale,
+                          alignment: Alignment.center,
+                          child: cached!,
+                        ),
+                      ),
                     ],
                   );
                 },
@@ -1298,24 +1298,25 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
       return const SizedBox.shrink();
     }
     final clampedR = radius.clamp(0.0, 64.0);
-    Widget card = ClipRRect(
-      borderRadius: BorderRadius.circular(clampedR),
-      child: FittedBox(
-        fit: BoxFit.cover,
-        alignment: Alignment.topCenter,
-        child: SizedBox(
-          width: sourceSize.width,
-          height: sourceSize.height,
-          child: cachedLayer,
-        ),
-      ),
-    );
-    if (opacity < 0.999) {
-      card = Opacity(opacity: opacity, child: card);
-    }
     return Positioned.fromRect(
       rect: rect,
-      child: IgnorePointer(child: card),
+      child: IgnorePointer(
+        child: Opacity(
+          opacity: opacity,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(clampedR),
+            child: FittedBox(
+              fit: BoxFit.cover,
+              alignment: Alignment.topCenter,
+              child: SizedBox(
+                width: sourceSize.width,
+                height: sourceSize.height,
+                child: cachedLayer,
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1345,23 +1346,19 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
           final raw = anim.value.clamp(0.0, 1.0);
           final isSettled = (raw >= 0.999 && anim.status == AnimationStatus.completed) ||
               (raw <= 0.001 && anim.status == AnimationStatus.dismissed);
-          if (isSettled) {
-            return raw >= 0.5 ? pageChild! : const SizedBox.shrink();
-          }
-
           final isReverse = anim.status == AnimationStatus.reverse;
           final size = MediaQuery.sizeOf(context);
           final topPad = MediaQuery.paddingOf(context).top;
           final defaultViewport = Rect.fromLTRB(0.0, topPad, size.width, size.height);
 
-          // Synchronized grid backdrop opacity + subtle depth scale:
-          // - Enter (Web -> Tabs): grid fades in immediately (0.0 -> 0.42) behind the shrinking
-          //   full-screen card so the live WebView never double-ghosts around the card edges.
-          // - Exit (Tabs -> Web): grid stays solid while the tapped card expands, only fading
-          //   out at the tail (p: 0.60 -> 0.96) once the card already covers the screen.
+          // Synchronized grid backdrop opacity + subtle depth scale with constant tree depth
+          // (RenderOpacity skips saveLayer at 1.0, and TabManagerSheet State never remounts).
           final double gridOpacity;
           final double gridScale;
-          if (isReverse) {
+          if (isSettled) {
+            gridOpacity = raw >= 0.5 ? 1.0 : 0.0;
+            gridScale = 1.0;
+          } else if (isReverse) {
             final p = (1.0 - raw).clamp(0.0, 1.0);
             final fadeT = ((p - 0.60) / 0.36).clamp(0.0, 1.0);
             gridOpacity = (1.0 - Curves.easeInOut.transform(fadeT)).clamp(0.0, 1.0);
@@ -1372,17 +1369,19 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
             gridScale = 0.955 + 0.045 * _enterCurve.transform(raw);
           }
 
-          Widget backdropLayer = Transform.scale(
-            scale: gridScale,
-            alignment: Alignment.center,
-            child: pageChild,
+          final backdropLayer = Opacity(
+            opacity: gridOpacity,
+            child: Transform.scale(
+              scale: gridScale,
+              alignment: Alignment.center,
+              child: pageChild,
+            ),
           );
-          if (gridOpacity < 0.999) {
-            backdropLayer = Opacity(opacity: gridOpacity, child: backdropLayer);
-          }
 
           Widget morphOverlay = const SizedBox.shrink();
-          if (isReverse) {
+          if (isSettled) {
+            // Settled: keep backdropLayer mounted at constant depth with no morph overlay.
+          } else if (isReverse) {
             final p = (1.0 - raw).clamp(0.0, 1.0);
             final v = _exitCurve.transform(p);
             _resolvedExitCard ??= AurexTabsTransition.exitCard ??

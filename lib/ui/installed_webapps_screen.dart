@@ -47,7 +47,6 @@ class _InstalledWebAppsScreenState extends State<InstalledWebAppsScreen> {
             width: size,
             height: size,
             cacheWidth: (size * 3).round(),
-            cacheHeight: (size * 3).round(),
             fit: BoxFit.cover,
             gaplessPlayback: true,
           ),

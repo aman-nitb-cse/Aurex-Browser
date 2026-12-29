@@ -4273,9 +4273,7 @@ class _SwipeUpDismissWrapperState extends State<_SwipeUpDismissWrapper>
                 ),
                 Transform.translate(
                   offset: Offset(0, dy),
-                  child: contentAlpha >= 0.999
-                      ? cachedChild!
-                      : Opacity(opacity: contentAlpha, child: cachedChild!),
+                  child: Opacity(opacity: contentAlpha, child: cachedChild!),
                 ),
               ],
             ),

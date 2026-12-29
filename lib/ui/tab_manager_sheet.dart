@@ -1238,11 +1238,7 @@ class _TabManagerSheetState extends State<TabManagerSheet> {
       cardRadius: _gridView ? 13.0 : kCardRadius,
       fallbackBg: p.dark ? const Color(0xFF0E121E) : const Color(0xFFF2F5FB),
     );
-    // Skip redundant selectTab() + notifyListeners() rebuild when returning to the
-    // already-active tab so Frame 0 of Tabs -> Web stays 100% jank-free.
-    if (targetIdx != widget.ctrl.currentIndex) {
-      widget.ctrl.selectTab(targetIdx);
-    }
+    widget.ctrl.selectTab(targetIdx);
     Navigator.pop(context);
   }
   int? _selectedGroupId;
