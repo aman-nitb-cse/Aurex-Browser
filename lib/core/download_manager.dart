@@ -1533,17 +1533,6 @@ class AurexDownloadManager extends ChangeNotifier {
         low.contains('?token=');
   }
 
-  IOClient _clientFor(int id, {int maxConnections = 8}) {
-    final existing = _activeClients[id];
-    if (existing != null) {
-      existing.ensureCapacity(maxConnections);
-      return existing.client;
-    }
-    final created = _DownloadClientEntry.create(maxConnections);
-    _activeClients[id] = created;
-    return created.client;
-  }
-
   void _closeClients(int id) {
     _activeClients.remove(id)?.close();
   }

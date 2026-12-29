@@ -1,8 +1,8 @@
 # Aurex Browser — Architecture & Codebase Map
 
 Aurex Browser is a high-performance Android browser built with a three-layer architecture:
-- **Flutter / Dart (`lib/`)**: Liquid Glass UI (`liquid_glass_widgets v1.32.1`), state management, tab/download/media orchestration, and extractors (~107k LOC).
-- **Android / Kotlin (`android/app/src/main/kotlin/com/aurex/browser/`)**: Native WebView host, Media3/ExoPlayer inline video player, PiP & background media services, AdBlocker/FilterEngine, extension runtime, and download service (~45k LOC, 59 files).
+- **Flutter / Dart (`lib/`)**: Liquid Glass UI (`liquid_glass_widgets v1.32.1`), state management, tab/download/media orchestration, and extractors (114 files, ~107k LOC).
+- **Android / Kotlin (`android/app/src/main/kotlin/com/aurex/browser/`)**: Native WebView host, Media3/ExoPlayer inline video player, PiP & background media services, AdBlocker/FilterEngine, extension runtime, and download service (64 files, ~45k LOC).
 - **Rust FFI (`lib/core/rust_core_ffi.dart`)**: High-speed native parsing, filtering, and crypto/data primitives compiled for `arm64-v8a`.
 
 ---
@@ -77,7 +77,7 @@ Aurex-Browser/
 │   ├── AdBlocker.kt / FilterEngine.kt / AdultFilter.kt / PopupGuard.kt # Privacy & blocking
 │   ├── AurexExtensionEngine.kt / AurexExtensionBackgroundHost.kt / AurexExtensionPopupFactory.kt
 │   └── AurexMediaHub.kt / AurexCentralMediaHub.kt / AurexVaultCrypto.kt / AurexCrashVault.kt
-├── test/                            # Unit & widget tests (8 files)
+├── test/                            # Unit & widget tests (9 files)
 └── integration_test/                # On-device E2E & player transition tests (2 files)
 ```
 
@@ -142,4 +142,19 @@ All cross-layer communication runs over 4 explicit channels/PlatformViews, centr
 - **Phase 3 (Kotlin Player Split)** ✅: Split `AurexInlinePlayerFactory.kt` (2,569 → 1,822 LOC) into focused, cohesive modules under `player/` (`AurexLocalDataSources.kt`, `SeamlessPlayerHandoff.kt`, `ActiveInlinePlayerRegistry.kt`, `AurexPlayerMediaHelpers.kt`) while keeping `package com.aurex.browser`.
 - **Phase 4 (Kotlin WebView Split)** ✅: Split `AurexWebViewFactory.kt` (4,376 → 3,515 LOC) into focused, cohesive modules under `webview/` (`AurexWebViewUaHelper.kt`, `AurexWebViewBootScripts.kt`, `AurexWebViewMediaSniffer.kt`, `AurexExtensionPageShim.kt`, `AurexWebViewSnapshotter.kt`) while keeping `package com.aurex.browser`.
 - **Phase 5 (Dart Modularization)** ✅: Modularized the 4 largest Dart UI & Theme files (`player_hud_widgets.dart`, `browser_screen.dart`, `panels_sheet.dart`, `aurex_components.dart`) into 12 feature-focused `part` files across `ui/player/`, `ui/browser/`, `ui/panels/`, and `theme/components/` with 0 new analyzer diagnostics.
-- **Phase 6 (Final Hygiene)**: Dead-code cleanup, import/lint sweep, and final `ARCHITECTURE.md` update.
+- **Phase 6 (Final Hygiene)** ✅: Dead-code & unused-import sweep across Dart (`lib/`, `test/`) and Kotlin (`player/`, `webview/`), bridge contract lockstep verification, and final `ARCHITECTURE.md` quick-reference guide.
+
+---
+
+## 6. Quick-Reference: Where to Edit What
+
+| Task / Bug Area | Primary File(s) |
+|---|---|
+| **Bridge / Channel IDs** | `lib/core/bridge_contracts.dart` ↔ `AurexBridgeContracts.kt` (`test/bridge_contracts_test.dart`) |
+| **Liquid Glass Theme & Components** | `lib/theme/aurex_theme.dart`, `lib/theme/aurex_components.dart`, `lib/theme/components/*` |
+| **Browser Toolbar, Address Pill, Tab Swipe** | `lib/ui/browser_screen.dart`, `lib/ui/browser/*` |
+| **WebView UA, Boot JS, Media Sniffer, Snapshots** | `AurexWebViewFactory.kt`, `webview/*` |
+| **Video Player HUD, Scrubber, Subtitles, Pills** | `lib/ui/player_hud_widgets.dart`, `lib/ui/player/*` |
+| **Native ExoPlayer, Fit/Crop/Fill, Handoff, PiP** | `AurexInlinePlayerFactory.kt`, `player/*`, `AurexPipScripts.kt` |
+| **Library Sheets & Media Quality Picker** | `lib/ui/panels_sheet.dart`, `lib/ui/panels/media_quality_sheet.dart` |
+| **Downloads & Stream Muxing** | `lib/core/download_manager.dart`, `lib/core/download_manager_streams.dart`, `AurexDownloadService.kt` |
