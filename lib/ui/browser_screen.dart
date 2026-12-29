@@ -3377,6 +3377,15 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
           onToolbarVisibility: (visible) {
             ctrl.setToolbarVisibility(visible);
           },
+          onScrollIdle: () {
+            if (!mounted || tab.isHome) return;
+            if (tab.id == ctrl.focusedTab.id &&
+                !ctrl.inInlineWebPlayer &&
+                !ctrl.inPipMode &&
+                (ModalRoute.of(context)?.isCurrent ?? true)) {
+              ctrl.scheduleIdleSnapshot(tab);
+            }
+          },
           onPullRefresh: (progress, armed, triggered) {
             if (triggered) {
               AurexHaptics.success();

@@ -549,6 +549,11 @@ class AurexPlatformWebView(
     private var lastRealTapAt = 0L
     private var lastFingerUpAt = 0L
     private var lastScrollAt = 0L
+    private val scrollIdleRunnable = Runnable {
+        if (!disposed.get() && !isFingerDown && webView.isAttachedToWindow && webView.visibility == View.VISIBLE) {
+            sendEvent("onScrollIdle", emptyMap())
+        }
+    }
     private var barVisibleReported = true
     private var barToggledAt = 0L
     private var lastUserRevealAt = 0L
@@ -1921,6 +1926,7 @@ class AurexPlatformWebView(
                     swipeAnchorX = ev.rawX
                     swipeAnchorY = ev.rawY
                     touchLastRawY = ev.rawY
+                    mainHandler.removeCallbacks(scrollIdleRunnable)
                     // Always reset stale inner-scroll flag on touch-down; JS touchstart/touchmove/scroll sets it live
                     innerScrollBlockedPtr = false
                     val recentlyScrolled = (nowDown - lastScrollAt) < 350L
@@ -2066,6 +2072,8 @@ class AurexPlatformWebView(
             if (dy == 0) return@setOnScrollChangeListener
             val now = SystemClock.uptimeMillis()
             lastScrollAt = now
+            mainHandler.removeCallbacks(scrollIdleRunnable)
+            mainHandler.postDelayed(scrollIdleRunnable, 450L)
             if (!autoHideToolbarEnabled) return@setOnScrollChangeListener
             // Always reveal when scrolling back up to the very top of the page
             if (!barVisibleReported && dy < 0 && y <= topRevealY) {
@@ -4235,6 +4243,7 @@ class AurexPlatformWebView(
 
     override fun dispose() {
         disposed.set(true)
+        mainHandler.removeCallbacks(scrollIdleRunnable)
         cancelPendingRetry()
         extPageRuntimeClient?.let { (oldId, oldClient) ->
             AurexExtensionPortHub.unregisterRuntimeClient(oldId, oldClient)

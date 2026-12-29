@@ -219,11 +219,17 @@ class BrowserController extends ChangeNotifier {
     _tabSnapshotFutures.remove(tabId);
   }
 
-  Future<void> captureTabSnapshot(BrowserTab tab, {bool force = false, bool allowSurfaceCopy = false}) {
+  Future<void> captureTabSnapshot(
+    BrowserTab tab, {
+    bool force = false,
+    bool allowSurfaceCopy = false,
+    int maxWidth = 360,
+  }) {
     if (tab.isHome || tab.isSleeping || tab.pageErrorCode != 0 || tab.pageErrorMessage != null) {
       return Future<void>.value();
     }
     final id = tab.id;
+    final expectedNavGen = tab.navGen;
     final inFlight = _tabSnapshotFutures[id];
     if (inFlight != null) return inFlight;
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -235,25 +241,45 @@ class BrowserController extends ChangeNotifier {
     if (wv == null) return Future<void>.value();
     final future = () async {
       try {
-        final bytes = await wv.captureSnapshot(maxWidth: 360, allowSurfaceCopy: allowSurfaceCopy);
-        if (bytes != null && bytes.isNotEmpty && tabs.any((t) => t.id == id)) {
-          _tabSnapshots.remove(id);
-          _tabSnapshots[id] = bytes;
-          _tabSnapshotLastMs[id] = DateTime.now().millisecondsSinceEpoch;
-          while (_tabSnapshots.length > 28) {
-            final oldestKey = _tabSnapshots.keys.first;
-            if (oldestKey == id) break;
-            _tabSnapshots.remove(oldestKey);
-            _tabSnapshotLastMs.remove(oldestKey);
-          }
-          tabPreviewRevision.value++;
+        final bytes = await wv.captureSnapshot(maxWidth: maxWidth, allowSurfaceCopy: allowSurfaceCopy);
+        if (bytes == null || bytes.isEmpty) return;
+        // Verify the tab still exists, has not navigated away, and (if a surface copy
+        // was permitted) is still the active tab so one tab's picture is never saved
+        // under another tab's ID.
+        final stillMatches = tabs.any(
+          (t) => t.id == id && t.navGen == expectedNavGen && !t.isSleeping && !t.isHome,
+        );
+        if (!stillMatches) return;
+        if (allowSurfaceCopy && (tabs.isEmpty || activeTab.id != id)) return;
+        _tabSnapshots.remove(id);
+        _tabSnapshots[id] = bytes;
+        _tabSnapshotLastMs[id] = DateTime.now().millisecondsSinceEpoch;
+        while (_tabSnapshots.length > 28) {
+          final oldestKey = _tabSnapshots.keys.first;
+          if (oldestKey == id) break;
+          _tabSnapshots.remove(oldestKey);
+          _tabSnapshotLastMs.remove(oldestKey);
         }
+        tabPreviewRevision.value++;
       } finally {
         _tabSnapshotFutures.remove(id);
       }
     }();
     _tabSnapshotFutures[id] = future;
     return future;
+  }
+
+  /// Ahead-of-time snapshot refresh triggered when scrolling or page load settles,
+  /// so tab switching can use the cached snapshot with zero main-thread draw stutter.
+  void scheduleIdleSnapshot(BrowserTab tab, {int maxWidth = 540}) {
+    if (tab.isHome || tab.isSleeping || tab.pageErrorCode != 0 || tab.pageErrorMessage != null) {
+      return;
+    }
+    if (tabs.isEmpty || activeTab.id != tab.id) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final prev = _tabSnapshotLastMs[tab.id] ?? 0;
+    if (now - prev < 2500) return;
+    unawaited(captureTabSnapshot(tab, force: false, allowSurfaceCopy: false, maxWidth: maxWidth));
   }
   final ValueNotifier<int> mediaRevision = ValueNotifier<int>(0);
   final ValueNotifier<int> settingsRevision = ValueNotifier<int>(0);
@@ -2102,8 +2128,14 @@ class BrowserController extends ChangeNotifier {
     }
     tabs.add(t);
     if (select) {
-      if (prevTab != null && !prevTab.isHome && !prevTab.isSleeping) {
-        unawaited(captureTabSnapshot(prevTab));
+      // Use the ahead-of-time cached snapshot when present so switching never triggers
+      // a synchronous main-thread webView.draw() during the switch frame.
+      if (prevTab != null && !prevTab.isHome && !prevTab.isSleeping && !_tabSnapshots.containsKey(prevTab.id)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (tabs.any((x) => x.id == prevTab.id && !x.isSleeping && !x.isHome)) {
+            unawaited(captureTabSnapshot(prevTab, allowSurfaceCopy: false));
+          }
+        });
       }
       _autoMiniPipOnLeave(prevTab, t);
       currentIndex = tabs.length - 1;
@@ -2130,8 +2162,12 @@ class BrowserController extends ChangeNotifier {
       AppLog.crumb('Tab', 'switch -> ${t.isHome ? "home" : (t.incognito ? "<private>" : hostOfUrl(t.url))} (${index + 1}/${tabs.length})');
     }
     if (prevTab != null && prevTab.id != t.id) {
-      if (!prevTab.isHome && !prevTab.isSleeping) {
-        unawaited(captureTabSnapshot(prevTab));
+      if (!prevTab.isHome && !prevTab.isSleeping && !_tabSnapshots.containsKey(prevTab.id)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (tabs.any((x) => x.id == prevTab.id && !x.isSleeping && !x.isHome)) {
+            unawaited(captureTabSnapshot(prevTab, allowSurfaceCopy: false));
+          }
+        });
       }
       _autoMiniPipOnLeave(prevTab, t);
     }

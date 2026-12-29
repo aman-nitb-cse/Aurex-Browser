@@ -1538,6 +1538,7 @@ class AurexWebViewController {
     required void Function(String url, String ua, String disposition, String mime, int size) onDownloadRequested,
     required void Function(String url) onNewTabRequested,
     required void Function(bool visible) onToolbarVisibility,
+    void Function()? onScrollIdle,
     required void Function(double progress, bool armed, bool triggered) onPullRefresh,
     required void Function(String url, String imageUrl, String title) onLongPressContext,
     required void Function(String host, String url, String kind) onPopupBlocked,
@@ -1639,6 +1640,9 @@ class AurexWebViewController {
           break;
         case 'onToolbarVisibility':
           onToolbarVisibility((m['visible'] as bool?) ?? true);
+          break;
+        case 'onScrollIdle':
+          onScrollIdle?.call();
           break;
         case 'onPullRefresh':
           onPullRefresh(
