@@ -1227,19 +1227,43 @@ class _TabManagerSheetState extends State<TabManagerSheet> {
     );
   }
 
-  void _selectTabWithZoom(int tabIdx, BrowserTab tab, AurexPalette p) {
+  bool _poppingTab = false;
+
+  Future<void> _selectTabWithZoom(int tabIdx, BrowserTab tab, AurexPalette p) async {
+    if (_poppingTab) return;
+    _poppingTab = true;
+    final sw = Stopwatch()..start();
     final liveIdx = widget.ctrl.tabs.indexWhere((x) => x.id == tab.id);
     final targetIdx = liveIdx >= 0 ? liveIdx : tabIdx;
     final cardRect = _previewRectForTab(tab.id) ?? _computedPreviewRectForTab(tab.id);
+    final snap = tab.isHome ? null : widget.ctrl.tabSnapshotFor(tab.id);
+    final decoded = snap != null && snap.isNotEmpty
+        ? await TabsZoomCardPayload.decodeSnapshot(snap, context)
+        : null;
+    debugPrint(
+      '[AurexTiming][TabsToWeb] decode_done=${sw.elapsedMilliseconds}ms hasSnap=${snap != null && snap.isNotEmpty} decoded=${decoded != null}',
+    );
+    if (!mounted) {
+      decoded?.dispose();
+      _poppingTab = false;
+      return;
+    }
     AurexTabsTransition.exitCard = TabsZoomCardPayload(
-      snapshot: tab.isHome ? null : widget.ctrl.tabSnapshotFor(tab.id),
+      snapshot: snap,
+      decodedImage: decoded,
+      timingWatch: sw,
       cardRect: cardRect,
       viewportRect: AurexTabsTransition.webViewportRectResolver?.call(),
       cardRadius: _gridView ? 13.0 : kCardRadius,
       fallbackBg: p.dark ? const Color(0xFF0E121E) : const Color(0xFFF2F5FB),
     );
-    widget.ctrl.selectTab(targetIdx);
+    // Pop immediately so frame 0 of the exit zoom starts on the very next frame.
+    // Defer selectTab() to post-frame so BrowserScreen rebuild and native setActive()
+    // never stall frame 0 of the zoom-out transition.
     Navigator.pop(context);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      widget.ctrl.selectTab(targetIdx);
+    });
   }
   int? _selectedGroupId;
   String _query = '';
@@ -2713,14 +2737,13 @@ class _TabManagerSheetState extends State<TabManagerSheet> {
                           final snap = t.isHome ? null : ctrl.tabSnapshotFor(t.id);
                           final Widget previewBody;
                           if (snap != null) {
-                            previewBody = Image.memory(
-                              snap,
+                            previewBody = Image(
+                              image: TabsZoomCardPayload.imageProviderFor(snap),
                               key: ValueKey('snap_${t.id}_${snap.length}'),
                               fit: BoxFit.cover,
                               alignment: Alignment.topCenter,
                               width: double.infinity,
                               height: double.infinity,
-                              cacheWidth: 420,
                               gaplessPlayback: true,
                               filterQuality: FilterQuality.medium,
                             );

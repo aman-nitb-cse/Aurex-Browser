@@ -1269,6 +1269,17 @@ class AurexTabsTransition {
   static Rect? Function()? exactActiveCardRectResolver;
   static TabsZoomCardPayload? Function()? fallbackExitCardResolver;
   static Rect? Function()? webViewportRectResolver;
+
+  /// Opacity for floating browser chrome (capsule toolbar & MediaFab) so it
+  /// fades independently of the flying WebView card during Web <-> Tabs zoom.
+  static final ValueNotifier<double> chromeOpacity = ValueNotifier<double>(1.0);
+
+  static void setChromeOpacity(double value) {
+    final clamped = value.clamp(0.0, 1.0);
+    if ((chromeOpacity.value - clamped).abs() > 0.002) {
+      chromeOpacity.value = clamped;
+    }
+  }
 }
 
 class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
@@ -1280,6 +1291,8 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
   Widget? _cachedExitLayer;
   TabsZoomCardPayload? _cachedExitPayloadRef;
   bool _loggedEnterFirstFrame = false;
+  bool _loggedExitFirstFrame = false;
+  VoidCallback? _chromeAnimListener;
 
   // Fluid iOS-style ease-out: smooth launch without a jarring Frame-1 teleport,
   // gliding cleanly to rest at the exact card or viewport rect.
@@ -1453,6 +1466,17 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
                     (exit.snapshot != null && exit.snapshot!.isNotEmpty)) &&
                 startRect != null;
             if (hasSnap) {
+              if (!_loggedExitFirstFrame) {
+                _loggedExitFirstFrame = true;
+                final sw = exit.timingWatch;
+                final firstP = p;
+                final hasDecoded = exit.decodedImage != null;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  debugPrint(
+                    '[AurexTiming][TabsToWeb] first_frame_painted=${sw?.elapsedMilliseconds ?? -1}ms exit_p=${firstP.toStringAsFixed(3)} decoded=$hasDecoded',
+                  );
+                });
+              }
               final endRect = exit.viewportRect ??
                   AurexTabsTransition.webViewportRectResolver?.call() ??
                   defaultViewport;
@@ -1556,6 +1580,29 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
     );
   }
 
+  void _syncChromeOpacity() {
+    final anim = animation;
+    if (anim == null) return;
+    final raw = anim.value.clamp(0.0, 1.0);
+    final status = anim.status;
+    if (status == AnimationStatus.dismissed || raw <= 0.001) {
+      AurexTabsTransition.setChromeOpacity(1.0);
+      return;
+    }
+    if (status == AnimationStatus.completed || raw >= 0.999) {
+      AurexTabsTransition.setChromeOpacity(0.0);
+      return;
+    }
+    if (status == AnimationStatus.reverse) {
+      final p = (1.0 - raw).clamp(0.0, 1.0);
+      final fadeT = ((p - 0.62) / 0.38).clamp(0.0, 1.0);
+      AurexTabsTransition.setChromeOpacity(Curves.easeOut.transform(fadeT));
+    } else {
+      final fadeT = (raw / 0.32).clamp(0.0, 1.0);
+      AurexTabsTransition.setChromeOpacity(1.0 - Curves.easeIn.transform(fadeT));
+    }
+  }
+
   @override
   TickerFuture didPush() {
     AurexTabsTransition.exitCard = null;
@@ -1566,18 +1613,27 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
     _cachedExitLayer = null;
     _cachedExitPayloadRef = null;
     _loggedEnterFirstFrame = false;
+    _loggedExitFirstFrame = false;
+    _chromeAnimListener = _syncChromeOpacity;
+    animation?.addListener(_chromeAnimListener!);
     AurexHaptics.windowOpen();
     return super.didPush();
   }
 
   @override
   bool didPop(T? result) {
+    _loggedExitFirstFrame = false;
     AurexHaptics.windowClose();
     return super.didPop(result);
   }
 
   @override
   void dispose() {
+    if (_chromeAnimListener != null) {
+      animation?.removeListener(_chromeAnimListener!);
+      _chromeAnimListener = null;
+    }
+    AurexTabsTransition.setChromeOpacity(1.0);
     enterPayload?.disposeDecodedImage();
     _resolvedExitCard?.disposeDecodedImage();
     AurexTabsTransition.exitCard?.disposeDecodedImage();

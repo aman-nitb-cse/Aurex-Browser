@@ -1431,15 +1431,21 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                         curve: Curves.easeOutCubic,
                         right: 14,
                         bottom: (ctrl.barTop ? (14.0 + rawNavBottom) : (toolbarBottom + capsuleH + 10.0)) + audioPillClearance,
-                        child: AnimatedBuilder(
-                          animation: Listenable.merge([ctrl.barVisibleNotifier, _hideForWebKbNotifier]),
-                          builder: (_, child) => AurexBarReveal(
-                            visible: showBarFor(ctrl.barVisibleNotifier.value),
-                            slideOffset: Offset(0, ctrl.barTop ? 1.45 : 1.85),
-                            scaleBegin: 0.90,
-                            scaleAlignment: Alignment.bottomRight,
-                            child: child!,
+                        child: ValueListenableBuilder<double>(
+                          valueListenable: AurexTabsTransition.chromeOpacity,
+                          builder: (_, chromeOp, c) => IgnorePointer(
+                            ignoring: chromeOp < 0.05,
+                            child: Opacity(opacity: chromeOp, child: c),
                           ),
+                          child: AnimatedBuilder(
+                            animation: Listenable.merge([ctrl.barVisibleNotifier, _hideForWebKbNotifier]),
+                            builder: (_, child) => AurexBarReveal(
+                              visible: showBarFor(ctrl.barVisibleNotifier.value),
+                              slideOffset: Offset(0, ctrl.barTop ? 1.45 : 1.85),
+                              scaleBegin: 0.90,
+                              scaleAlignment: Alignment.bottomRight,
+                              child: child!,
+                            ),
                           child: ValueListenableBuilder<int>(
                             valueListenable: ctrl.mediaRevision,
                             builder: (_, __, ___) {
@@ -1518,6 +1524,7 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                               );
                             },
                           ),
+                        ),
                         ),
                       ),
 
@@ -1937,19 +1944,26 @@ class _BrowserScreenState extends State<BrowserScreen> with WidgetsBindingObserv
                           ),
                           child: child,
                         ),
-                        child: AnimatedBuilder(
-                          animation: Listenable.merge([ctrl.barVisibleNotifier, _hideForWebKbNotifier]),
-                          builder: (_, child) => AurexBarReveal(
-                            visible: showBarFor(ctrl.barVisibleNotifier.value),
-                            slideOffset: Offset(0, ctrl.barTop ? -1.45 : 1.45),
-                            scaleBegin: 0.95,
-                            scaleAlignment: ctrl.barTop ? Alignment.topCenter : Alignment.bottomCenter,
-                            child: child!,
+                        child: ValueListenableBuilder<double>(
+                          valueListenable: AurexTabsTransition.chromeOpacity,
+                          builder: (_, chromeOp, c) => IgnorePointer(
+                            ignoring: chromeOp < 0.05,
+                            child: Opacity(opacity: chromeOp, child: c),
                           ),
-                          child: RepaintBoundary(
-                            child: ValueListenableBuilder<int>(
-                              valueListenable: ctrl.toolbarRevision,
-                              builder: (_, __, ___) => _buildToolbar(tab, p, accent),
+                          child: AnimatedBuilder(
+                            animation: Listenable.merge([ctrl.barVisibleNotifier, _hideForWebKbNotifier]),
+                            builder: (_, child) => AurexBarReveal(
+                              visible: showBarFor(ctrl.barVisibleNotifier.value),
+                              slideOffset: Offset(0, ctrl.barTop ? -1.45 : 1.45),
+                              scaleBegin: 0.95,
+                              scaleAlignment: ctrl.barTop ? Alignment.topCenter : Alignment.bottomCenter,
+                              child: child!,
+                            ),
+                            child: RepaintBoundary(
+                              child: ValueListenableBuilder<int>(
+                                valueListenable: ctrl.toolbarRevision,
+                                builder: (_, __, ___) => _buildToolbar(tab, p, accent),
+                              ),
                             ),
                           ),
                         ),

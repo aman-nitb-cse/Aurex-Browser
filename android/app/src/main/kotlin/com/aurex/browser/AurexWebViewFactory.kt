@@ -3962,7 +3962,8 @@ class AurexPlatformWebView(
                     }
                     return best
                 }
-                fun encodeAndFinish(bmp: Bitmap) {
+                val captureStartNs = System.nanoTime()
+                fun encodeAndFinish(bmp: Bitmap, source: String) {
                     MEDIA_PROBE_EXEC.execute {
                         val bytes = runCatching {
                             val baos = java.io.ByteArrayOutputStream(24 * 1024)
@@ -3970,86 +3971,92 @@ class AurexPlatformWebView(
                             baos.toByteArray()
                         }.getOrNull()
                         runCatching { bmp.recycle() }
+                        val elapsedMs = (System.nanoTime() - captureStartNs) / 1_000_000L
+                        Log.d("AurexTiming", "[Snapshot] source=$source bytes=${bytes?.size ?: 0} elapsed=${elapsedMs}ms")
                         finish(bytes)
                     }
                 }
-                fun fallbackSoftwareDraw() {
-                    val bmp = runCatching {
-                        Bitmap.createBitmap(tw, th, Bitmap.Config.RGB_565).also { b ->
-                            val c = android.graphics.Canvas(b)
-                            c.scale(scale, scale)
-                            webView.draw(c)
-                        }
-                    }.getOrNull()
-                    if (bmp == null) {
+                fun trySurfacePixelCopyFallback() {
+                    if (!allowSurfaceCopy || Build.VERSION.SDK_INT < 26 || !webView.isAttachedToWindow || webView.visibility != View.VISIBLE) {
                         finish(null)
                         return
                     }
-                    encodeAndFinish(bmp)
-                }
-                // Flutter TLHC renders WebViews onto FlutterSurfaceView (a SurfaceView z-ordered
-                // behind activity.window), so PixelCopy.request(window, ...) returns transparent
-                // zeros (solid black JPEG). Copy directly from FlutterSurfaceView instead, and
-                // verify the bitmap is non-blank before accepting, falling back to webView.draw().
-                if (allowSurfaceCopy && Build.VERSION.SDK_INT >= 26 && webView.isAttachedToWindow && webView.visibility == View.VISIBLE) {
                     val decor = activity.window?.decorView
                     val sv = decor?.let { findFlutterSurfaceView(it) }
-                    if (sv != null && sv.width > 0 && sv.height > 0) {
-                        val wvLoc = IntArray(2)
-                        val svLoc = IntArray(2)
-                        webView.getLocationInWindow(wvLoc)
-                        sv.getLocationInWindow(svLoc)
-                        val relX = wvLoc[0] - svLoc[0]
-                        val relY = wvLoc[1] - svLoc[1]
-                        val srcRect = Rect(
-                            relX.coerceAtLeast(0),
-                            relY.coerceAtLeast(0),
-                            (relX + w).coerceAtMost(sv.width),
-                            (relY + h).coerceAtMost(sv.height)
-                        )
-                        if (srcRect.width() >= (w * 0.5f).toInt().coerceAtLeast(1) &&
-                            srcRect.height() >= (h * 0.5f).toInt().coerceAtLeast(1)
-                        ) {
-                            val dstScale = (reqWidth.toFloat() / srcRect.width().toFloat()).coerceAtMost(1f)
-                            val dstW = (srcRect.width() * dstScale).toInt().coerceAtLeast(1)
-                            val dstH = (srcRect.height() * dstScale).toInt().coerceAtLeast(1)
-                            val dstBmp = runCatching { Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888) }.getOrNull()
-                            if (dstBmp != null) {
-                                try {
-                                    PixelCopy.request(sv, srcRect, dstBmp, { copyRes ->
-                                        if (copyRes == PixelCopy.SUCCESS) {
-                                            MEDIA_PROBE_EXEC.execute {
-                                                if (isBitmapBlankOrBlack(dstBmp)) {
-                                                    runCatching { dstBmp.recycle() }
-                                                    mainHandler.post { fallbackSoftwareDraw() }
-                                                } else {
-                                                    val bytes = runCatching {
-                                                        val baos = java.io.ByteArrayOutputStream(24 * 1024)
-                                                        dstBmp.compress(Bitmap.CompressFormat.JPEG, 78, baos)
-                                                        baos.toByteArray()
-                                                    }.getOrNull()
-                                                    runCatching { dstBmp.recycle() }
-                                                    if (bytes != null && bytes.isNotEmpty()) {
-                                                        finish(bytes)
-                                                    } else {
-                                                        mainHandler.post { fallbackSoftwareDraw() }
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            runCatching { dstBmp.recycle() }
-                                            fallbackSoftwareDraw()
-                                        }
-                                    }, mainHandler)
-                                    return
-                                } catch (_: Throwable) {
-                                    runCatching { dstBmp.recycle() }
+                    if (sv == null || sv.width <= 0 || sv.height <= 0) {
+                        finish(null)
+                        return
+                    }
+                    val wvLoc = IntArray(2)
+                    val svLoc = IntArray(2)
+                    webView.getLocationInWindow(wvLoc)
+                    sv.getLocationInWindow(svLoc)
+                    val relX = wvLoc[0] - svLoc[0]
+                    val relY = wvLoc[1] - svLoc[1]
+                    val srcRect = Rect(
+                        relX.coerceAtLeast(0),
+                        relY.coerceAtLeast(0),
+                        (relX + w).coerceAtMost(sv.width),
+                        (relY + h).coerceAtMost(sv.height)
+                    )
+                    if (srcRect.width() < (w * 0.5f).toInt().coerceAtLeast(1) ||
+                        srcRect.height() < (h * 0.5f).toInt().coerceAtLeast(1)
+                    ) {
+                        finish(null)
+                        return
+                    }
+                    val dstScale = (reqWidth.toFloat() / srcRect.width().toFloat()).coerceAtMost(1f)
+                    val dstW = (srcRect.width() * dstScale).toInt().coerceAtLeast(1)
+                    val dstH = (srcRect.height() * dstScale).toInt().coerceAtLeast(1)
+                    val dstBmp = runCatching { Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888) }.getOrNull()
+                    if (dstBmp == null) {
+                        finish(null)
+                        return
+                    }
+                    try {
+                        PixelCopy.request(sv, srcRect, dstBmp, { copyRes ->
+                            if (copyRes == PixelCopy.SUCCESS) {
+                                MEDIA_PROBE_EXEC.execute {
+                                    if (isBitmapBlankOrBlack(dstBmp)) {
+                                        runCatching { dstBmp.recycle() }
+                                        finish(null)
+                                    } else {
+                                        encodeAndFinish(dstBmp, "PixelCopyFallback")
+                                    }
                                 }
+                            } else {
+                                runCatching { dstBmp.recycle() }
+                                finish(null)
                             }
-                        }
+                        }, mainHandler)
+                    } catch (_: Throwable) {
+                        runCatching { dstBmp.recycle() }
+                        finish(null)
                     }
                 }
-                fallbackSoftwareDraw()
+                // Capture pure WebView content first via webView.draw() so Flutter overlays
+                // (floating capsule toolbar, MediaFab) are never baked into the tab snapshot.
+                // Only fall back to FlutterSurfaceView PixelCopy if webView.draw() is blank/black
+                // (e.g. hardware-only WebGL/DRM surface).
+                val swBmp = runCatching {
+                    Bitmap.createBitmap(tw, th, Bitmap.Config.RGB_565).also { b ->
+                        val c = android.graphics.Canvas(b)
+                        c.scale(scale, scale)
+                        webView.draw(c)
+                    }
+                }.getOrNull()
+                if (swBmp != null) {
+                    MEDIA_PROBE_EXEC.execute {
+                        if (isBitmapBlankOrBlack(swBmp)) {
+                            runCatching { swBmp.recycle() }
+                            mainHandler.post { trySurfacePixelCopyFallback() }
+                        } else {
+                            encodeAndFinish(swBmp, "webView.draw")
+                        }
+                    }
+                } else {
+                    trySurfacePixelCopyFallback()
+                }
             }
             "setActive" -> {
                 factory.setActiveView(viewId)
