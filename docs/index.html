@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aurex Browser — Privacy-First Open-Source Android Browser</title>
+  <meta name="description" content="Aurex Browser is an open-source, privacy-focused Android browser featuring built-in ad & tracker blocking, media tools, password vault, and end-to-end encrypted Google Drive backup." />
+  <link rel="icon" type="image/webp" href="https://raw.githubusercontent.com/aman-nitb-cse/Aurex-Browser/main/app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp" />
+  <!-- Google Search Console HTML meta tag yahan paste karein -->
+  <style>
+    :root { --bg:#0b1020; --card:rgba(255,255,255,.055); --border:rgba(255,255,255,.12); --text:#f3f6fc; --muted:#a6b2cc; --accent:#3b82f6; --accent-h:#2563eb; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif; background:radial-gradient(circle at top,#152447 0%,var(--bg) 58%); color:var(--text); line-height:1.6; min-height:100vh; }
+    .wrap { max-width:820px; margin:0 auto; padding:36px 20px 64px; }
+    nav { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:42px; padding-bottom:16px; border-bottom:1px solid var(--border); }
+    .brand { display:flex; align-items:center; gap:12px; text-decoration:none; color:var(--text); font-weight:700; font-size:1.05rem; }
+    .brand img { width:38px; height:38px; border-radius:10px; }
+    .nav-links { display:flex; gap:18px; flex-wrap:wrap; }
+    .nav-links a { color:var(--muted); text-decoration:none; font-size:.95rem; font-weight:500; }
+    .nav-links a:hover { color:var(--text); }
+    .hero { text-align:center; padding:20px 0 34px; }
+    .hero-logo { width:96px; height:96px; border-radius:22px; box-shadow:0 16px 38px rgba(0,0,0,.45); margin-bottom:18px; }
+    h1 { margin:0 0 12px; font-size:2.2rem; letter-spacing:-.02em; }
+    .subtitle { margin:0 auto 26px; max-width:620px; color:var(--muted); font-size:1.06rem; }
+    .actions { display:flex; justify-content:center; gap:12px; flex-wrap:wrap; }
+    .btn { display:inline-block; padding:11px 20px; border-radius:999px; text-decoration:none; font-weight:600; font-size:.95rem; }
+    .btn-primary { background:var(--accent); color:#fff; }
+    .btn-primary:hover { background:var(--accent-h); }
+    .btn-secondary { background:var(--card); color:var(--text); border:1px solid var(--border); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:16px; margin-top:26px; }
+    .card, .section { background:var(--card); border:1px solid var(--border); border-radius:18px; padding:20px; }
+    .card h2, .section h2 { margin:0 0 8px; font-size:1.1rem; }
+    .card p, .section p, .section li { margin:0; color:var(--muted); font-size:.94rem; }
+    .section { margin-top:24px; padding:22px 24px; }
+    .section ul { margin:10px 0 0; padding-left:20px; }
+    .section li { margin-bottom:6px; }
+    code { background:rgba(255,255,255,.08); padding:2px 6px; border-radius:6px; color:#dbeafe; font-size:.88em; }
+    footer { margin-top:44px; padding-top:18px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; color:var(--muted); font-size:.9rem; }
+    footer a { color:#93c5fd; text-decoration:none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <nav>
+      <a class="brand" href="./">
+        <img src="https://raw.githubusercontent.com/aman-nitb-cse/Aurex-Browser/main/app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp" alt="Aurex Browser Logo" />
+        <span>Aurex Browser</span>
+      </a>
+      <div class="nav-links">
+        <a href="./privacy.html">Privacy Policy</a>
+        <a href="https://github.com/aman-nitb-cse/Aurex-Browser" target="_blank" rel="noopener">GitHub Repository</a>
+      </div>
+    </nav>
+
+    <section class="hero">
+      <img class="hero-logo" src="https://raw.githubusercontent.com/aman-nitb-cse/Aurex-Browser/main/app/src/main/res/mipmap-xxxhdpi/ic_launcher.webp" alt="Aurex Browser Icon" />
+      <h1>Aurex Browser</h1>
+      <p class="subtitle">
+        A fast, open-source, privacy-first Android web browser with built-in tracker &amp; ad blocking,
+        media tools, local password vault, and optional end-to-end encrypted Google Drive backup.
+      </p>
+      <div class="actions">
+        <a class="btn btn-primary" href="https://github.com/aman-nitb-cse/Aurex-Browser/releases" target="_blank" rel="noopener">Download on GitHub</a>
+        <a class="btn btn-secondary" href="./privacy.html">Read Privacy Policy</a>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="card">
+        <h2>End-to-End Encrypted Backup</h2>
+        <p>Optional cloud backups are encrypted locally on your device using PBKDF2-HMAC-SHA256 and AES-256-GCM before leaving your phone.</p>
+      </div>
+      <div class="card">
+        <h2>Private Hidden Drive Storage</h2>
+        <p>Backups are stored exclusively in your Google Drive's private hidden app data folder (<code>appDataFolder</code>). Aurex Browser cannot access any of your other Drive files.</p>
+      </div>
+      <div class="card">
+        <h2>100% Open Source</h2>
+        <p>Full source code is publicly available on GitHub for transparency and community verification, with zero developer servers or telemetry.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <h2>How Aurex Browser Uses Google Account Data</h2>
+      <p>Signing in with Google is completely optional and only used when you choose to enable Cloud Backup &amp; Restore:</p>
+      <ul>
+        <li><strong>Profile Name, Photo &amp; Email:</strong> Displayed inside Aurex Browser's Cloud Backup settings so you know which Google account is connected.</li>
+        <li><strong>Hidden Google Drive App Data Folder (<code>drive.appdata</code>):</strong> Used strictly to upload, list, restore, and delete Aurex Browser's own encrypted backup snapshots.</li>
+        <li><strong>No External Servers:</strong> Aurex Browser communicates directly from your device to Google APIs over HTTPS. We never collect, sell, or store your data on any third-party server.</li>
+      </ul>
+      <p style="margin-top:14px;">For full details on data handling and revocation, read our <a href="./privacy.html" style="color:#93c5fd;">Privacy Policy</a>.</p>
+    </section>
+
+    <footer>
+      <span>&copy; 2026 Aurex Browser (<code>com.aurex.browser</code>)</span>
+      <div>
+        <a href="./privacy.html">Privacy Policy</a> &middot;
+        <a href="https://github.com/aman-nitb-cse/Aurex-Browser" target="_blank" rel="noopener">Source Code</a> &middot;
+        <a href="https://github.com/aman-nitb-cse/Aurex-Browser/issues" target="_blank" rel="noopener">Support</a>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>
