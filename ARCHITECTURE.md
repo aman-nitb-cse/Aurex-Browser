@@ -39,11 +39,17 @@ Aurex-Browser/
 │       └── extensions_sheet.dart    # Browser extension management & popup host
 ├── android/app/src/main/kotlin/com/aurex/browser/
 │   ├── MainActivity.kt              # FlutterActivity + com.aurex.browser/native handler
+│   ├── AurexBridgeContracts.kt      # Single-source-of-truth MethodChannel & PlatformView IDs
 │   ├── AurexWebViewFactory.kt       # PlatformView factory & JS/native bridge for tabs
 │   ├── AurexWebView.kt              # Customized WebView subclass & touch/scroll handling
 │   ├── AurexWebScripts.kt           # Injected web scripts (dark mode, media hooks, etc.)
 │   ├── AurexPipScripts.kt           # Media/PiP scripts & strict Fit/Crop/Fill video framing
 │   ├── AurexInlinePlayerFactory.kt  # Native Media3/ExoPlayer PlatformView & TextureView GPU scaling
+│   ├── player/                      # Cohesive inline player modules (package com.aurex.browser)
+│   │   ├── AurexLocalDataSources.kt      # 512 KB read-ahead & 64-bit FileChannel ContentResolver DataSources
+│   │   ├── SeamlessPlayerHandoff.kt      # ExoPlayer parking, prewarm pool & fast/local LoadControls
+│   │   ├── ActiveInlinePlayerRegistry.kt # Active inline player registry for PiP & external controls
+│   │   └── AurexPlayerMediaHelpers.kt    # Headers, DataSource/Extractor factories, HLS/DASH & track labels
 │   ├── AurexBackgroundMediaService.kt / AurexAudioService.kt # Background playback services
 │   ├── AurexDownloadService.kt      # Foreground native download service & notifications
 │   ├── AdBlocker.kt / FilterEngine.kt / AdultFilter.kt / PopupGuard.kt # Privacy & blocking
@@ -93,7 +99,7 @@ All cross-layer communication runs over 4 explicit channels/PlatformViews, centr
 
 ### Kotlin (Top Targets)
 - `AurexWebViewFactory.kt` (~4,376 LOC) → Phase 4 split into cohesive `webview/` files (same package `com.aurex.browser`)
-- `AurexInlinePlayerFactory.kt` (~2,569 LOC) → Phase 3 split into cohesive `player/` files (same package `com.aurex.browser`)
+- `AurexInlinePlayerFactory.kt` (2,569 → 1,822 LOC) ✅ → Split into cohesive `player/` modules (`AurexLocalDataSources.kt`, `SeamlessPlayerHandoff.kt`, `ActiveInlinePlayerRegistry.kt`, `AurexPlayerMediaHelpers.kt`) in package `com.aurex.browser`
 
 ### Dart (Top Targets — Phase 5)
 - `lib/ui/player_hud_widgets.dart` (~5,181 LOC)
@@ -111,7 +117,7 @@ All cross-layer communication runs over 4 explicit channels/PlatformViews, centr
 
 - **Phase 1 (Safety Net & Map)** ✅: Fix analyzer errors/warnings, fix real download notification ID type bug, repair `aurex_e2e_test.dart`, and establish `ARCHITECTURE.md`.
 - **Phase 2 (Bridge Contracts)** ✅: Centralize all Dart ↔ Kotlin MethodChannel and PlatformView identifiers into single-source-of-truth contract constants (`bridge_contracts.dart` + `AurexBridgeContracts.kt` + lockstep test).
-- **Phase 3 (Kotlin Player Split)**: Split `AurexInlinePlayerFactory.kt` into focused, cohesive files under `player/` (package `com.aurex.browser`).
+- **Phase 3 (Kotlin Player Split)** ✅: Split `AurexInlinePlayerFactory.kt` (2,569 → 1,822 LOC) into focused, cohesive modules under `player/` (`AurexLocalDataSources.kt`, `SeamlessPlayerHandoff.kt`, `ActiveInlinePlayerRegistry.kt`, `AurexPlayerMediaHelpers.kt`) while keeping `package com.aurex.browser`.
 - **Phase 4 (Kotlin WebView Split)**: Split `AurexWebViewFactory.kt` into focused, cohesive files under `webview/` (package `com.aurex.browser`).
 - **Phase 5 (Dart Modularization)**: Break down oversized Dart UI/controller files into clean feature-focused modules and part files without altering UI or animations.
 - **Phase 6 (Final Hygiene)**: Dead-code cleanup, import/lint sweep, and final `ARCHITECTURE.md` update.

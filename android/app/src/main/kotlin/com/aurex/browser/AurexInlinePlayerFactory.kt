@@ -23,7 +23,6 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
-import androidx.media3.common.ParserException
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -32,12 +31,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
-import androidx.media3.datasource.DataSourceException
-import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.HttpDataSource
-import androidx.media3.datasource.TransferListener
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
@@ -48,10 +42,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.exoplayer.upstream.DefaultAllocator
-import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
-import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
@@ -67,545 +58,11 @@ import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
-import android.os.ParcelFileDescriptor
-import java.io.FileInputStream
-import java.io.FileNotFoundException
-import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.concurrent.Executors
 
 private val RESUME_EXEC = Executors.newSingleThreadExecutor { r ->
     Thread(r, "aurex-vid-resume").apply { isDaemon = true }
-}
-
-/**
- * 512 KB read-ahead wrapper for local file:// and content:// DataSources.
- * Cuts Android FUSE (/storage/emulated/0/Download/...) IPC syscalls by 16x-64x
- * with zero per-read heap allocations, eliminating random local I/O stalls.
- */
-@OptIn(UnstableApi::class)
-private class BufferedLocalDataSource(
-    private val upstream: DataSource,
-    bufferSize: Int = 512 * 1024
-) : DataSource {
-    private val buf = ByteArray(bufferSize)
-    private var bufPos = 0
-    private var bufLimit = 0
-    private var upstreamEof = false
-    // Adaptive progressive read-ahead: starts at 64 KB so MKV/MP4 header & EOF Cues seeks
-    // return immediately without stalling on 512 KB FUSE reads, then ramps 64->128->256->512 KB
-    // on sequential playback for full FUSE-amortized throughput.
-    private var readChunk = 64 * 1024
-
-    override fun addTransferListener(transferListener: TransferListener) {
-        upstream.addTransferListener(transferListener)
-    }
-
-    override fun open(dataSpec: DataSpec): Long {
-        bufPos = 0
-        bufLimit = 0
-        upstreamEof = false
-        readChunk = 64 * 1024
-        return upstream.open(dataSpec)
-    }
-
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        if (length == 0) return 0
-        val avail = bufLimit - bufPos
-        if (avail > 0) {
-            val copy = minOf(avail, length)
-            System.arraycopy(buf, bufPos, buffer, offset, copy)
-            bufPos += copy
-            return copy
-        }
-        if (upstreamEof) return C.RESULT_END_OF_INPUT
-        if (length >= buf.size) {
-            val direct = upstream.read(buffer, offset, length)
-            if (direct == C.RESULT_END_OF_INPUT) upstreamEof = true
-            return direct
-        }
-        bufPos = 0
-        bufLimit = 0
-        val want = minOf(buf.size, maxOf(length, readChunk))
-        val filled = upstream.read(buf, 0, want)
-        if (filled == C.RESULT_END_OF_INPUT) {
-            upstreamEof = true
-            return C.RESULT_END_OF_INPUT
-        }
-        if (filled <= 0) return 0
-        if (readChunk < buf.size) { readChunk = minOf(buf.size, readChunk * 2) }
-        bufLimit = filled
-        val copy = minOf(filled, length)
-        System.arraycopy(buf, 0, buffer, offset, copy)
-        bufPos = copy
-        return copy
-    }
-
-    override fun getUri(): Uri? = upstream.uri
-
-    override fun getResponseHeaders(): Map<String, List<String>> = upstream.responseHeaders
-
-    override fun close() {
-        bufPos = 0
-        bufLimit = 0
-        upstreamEof = false
-        readChunk = 64 * 1024
-        upstream.close()
-    }
-}
-
-/**
- * 64-bit FileChannel-backed ContentResolver DataSource.
- * Android's default ContentDataSource can fail on >2 GB / >4 GB MediaStore
- * content:// files with ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE when seeking
- * to trailing moov/cues atoms. FileChannel.size() & position(Long) are true 64-bit.
- */
-@OptIn(UnstableApi::class)
-private class ChannelContentDataSource(private val context: Context) : DataSource {
-    private var pfd: ParcelFileDescriptor? = null
-    private var fis: FileInputStream? = null
-    private var channel: FileChannel? = null
-    private var fallback: DataSource? = null
-    private var currentUri: Uri? = null
-    private var bytesRemaining: Long = 0L
-    private val listeners = mutableListOf<TransferListener>()
-
-    override fun addTransferListener(transferListener: TransferListener) {
-        listeners.add(transferListener)
-        fallback?.addTransferListener(transferListener)
-    }
-
-    override fun open(dataSpec: DataSpec): Long {
-        close()
-        currentUri = dataSpec.uri
-        val openedPfd = runCatching { context.contentResolver.openFileDescriptor(dataSpec.uri, "r") }.getOrNull()
-        if (openedPfd != null) {
-            val stream = FileInputStream(openedPfd.fileDescriptor)
-            val ch = stream.channel
-            val fileSize = runCatching { ch.size() }.getOrDefault(-1L)
-            if (fileSize > 0L) {
-                if (dataSpec.position > fileSize) {
-                    runCatching { ch.close() }
-                    runCatching { stream.close() }
-                    runCatching { openedPfd.close() }
-                    throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
-                }
-                ch.position(dataSpec.position)
-                pfd = openedPfd
-                fis = stream
-                channel = ch
-                val remainingInFile = fileSize - dataSpec.position
-                bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-                    minOf(dataSpec.length, remainingInFile)
-                } else {
-                    remainingInFile
-                }
-                return bytesRemaining
-            }
-            runCatching { ch.close() }
-            runCatching { stream.close() }
-            runCatching { openedPfd.close() }
-        }
-        val fb = DefaultDataSource.Factory(context).createDataSource()
-        for (l in listeners) fb.addTransferListener(l)
-        fallback = fb
-        return fb.open(dataSpec)
-    }
-
-    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        fallback?.let { return it.read(buffer, offset, length) }
-        if (length == 0) return 0
-        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
-        val ch = channel ?: throw IOException("ChannelContentDataSource not open")
-        val toRead = if (bytesRemaining == C.LENGTH_UNSET.toLong()) {
-            length
-        } else {
-            minOf(bytesRemaining, length.toLong()).toInt()
-        }
-        if (toRead <= 0) return C.RESULT_END_OF_INPUT
-        val n = ch.read(ByteBuffer.wrap(buffer, offset, toRead))
-        if (n == -1) return C.RESULT_END_OF_INPUT
-        if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
-            bytesRemaining -= n.toLong()
-        }
-        return n
-    }
-
-    override fun getUri(): Uri? = fallback?.uri ?: currentUri
-
-    override fun getResponseHeaders(): Map<String, List<String>> = fallback?.responseHeaders ?: emptyMap()
-
-    override fun close() {
-        runCatching { fallback?.close() }
-        fallback = null
-        runCatching { channel?.close() }
-        channel = null
-        runCatching { fis?.close() }
-        fis = null
-        runCatching { pfd?.close() }
-        pfd = null
-        currentUri = null
-        bytesRemaining = 0L
-    }
-}
-
-@OptIn(UnstableApi::class)
-internal object SeamlessPlayerHandoff {
-    data class Parked(
-        val exo: ExoPlayer,
-        val oldView: PlayerView?,
-        val url: String,
-        val audioUrl: String,
-        val cleanup: Runnable,
-        val isPrewarmed: Boolean = false,
-        val wasPlaying: Boolean = true
-    )
-
-    private val main = Handler(Looper.getMainLooper())
-    private var parked: Parked? = null
-    private val prewarmPool = ArrayList<Parked>(2)
-    private const val PREWARM_TTL_MS = 45_000L
-
-    private fun maxPrewarmSlots(): Int = if (PerfTier.low) 1 else 2
-
-    fun buildFastLoadControl(slowNetwork: Boolean = false): DefaultLoadControl = DefaultLoadControl.Builder()
-        .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
-        .setBufferDurationsMs(
-            when {
-                slowNetwork -> 30_000
-                PerfTier.low -> 15_000
-                else -> 25_000
-            },
-            when {
-                slowNetwork -> 80_000
-                PerfTier.low -> 45_000
-                else -> 70_000
-            },
-            if (slowNetwork) 450 else 250,
-            if (slowNetwork) 1_100 else 600
-        )
-        .setBackBuffer(10_000, true)
-        .setPrioritizeTimeOverSizeThresholds(true)
-        .build()
-
-    fun buildLocalLoadControl(): DefaultLoadControl = DefaultLoadControl.Builder()
-        .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
-        .setBufferDurationsMs(
-            if (PerfTier.low) 12_000 else 18_000,
-            if (PerfTier.low) 24_000 else 36_000,
-            50,
-            150
-        )
-        .setBackBuffer(10_000, true)
-        .setPrioritizeTimeOverSizeThresholds(true)
-        .build()
-
-    fun park(exo: ExoPlayer, oldView: PlayerView, url: String, audioUrl: String) {
-        releaseParked()
-        val wasPlaying = exo.playWhenReady || exo.isPlaying
-        // Detach old PlayerView immediately so Flutter PlatformView disposal never
-        // destroys the video surface out from under the incoming PlayerView.
-        runCatching {
-            oldView.player = null
-            exo.clearVideoSurface()
-        }
-        lateinit var p: Parked
-        val cleanup = Runnable {
-            if (parked === p) {
-                parked = null
-                runCatching {
-                    p.exo.stop()
-                    p.exo.release()
-                }
-            }
-        }
-        p = Parked(exo, null, url.trim(), audioUrl.trim(), cleanup, isPrewarmed = false, wasPlaying = wasPlaying)
-        parked = p
-        main.postDelayed(cleanup, 6_000L)
-    }
-
-    private fun disposePrewarmedEntry(entry: Parked) {
-        main.removeCallbacks(entry.cleanup)
-        prewarmPool.remove(entry)
-        runCatching {
-            entry.exo.stop()
-            entry.exo.release()
-        }
-    }
-
-    fun prewarm(
-        appContext: Context,
-        url: String,
-        audioUrl: String,
-        ua: String,
-        referer: String,
-        origin: String,
-        cookie: String,
-        isHls: Boolean,
-        isDash: Boolean,
-        startPosMs: Long
-    ) {
-        val u = url.trim()
-        val a = audioUrl.trim()
-        if (u.isEmpty()) return
-        val isHttp = u.startsWith("http", ignoreCase = true)
-        val isLocal = !isHttp && (FragFix.localFile(u) != null || u.startsWith("content://", ignoreCase = true))
-        if (!isHttp && !isLocal) return
-        main.post {
-            val existingIdx = prewarmPool.indexOfFirst { it.url == u && it.audioUrl == a }
-            if (existingIdx >= 0) {
-                val cur = prewarmPool.removeAt(existingIdx)
-                if (cur.exo.playerError == null && cur.exo.playbackState != Player.STATE_IDLE) {
-                    if (startPosMs > 0L && kotlin.math.abs(startPosMs - cur.exo.currentPosition) > 3_000L) {
-                        runCatching { cur.exo.seekTo(startPosMs) }
-                    }
-                    main.removeCallbacks(cur.cleanup)
-                    main.postDelayed(cur.cleanup, PREWARM_TTL_MS)
-                    prewarmPool.add(cur) // promote to MRU
-                    return@post
-                } else {
-                    disposePrewarmedEntry(cur)
-                }
-            }
-            val limit = maxPrewarmSlots()
-            while (prewarmPool.size >= limit && prewarmPool.isNotEmpty()) {
-                disposePrewarmedEntry(prewarmPool.first())
-            }
-            runCatching {
-                val audioAttrs = AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-                    .build()
-                val renderers = DefaultRenderersFactory(appContext)
-                    .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-                    .setEnableDecoderFallback(true)
-                    .forceEnableMediaCodecAsynchronousQueueing()
-                    .setAllowedVideoJoiningTimeMs(5_000L)
-                val loadControl = if (isLocal) {
-                    buildLocalLoadControl()
-                } else {
-                    buildFastLoadControl(slowNetwork = NetworkAdvisor.isSlowOrDataSaver(appContext))
-                }
-                val exo = ExoPlayer.Builder(appContext, renderers)
-                    .setLoadControl(loadControl)
-                    .setAudioAttributes(audioAttrs, false)
-                    .setHandleAudioBecomingNoisy(true)
-                    .setWakeMode(if (isLocal) C.WAKE_MODE_LOCAL else C.WAKE_MODE_NETWORK)
-                    .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
-                    .setVideoScalingMode(C.VIDEO_SCALING_MODE_SCALE_TO_FIT)
-                    .build()
-                exo.volume = 0f
-                exo.playWhenReady = false
-                exo.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                val src = buildPrewarmMediaSource(appContext, u, a, ua, referer, origin, cookie, isHls, isDash)
-                exo.setMediaSource(src, startPosMs.coerceAtLeast(0L))
-                exo.prepare()
-                lateinit var p: Parked
-                val cleanup = Runnable {
-                    if (prewarmPool.contains(p)) {
-                        disposePrewarmedEntry(p)
-                    }
-                }
-                p = Parked(exo, null, u, a, cleanup, isPrewarmed = true)
-                exo.addListener(object : Player.Listener {
-                    override fun onPlayerError(error: PlaybackException) {
-                        if (prewarmPool.contains(p)) {
-                            disposePrewarmedEntry(p)
-                        }
-                    }
-                })
-                prewarmPool.add(p)
-                main.postDelayed(cleanup, PREWARM_TTL_MS)
-            }
-        }
-    }
-
-    private fun buildPrewarmMediaSource(
-        appContext: Context,
-        url: String,
-        audioUrl: String,
-        ua: String,
-        referer: String,
-        origin: String,
-        cookie: String,
-        forceHls: Boolean,
-        forceDash: Boolean
-    ): MediaSource {
-        val localFile = FragFix.localFile(url)
-        if (localFile != null) {
-            val localExtractors = DefaultExtractorsFactory()
-                .setConstantBitrateSeekingEnabled(true)
-                .setConstantBitrateSeekingAlwaysEnabled(true)
-            if (AurexVaultCrypto.isEncryptedVaultFile(localFile)) {
-                val vaultDf = DataSource.Factory { AurexVaultDataSource(appContext) }
-                return ProgressiveMediaSource.Factory(vaultDf, localExtractors)
-                    .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
-                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(localFile)))
-            }
-            val localBase = DefaultDataSource.Factory(appContext)
-            val localDf = DataSource.Factory { BufferedLocalDataSource(localBase.createDataSource()) }
-            return if (FragFix.needsFix(localFile)) {
-                ProgressiveMediaSource.Factory(
-                    localDf,
-                    ExtractorsFactory { arrayOf<Extractor>(FragIndex.IndexedExtractor(localFile)) }
-                )
-                    .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
-                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(localFile)))
-            } else {
-                ProgressiveMediaSource.Factory(localDf, localExtractors)
-                    .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
-                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(localFile)))
-            }
-        }
-        if (url.startsWith("content://", ignoreCase = true)) {
-            val contentUri = Uri.parse(url)
-            val resolvedMime = runCatching { appContext.contentResolver.getType(contentUri) }
-                .getOrNull()
-                ?.takeIf { (it.startsWith("video/") || it.startsWith("audio/")) && it != "video/*" }
-            val localDf = DataSource.Factory { BufferedLocalDataSource(ChannelContentDataSource(appContext)) }
-            val localExtractors = DefaultExtractorsFactory()
-                .setConstantBitrateSeekingEnabled(true)
-                .setConstantBitrateSeekingAlwaysEnabled(true)
-            val itemBuilder = MediaItem.Builder().setUri(contentUri)
-            if (!resolvedMime.isNullOrBlank()) itemBuilder.setMimeType(resolvedMime)
-            return ProgressiveMediaSource.Factory(localDf, localExtractors)
-                .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
-                .createMediaSource(itemBuilder.build())
-        }
-        fun mkFactory(targetUrl: String): DefaultDataSource.Factory {
-            val h = HashMap<String, String>(6)
-            val isGv = targetUrl.contains("googlevideo.com", ignoreCase = true)
-            val isNativeYt = ua.startsWith("com.google.android.", true) || ua.startsWith("com.google.ios.", true)
-            val dropRef = isGv && isNativeYt
-            if (ua.isNotBlank()) h["User-Agent"] = ua
-            if (referer.isNotBlank() && !dropRef) h["Referer"] = referer
-            if (!isGv && !dropRef && origin.isNotBlank()) h["Origin"] = origin
-            if (cookie.isNotBlank() && !isGv) h["Cookie"] = cookie
-            val http = OkHttpStreamDataSource.Factory(h, h["User-Agent"])
-            val slowNow = NetworkAdvisor.isSlowOrDataSaver(appContext)
-            return DefaultDataSource.Factory(appContext, DataSource.Factory {
-                ChunkedDataSource(http.createDataSource(), http, slowNetwork = slowNow)
-            })
-        }
-        fun mkSingle(targetUrl: String, hls: Boolean, dash: Boolean): MediaSource {
-            val df = mkFactory(targetUrl)
-            val low = targetUrl.lowercase(Locale.US)
-            val isHlsUrl = hls || low.contains(".m3u8") || low.contains("format=m3u8") || low.contains("mpegurl")
-            val isDashUrl = dash || low.contains(".mpd") || low.contains("format=mpd") || low.contains("dash+xml")
-            return when {
-                isHlsUrl -> HlsMediaSource.Factory(df)
-                    .setExtractorFactory(
-                        DefaultHlsExtractorFactory(
-                            DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                                DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS,
-                            true
-                        )
-                    )
-                    .setAllowChunklessPreparation(true)
-                    .createMediaSource(MediaItem.Builder().setUri(Uri.parse(targetUrl)).setMimeType(MimeTypes.APPLICATION_M3U8).build())
-                isDashUrl -> DashMediaSource.Factory(df)
-                    .createMediaSource(MediaItem.Builder().setUri(Uri.parse(targetUrl)).setMimeType(MimeTypes.APPLICATION_MPD).build())
-                else -> DefaultMediaSourceFactory(df, DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true))
-                    .createMediaSource(MediaItem.Builder().setUri(Uri.parse(targetUrl)).build())
-            }
-        }
-        val vSrc = mkSingle(url, forceHls, forceDash)
-        return if (audioUrl.isNotEmpty()) {
-            val aSrc = mkSingle(audioUrl, false, false)
-            runCatching { MergingMediaSource(vSrc, aSrc) as MediaSource }.getOrDefault(vSrc)
-        } else vSrc
-    }
-
-    fun claim(url: String, audioUrl: String): Parked? {
-        val u = url.trim()
-        val a = audioUrl.trim()
-        val p = parked
-        if (p != null && u.isNotEmpty() && p.url == u && p.audioUrl == a) {
-            main.removeCallbacks(p.cleanup)
-            parked = null
-            releasePrewarmed()
-            return p
-        }
-        val idx = prewarmPool.indexOfFirst { u.isNotEmpty() && it.url == u && it.audioUrl == a }
-        if (idx >= 0) {
-            val w = prewarmPool.removeAt(idx)
-            main.removeCallbacks(w.cleanup)
-            // Free remaining prewarmed players immediately so hardware decoder slots go to active playback.
-            releasePrewarmed()
-            if (w.exo.playerError != null || w.exo.playbackState == Player.STATE_IDLE) {
-                runCatching {
-                    w.exo.stop()
-                    w.exo.release()
-                }
-                return null
-            }
-            return w
-        }
-        return null
-    }
-
-    fun releaseParked() {
-        val p = parked ?: return
-        parked = null
-        main.removeCallbacks(p.cleanup)
-        runCatching {
-            p.oldView?.player = null
-            p.exo.stop()
-            p.exo.release()
-        }
-    }
-
-    fun releasePrewarmed() {
-        if (prewarmPool.isEmpty()) return
-        val snapshot = prewarmPool.toList()
-        prewarmPool.clear()
-        for (w in snapshot) {
-            main.removeCallbacks(w.cleanup)
-            runCatching {
-                w.exo.stop()
-                w.exo.release()
-            }
-        }
-    }
-}
-
-@OptIn(UnstableApi::class)
-internal object ActiveInlinePlayerRegistry {
-    @Volatile var active: AurexInlinePlatformPlayer? = null
-    @Volatile var onStateChanged: (() -> Unit)? = null
-
-    fun register(p: AurexInlinePlatformPlayer) {
-        active = p
-        onStateChanged?.invoke()
-    }
-
-    fun unregister(p: AurexInlinePlatformPlayer) {
-        if (active === p) {
-            active = null
-            onStateChanged?.invoke()
-        }
-    }
-
-    fun notifyStateChanged() {
-        onStateChanged?.invoke()
-    }
-
-    fun hasActivePlayer(): Boolean = active != null
-    fun isPipAllowed(): Boolean = active?.isPipAllowed() == true
-    fun title(): String = active?.currentTitle().orEmpty()
-    fun isPlaying(): Boolean = active?.isCurrentlyPlaying() == true
-    fun isMuted(): Boolean = active?.isCurrentlyMuted() == true
-    fun videoWidth(): Int = active?.currentVideoWidth() ?: 0
-    fun videoHeight(): Int = active?.currentVideoHeight() ?: 0
-    fun play(): Boolean = active?.playExternal() == true
-    fun pause(): Boolean = active?.pauseExternal() == true
-    fun togglePlayPause(): Boolean = active?.togglePlayPauseExternal() == true
-    fun toggleMute(): Boolean = active?.toggleMuteExternal() == true
-    fun seekTo(posMs: Long): Boolean = active?.seekToExternal(posMs) == true
-    fun videoRectInWindow(): Rect? = active?.currentVideoRectInWindow()
-    fun requestRelayoutForPip() { active?.requestRelayoutForPip() }
 }
 
 class AurexInlinePlayerFactory(
@@ -720,7 +177,7 @@ class AurexInlinePlatformPlayer(
     private var audioTrackGroups: List<Tracks.Group> = emptyList()
     private var textTrackGroups: List<Tracks.Group> = emptyList()
     private var subtitlesEnabled: Boolean = true
-    private fun isLocalSource(url: String): Boolean = FragFix.localFile(url) != null || url.startsWith("content://", ignoreCase = true)
+    private fun isLocalSource(url: String): Boolean = AurexPlayerMediaHelpers.isLocalSource(url)
     private var isLocalCurrent: Boolean = isLocalSource(currentUrl)
     private var localDecoderRecovered: Boolean = false
     private var localNotFoundRecovered: Boolean = false
@@ -1028,133 +485,6 @@ class AurexInlinePlatformPlayer(
         }
     }
 
-    private fun isNativeYtUa(ua: String): Boolean {
-        val low = ua.lowercase(Locale.US)
-        return low.contains("com.google.android.apps.youtube") ||
-            low.contains("com.google.ios.youtube") ||
-            low.contains("com.google.android.youtube")
-    }
-
-    private fun originFromReferer(referer: String): String {
-        val u = runCatching { Uri.parse(referer.trim()) }.getOrNull() ?: return ""
-        val scheme = u.scheme?.lowercase(Locale.US).orEmpty()
-        val host = u.host.orEmpty()
-        if ((scheme != "http" && scheme != "https") || host.isEmpty()) return ""
-        val port = u.port
-        val defaultPort = port <= 0 || (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
-        return if (defaultPort) "$scheme://$host" else "$scheme://$host:$port"
-    }
-
-    private fun headersFor(
-        url: String,
-        ua: String,
-        referer: String,
-        origin: String,
-        cookie: String,
-        omitOrigin: Boolean
-    ): Map<String, String> {
-        val h = HashMap<String, String>(6)
-        val isGv = url.contains("googlevideo.com", ignoreCase = true)
-        val dropRef = isGv && isNativeYtUa(ua)
-        if (ua.isNotBlank()) h["User-Agent"] = ua
-        if (referer.isNotBlank() && !dropRef) {
-            h["Referer"] = referer
-        }
-        if (!omitOrigin && !isGv && !dropRef) {
-            val effOrigin = origin.trim().takeIf { it.startsWith("http", true) }
-                ?: if (referer.isNotBlank()) originFromReferer(referer) else ""
-            if (effOrigin.isNotEmpty()) h["Origin"] = effOrigin
-        }
-        if (cookie.isNotBlank() && !isGv) h["Cookie"] = cookie
-        return h
-    }
-
-    private fun dataFactory(
-        url: String,
-        ua: String,
-        referer: String,
-        origin: String,
-        cookie: String,
-        omitOrigin: Boolean,
-        bypassChunked: Boolean = false
-    ): DefaultDataSource.Factory {
-        if (isLocalSource(url)) {
-            return DefaultDataSource.Factory(appContext)
-        }
-        val hdrs = headersFor(url, ua, referer, origin, cookie, omitOrigin)
-        val http = OkHttpStreamDataSource.Factory(hdrs, hdrs["User-Agent"])
-        if (bypassChunked) {
-            return DefaultDataSource.Factory(appContext, http)
-        }
-        val slowNow = NetworkAdvisor.isSlowOrDataSaver(appContext)
-        return DefaultDataSource.Factory(
-            appContext,
-            DataSource.Factory {
-                ChunkedDataSource(http.createDataSource(), http, slowNetwork = slowNow)
-            }
-        )
-    }
-
-    private fun localExtractorsFactory(): ExtractorsFactory =
-        DefaultExtractorsFactory()
-            .setTsExtractorFlags(
-                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-            )
-            .setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
-
-    private fun streamExtractorsFactory(): ExtractorsFactory =
-        DefaultExtractorsFactory()
-            .setConstantBitrateSeekingEnabled(true)
-            .setConstantBitrateSeekingAlwaysEnabled(true)
-            .setTsExtractorFlags(
-                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-            )
-            .setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
-
-    private fun streamErrorPolicy(): LoadErrorHandlingPolicy =
-        object : DefaultLoadErrorHandlingPolicy(2) {
-            override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-                val ex = loadErrorInfo.exception
-                if (ex is HttpDataSource.InvalidResponseCodeException) {
-                    return when (ex.responseCode) {
-                        408, 429, 500, 502, 503, 504 -> when (loadErrorInfo.errorCount) {
-                            1 -> 200L
-                            else -> 500L
-                        }
-                        else -> C.TIME_UNSET
-                    }
-                }
-                if (ex is DataSourceException && ex.reason == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE) {
-                    return C.TIME_UNSET
-                }
-                if (ex is ParserException || ex is FileNotFoundException) {
-                    return C.TIME_UNSET
-                }
-                return when (loadErrorInfo.errorCount) {
-                    1 -> 200L
-                    else -> 500L
-                }
-            }
-        }
-
-    private fun isHlsUrl(url: String): Boolean {
-        val low = url.lowercase(Locale.US)
-        return low.contains(".m3u8") ||
-            low.contains("format=m3u8") ||
-            low.contains("mpegurl") ||
-            low.contains("/master.txt") ||
-            low.contains("/playlist.txt") ||
-            low.contains("/index-v1") ||
-            low.contains("/playlist.m3u")
-    }
-
-    private fun isDashUrl(url: String): Boolean {
-        val low = url.lowercase(Locale.US)
-        return low.contains(".mpd") || low.contains("format=mpd") || low.contains("dash+xml")
-    }
-
     private fun buildSingleSource(
         url: String,
         subtitleUrl: String,
@@ -1172,15 +502,15 @@ class AurexInlinePlatformPlayer(
         if (localFile != null) {
             if (AurexVaultCrypto.isEncryptedVaultFile(localFile)) {
                 val vaultDf = DataSource.Factory { AurexVaultDataSource(appContext) }
-                val item = buildMediaItem(Uri.fromFile(localFile), subtitleUrl, null)
-                return ProgressiveMediaSource.Factory(vaultDf, localExtractorsFactory())
+                val item = AurexPlayerMediaHelpers.buildMediaItem(Uri.fromFile(localFile), subtitleUrl, null)
+                return ProgressiveMediaSource.Factory(vaultDf, AurexPlayerMediaHelpers.localExtractorsFactory())
                     .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
                     .createMediaSource(item)
             }
             val localBase = DefaultDataSource.Factory(appContext)
             val localDf = DataSource.Factory { BufferedLocalDataSource(localBase.createDataSource()) }
             val playFile = resolvePlayableLocalFile(localFile)
-            val item = buildMediaItem(Uri.fromFile(playFile), subtitleUrl, null)
+            val item = AurexPlayerMediaHelpers.buildMediaItem(Uri.fromFile(playFile), subtitleUrl, null)
             return if (FragFix.needsFix(playFile)) {
                 ProgressiveMediaSource.Factory(
                     localDf,
@@ -1189,7 +519,7 @@ class AurexInlinePlatformPlayer(
                     .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
                     .createMediaSource(item)
             } else {
-                ProgressiveMediaSource.Factory(localDf, localExtractorsFactory())
+                ProgressiveMediaSource.Factory(localDf, AurexPlayerMediaHelpers.localExtractorsFactory())
                     .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
                     .createMediaSource(item)
             }
@@ -1200,15 +530,15 @@ class AurexInlinePlatformPlayer(
                 .getOrNull()
                 ?.takeIf { (it.startsWith("video/") || it.startsWith("audio/")) && it != "video/*" }
             val localDf = DataSource.Factory { BufferedLocalDataSource(ChannelContentDataSource(appContext)) }
-            val item = buildMediaItem(contentUri, subtitleUrl, resolvedMime)
-            return ProgressiveMediaSource.Factory(localDf, localExtractorsFactory())
+            val item = AurexPlayerMediaHelpers.buildMediaItem(contentUri, subtitleUrl, resolvedMime)
+            return ProgressiveMediaSource.Factory(localDf, AurexPlayerMediaHelpers.localExtractorsFactory())
                 .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
                 .createMediaSource(item)
         }
 
-        val df = dataFactory(url, ua, referer, origin, cookie, omitOrigin, bypassChunked)
+        val df = AurexPlayerMediaHelpers.dataFactory(appContext, url, ua, referer, origin, cookie, omitOrigin, bypassChunked)
         return when {
-            forceHls || isHlsUrl(url) -> HlsMediaSource.Factory(df)
+            forceHls || AurexPlayerMediaHelpers.isHlsUrl(url) -> HlsMediaSource.Factory(df)
                 .setExtractorFactory(
                     DefaultHlsExtractorFactory(
                         DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
@@ -1218,28 +548,14 @@ class AurexInlinePlatformPlayer(
                 )
                 .setLoadErrorHandlingPolicy(errPolicy)
                 .setAllowChunklessPreparation(true)
-                .createMediaSource(buildMediaItem(Uri.parse(url), subtitleUrl, MimeTypes.APPLICATION_M3U8))
-            forceDash || isDashUrl(url) -> DashMediaSource.Factory(df)
+                .createMediaSource(AurexPlayerMediaHelpers.buildMediaItem(Uri.parse(url), subtitleUrl, MimeTypes.APPLICATION_M3U8))
+            forceDash || AurexPlayerMediaHelpers.isDashUrl(url) -> DashMediaSource.Factory(df)
                 .setLoadErrorHandlingPolicy(errPolicy)
-                .createMediaSource(buildMediaItem(Uri.parse(url), subtitleUrl, MimeTypes.APPLICATION_MPD))
-            else -> DefaultMediaSourceFactory(df, streamExtractorsFactory())
+                .createMediaSource(AurexPlayerMediaHelpers.buildMediaItem(Uri.parse(url), subtitleUrl, MimeTypes.APPLICATION_MPD))
+            else -> DefaultMediaSourceFactory(df, AurexPlayerMediaHelpers.streamExtractorsFactory())
                 .setLoadErrorHandlingPolicy(errPolicy)
-                .createMediaSource(buildMediaItem(Uri.parse(url), subtitleUrl, null))
+                .createMediaSource(AurexPlayerMediaHelpers.buildMediaItem(Uri.parse(url), subtitleUrl, null))
         }
-    }
-
-    private fun buildMediaItem(uri: Uri, subtitleUrl: String, mimeType: String?): MediaItem {
-        val builder = MediaItem.Builder().setUri(uri)
-        if (mimeType != null) builder.setMimeType(mimeType)
-        if (subtitleUrl.startsWith("http", true)) {
-            val subMime = if (subtitleUrl.contains(".srt", true)) MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT
-            val subCfg = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
-                .setMimeType(subMime)
-                .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                .build()
-            builder.setSubtitleConfigurations(listOf(subCfg))
-        }
-        return builder.build()
     }
 
     fun isPipAllowed(): Boolean = allowPip
@@ -1522,7 +838,7 @@ class AurexInlinePlatformPlayer(
             override fun onPlayerError(error: PlaybackException) {
                 endQualitySwitchLock(resetSeekParams = true)
                 clearFreezeFrame(animated = false)
-                val httpCode = findHttpStatusCode(error)
+                val httpCode = AurexPlayerMediaHelpers.findHttpStatusCode(error)
                 if (httpCode == 403 &&
                     !currentOmitOrigin &&
                     (currentReferer.isNotBlank() || currentOrigin.isNotBlank()) &&
@@ -1830,17 +1146,6 @@ class AurexInlinePlatformPlayer(
         syncProgressTicker()
     }
 
-    private fun findHttpStatusCode(t: Throwable?): Int {
-        var cur: Throwable? = t
-        var depth = 0
-        while (cur != null && depth < 8) {
-            if (cur is HttpDataSource.InvalidResponseCodeException) return cur.responseCode
-            cur = cur.cause
-            depth++
-        }
-        return 0
-    }
-
     private fun loadMedia(
         exo: ExoPlayer,
         url: String,
@@ -1872,7 +1177,7 @@ class AurexInlinePlatformPlayer(
         } else {
             url
         }
-        val errPolicy = streamErrorPolicy()
+        val errPolicy = AurexPlayerMediaHelpers.streamErrorPolicy()
         val vSrc = buildSingleSource(effectiveUrl, subtitleUrl, ua, referer, origin, cookie, forceHls, forceDash, omitOrigin, errPolicy, bypassChunked)
         val finalSrc: MediaSource = if (audioUrl.isNotEmpty() && !isLocalSource(effectiveUrl)) {
             val aSrc = buildSingleSource(audioUrl, "", ua, referer, origin, cookie, forceHls = false, forceDash = false, omitOrigin = omitOrigin, errPolicy = errPolicy, bypassChunked = bypassChunked)
@@ -1930,8 +1235,8 @@ class AurexInlinePlatformPlayer(
                 val wasPlaying = exo.playWhenReady
                 val localBase = DefaultDataSource.Factory(appContext)
                 val localDf = DataSource.Factory { BufferedLocalDataSource(localBase.createDataSource()) }
-                val item = buildMediaItem(Uri.fromFile(cached), subtitleUrl, null)
-                val mp4Src = ProgressiveMediaSource.Factory(localDf, streamExtractorsFactory())
+                val item = AurexPlayerMediaHelpers.buildMediaItem(Uri.fromFile(cached), subtitleUrl, null)
+                val mp4Src = ProgressiveMediaSource.Factory(localDf, AurexPlayerMediaHelpers.streamExtractorsFactory())
                     .setContinueLoadingCheckIntervalBytes(2 * 1024 * 1024)
                     .createMediaSource(item)
                 exo.setMediaSource(mp4Src, curPos)
@@ -1939,58 +1244,6 @@ class AurexInlinePlatformPlayer(
                 exo.playWhenReady = wasPlaying
             }
         }.apply { isDaemon = true; name = "aurex-ts-remux" }.start()
-    }
-
-    private fun resBadge(w: Int, h: Int): String {
-        val shortSide = if (w > 0 && h > 0) minOf(w, h) else maxOf(w, h)
-        return when {
-            shortSide >= 2160 -> "2160p"
-            shortSide >= 1440 -> "1440p"
-            shortSide >= 1080 -> "1080p"
-            shortSide >= 720 -> "720p"
-            shortSide >= 480 -> "480p"
-            shortSide >= 360 -> "360p"
-            shortSide > 0 -> "${shortSide}p"
-            else -> ""
-        }
-    }
-
-    private fun langLabel(code: String?, fallback: String): String {
-        val raw = code?.trim().orEmpty()
-        if (raw.isEmpty() || raw.equals("und", true) || raw.equals("zxx", true) || raw.equals("mul", true)) return fallback
-        val base = raw.lowercase(Locale.US).replace('_', '-').substringBefore('-')
-        val isoMap = mapOf(
-            "hin" to "Hindi", "hi" to "Hindi",
-            "eng" to "English", "en" to "English",
-            "tam" to "Tamil", "ta" to "Tamil",
-            "tel" to "Telugu", "te" to "Telugu",
-            "kan" to "Kannada", "kn" to "Kannada",
-            "mal" to "Malayalam", "ml" to "Malayalam",
-            "ben" to "Bengali", "bn" to "Bengali",
-            "mar" to "Marathi", "mr" to "Marathi",
-            "guj" to "Gujarati", "gu" to "Gujarati",
-            "pan" to "Punjabi", "pa" to "Punjabi",
-            "urd" to "Urdu", "ur" to "Urdu",
-            "jpn" to "Japanese", "ja" to "Japanese",
-            "kor" to "Korean", "ko" to "Korean",
-            "spa" to "Spanish", "es" to "Spanish",
-            "fra" to "French", "fre" to "French", "fr" to "French",
-            "deu" to "German", "ger" to "German", "de" to "German",
-            "rus" to "Russian", "ru" to "Russian",
-            "ara" to "Arabic", "ar" to "Arabic",
-            "zho" to "Chinese", "chi" to "Chinese", "zh" to "Chinese",
-            "por" to "Portuguese", "pt" to "Portuguese",
-            "ita" to "Italian", "it" to "Italian",
-            "tur" to "Turkish", "tr" to "Turkish",
-            "ind" to "Indonesian", "id" to "Indonesian",
-            "vie" to "Vietnamese", "vi" to "Vietnamese",
-            "tha" to "Thai", "th" to "Thai",
-        )
-        isoMap[base]?.let { return it }
-        return runCatching {
-            val loc = Locale.forLanguageTag(raw)
-            loc.getDisplayLanguage(Locale.ENGLISH).ifBlank { raw.uppercase(Locale.US) }
-        }.getOrDefault(raw.uppercase(Locale.US))
     }
 
     private fun emitTracks(tracks: Tracks) {
@@ -2013,7 +1266,7 @@ class AurexInlinePlatformPlayer(
                     for (i in 0 until grp.length) {
                         val fmt = grp.getTrackFormat(i)
                         var effH = fmt.height
-                        var badge = resBadge(fmt.width, fmt.height)
+                        var badge = AurexPlayerMediaHelpers.resBadge(fmt.width, fmt.height)
                         if (badge.isEmpty()) {
                             val rawLabel = (fmt.label ?: "").lowercase()
                             val m = Regex("(2160|1440|1080|720|540|480|360|240|144)p?").find(rawLabel)
@@ -2033,7 +1286,7 @@ class AurexInlinePlatformPlayer(
                             }
                             if (inferredH >= 144) {
                                 effH = inferredH
-                                badge = resBadge(0, inferredH)
+                                badge = AurexPlayerMediaHelpers.resBadge(0, inferredH)
                             }
                         }
                         val kbps = if (fmt.bitrate > 0) "${fmt.bitrate / 1000} kbps" else ""
@@ -2062,7 +1315,7 @@ class AurexInlinePlatformPlayer(
                     aGroups.add(grp)
                     for (i in 0 until grp.length) {
                         val fmt = grp.getTrackFormat(i)
-                        val base = fmt.label?.takeIf { it.isNotBlank() } ?: langLabel(fmt.language, "Audio ${aList.size + 1}")
+                        val base = fmt.label?.takeIf { it.isNotBlank() } ?: AurexPlayerMediaHelpers.langLabel(fmt.language, "Audio ${aList.size + 1}")
                         val ch = when {
                             fmt.channelCount >= 8 -> " · 7.1"
                             fmt.channelCount >= 6 -> " · 5.1"
@@ -2102,7 +1355,7 @@ class AurexInlinePlatformPlayer(
                     tGroups.add(grp)
                     for (i in 0 until grp.length) {
                         val fmt = grp.getTrackFormat(i)
-                        val base = fmt.label?.takeIf { it.isNotBlank() } ?: langLabel(fmt.language, "CC ${tList.size + 1}")
+                        val base = fmt.label?.takeIf { it.isNotBlank() } ?: AurexPlayerMediaHelpers.langLabel(fmt.language, "CC ${tList.size + 1}")
                         val subTag = when (fmt.sampleMimeType) {
                             MimeTypes.TEXT_SSA -> " · ASS"
                             MimeTypes.APPLICATION_SUBRIP -> " · SRT"
