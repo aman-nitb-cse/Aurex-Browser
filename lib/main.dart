@@ -79,6 +79,7 @@ Future<void> main() async {
     NativeBridge.isStandalonePlayer(),
     NativeBridge.consumeInitialShareDownloadUrl(),
     NativeBridge.consumeInitialWebAppPlay(),
+    AurexPerfTier.instance.probeHcppSupport(),
   ]);
   final isStandalonePlayer = bootParallel[3] == true;
   final initialWebAppPlay = bootParallel[5] as Map<String, dynamic>?;

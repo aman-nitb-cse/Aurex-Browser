@@ -3587,23 +3587,36 @@ class _TabWebViewHostState extends State<TabWebViewHost> {
         },
         onCreatePlatformView: (params) {
           final dir = Directionality.maybeOf(context) ?? TextDirection.ltr;
-          final controller = AurexPerfTier.instance.sdkInt >= 29
-              ? PlatformViewsService.initSurfaceAndroidView(
-                  id: params.id,
-                  viewType: 'com.aurex.browser/webview',
-                  layoutDirection: dir,
-                  creationParams: _creationParams,
-                  creationParamsCodec: const StandardMessageCodec(),
-                  onFocus: () => params.onFocusChanged(true),
-                )
-              : PlatformViewsService.initExpensiveAndroidView(
-                  id: params.id,
-                  viewType: 'com.aurex.browser/webview',
-                  layoutDirection: dir,
-                  creationParams: _creationParams,
-                  creationParamsCodec: const StandardMessageCodec(),
-                  onFocus: () => params.onFocusChanged(true),
-                );
+          final perf = AurexPerfTier.instance;
+          final AndroidViewController controller;
+          if (perf.useHcppForWebView) {
+            controller = PlatformViewsService.initHybridAndroidView(
+              id: params.id,
+              viewType: 'com.aurex.browser/webview',
+              layoutDirection: dir,
+              creationParams: _creationParams,
+              creationParamsCodec: const StandardMessageCodec(),
+              onFocus: () => params.onFocusChanged(true),
+            );
+          } else if (perf.sdkInt >= 29) {
+            controller = PlatformViewsService.initSurfaceAndroidView(
+              id: params.id,
+              viewType: 'com.aurex.browser/webview',
+              layoutDirection: dir,
+              creationParams: _creationParams,
+              creationParamsCodec: const StandardMessageCodec(),
+              onFocus: () => params.onFocusChanged(true),
+            );
+          } else {
+            controller = PlatformViewsService.initExpensiveAndroidView(
+              id: params.id,
+              viewType: 'com.aurex.browser/webview',
+              layoutDirection: dir,
+              creationParams: _creationParams,
+              creationParamsCodec: const StandardMessageCodec(),
+              onFocus: () => params.onFocusChanged(true),
+            );
+          }
           controller
             ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
             ..addOnPlatformViewCreatedListener(_onPlatformViewCreated)
