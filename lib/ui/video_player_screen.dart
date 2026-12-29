@@ -342,7 +342,7 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen>
     await _rotateWithCover(wantLandscape: wantLandscape, reason: 'auto_orientation');
   }
 
-  Future<void> _restoreBrowserOrientation({bool deferOrientation = false}) async {
+  Future<void> _restoreBrowserOrientation() async {
     final wasLandscape = _isLandscapeForced ||
         (mounted && MediaQuery.orientationOf(context) == Orientation.landscape);
     await widget.ctrl.finishFullscreenExit(wasLandscape: wasLandscape);
