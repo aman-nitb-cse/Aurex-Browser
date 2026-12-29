@@ -108,8 +108,11 @@ extension BrowserControllerTools on BrowserController {
     final h = hostOfUrl(tab.url);
     final next = (textZoomForTab(tab) + delta).clamp(60, 200);
     if (h.isNotEmpty) {
-      if (next == defaultTextZoom) siteZoomMap.remove(h);
-      else siteZoomMap[h] = next;
+      if (next == defaultTextZoom) {
+        siteZoomMap.remove(h);
+      } else {
+        siteZoomMap[h] = next;
+      }
     } else {
       defaultTextZoom = next;
     }

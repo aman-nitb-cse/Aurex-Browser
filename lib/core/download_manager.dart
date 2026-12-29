@@ -7,7 +7,6 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'aurex_blob_store.dart';
 import 'aurex_prefs.dart';
 import 'browser_models.dart';
@@ -162,6 +161,10 @@ class AurexDownloadManager extends ChangeNotifier {
     if (!force && now - _lastUiNotifyMs < 400) return;
     _lastUiNotifyMs = now;
     notifyListeners();
+  }
+
+  void _notifyStateChanged() {
+    if (!_disposed) notifyListeners();
   }
 
   // User-configurable 1DM download settings

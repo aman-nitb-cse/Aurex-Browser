@@ -662,7 +662,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
       item.downloadedBytes = item.totalBytes;
     }
     unawaited(_persist());
-    notifyListeners();
+    _notifyStateChanged();
     final notifTarget = item.publicUri.isNotEmpty ? item.publicUri : item.filePath;
     unawaited(NativeBridge.showDownloadCompleteNotif(
       id: item.id,
@@ -683,7 +683,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
         if (hex != null && hex.isNotEmpty) {
           item.sha256 = hex;
           unawaited(_persist());
-          notifyListeners();
+          _notifyStateChanged();
         }
       }();
       if (item.expectedSha256 == null && DownloadTools.isHashableFile(item.fileName)) {
@@ -695,7 +695,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
           if (exp != null && exp.isNotEmpty) {
             item.expectedSha256 = exp;
             unawaited(_persist());
-            notifyListeners();
+            _notifyStateChanged();
           }
         }));
       }
@@ -951,7 +951,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
     }
     if (startedAny) {
       unawaited(_persist());
-      notifyListeners();
+      _notifyStateChanged();
       _syncForegroundNotif(force: true);
     }
     _ensureSchedulerTimer();
@@ -972,7 +972,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
     }
     _ensureSchedulerTimer();
     unawaited(_persist());
-    notifyListeners();
+    _notifyStateChanged();
     _syncForegroundNotif(force: true);
   }
 
@@ -996,7 +996,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
     item.urlExpired = false;
     item.error = null;
     unawaited(_persist(immediate: true));
-    notifyListeners();
+    _notifyStateChanged();
     if (autoResume) resume(item);
   }
 
@@ -1059,7 +1059,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
     }
     _ensureSchedulerTimer();
     unawaited(_persist(immediate: true));
-    notifyListeners();
+    _notifyStateChanged();
     _syncForegroundNotif(force: true);
     _pumpQueue();
   }
@@ -1089,7 +1089,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
       status: DlStatus.running,
     );
     items.insert(0, item);
-    notifyListeners();
+    _notifyStateChanged();
     try {
       if (comma < 0) throw Exception('Malformed data URI');
       final rawPayload = url.substring(comma + 1);
@@ -1105,7 +1105,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
       item.status = DlStatus.failed;
       item.error = e.toString().replaceFirst('Exception: ', '');
       unawaited(_persist());
-      notifyListeners();
+      _notifyStateChanged();
     }
     return item;
   }
@@ -1174,7 +1174,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
       final sink = File(filePath).openWrite();
       _blobSessions[sid] = _BlobSession(item, sink);
       items.insert(0, item);
-      notifyListeners();
+      _notifyStateChanged();
       unawaited(_persist());
       _syncForegroundNotif(force: true);
     } catch (e) {
@@ -1220,7 +1220,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
       session.item.status = DlStatus.failed;
       session.item.error = e.toString();
       unawaited(_persist());
-      notifyListeners();
+      _notifyStateChanged();
       _syncForegroundNotif(force: true);
     });
   }
@@ -1235,7 +1235,7 @@ extension AurexDownloadManagerStreams on AurexDownloadManager {
     session.item.speedBytesPerSec = 0;
     session.item.etaSeconds = -1;
     unawaited(_persist());
-    notifyListeners();
+    _notifyStateChanged();
     _syncForegroundNotif(force: true);
   }
 

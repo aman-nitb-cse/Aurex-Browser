@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -771,17 +770,23 @@ class BrowserController extends ChangeNotifier {
         } else if (act == 'cancel_all') {
           downloads.cancelAllActive();
         } else if (act.startsWith('pause_item:')) {
-          final id = act.substring('pause_item:'.length);
-          final idx = downloads.items.indexWhere((i) => i.id == id);
-          if (idx >= 0) downloads.pause(downloads.items[idx]);
+          final id = int.tryParse(act.substring('pause_item:'.length));
+          if (id != null) {
+            final idx = downloads.items.indexWhere((i) => i.id == id);
+            if (idx >= 0) downloads.pause(downloads.items[idx]);
+          }
         } else if (act.startsWith('resume_item:')) {
-          final id = act.substring('resume_item:'.length);
-          final idx = downloads.items.indexWhere((i) => i.id == id);
-          if (idx >= 0) downloads.resume(downloads.items[idx]);
+          final id = int.tryParse(act.substring('resume_item:'.length));
+          if (id != null) {
+            final idx = downloads.items.indexWhere((i) => i.id == id);
+            if (idx >= 0) downloads.resume(downloads.items[idx]);
+          }
         } else if (act.startsWith('cancel_item:')) {
-          final id = act.substring('cancel_item:'.length);
-          final idx = downloads.items.indexWhere((i) => i.id == id);
-          if (idx >= 0) unawaited(downloads.deleteItem(downloads.items[idx]));
+          final id = int.tryParse(act.substring('cancel_item:'.length));
+          if (id != null) {
+            final idx = downloads.items.indexWhere((i) => i.id == id);
+            if (idx >= 0) unawaited(downloads.deleteItem(downloads.items[idx]));
+          }
         } else if (act == 'network_restored') {
           downloads.onNetworkRestored();
           FaviconEngine.instance.clearFailures();
