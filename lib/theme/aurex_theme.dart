@@ -373,15 +373,23 @@ class AurexRouteTransitionGuard {
   AurexRouteTransitionGuard._();
 
   static final ValueNotifier<bool> active = ValueNotifier<bool>(false);
+  static int _depth = 0;
 
   /// True when Home (root BrowserScreen) currently displays a live WebView
   /// (`AndroidViewSurface`) rather than the Start page.
   static bool homeHasActiveWebView = false;
 
-  static bool get isTransitioning => false;
+  static bool get isTransitioning => _depth > 0;
 
-  static void push() {}
-  static void pop() {}
+  static void push() {
+    _depth++;
+    if (!active.value) active.value = true;
+  }
+
+  static void pop() {
+    if (_depth > 0) _depth--;
+    if (_depth == 0 && active.value) active.value = false;
+  }
 }
 
 /// Pauses DaybreakBackdrop aurora shader ticks and live BackdropFilter passes
@@ -1841,7 +1849,12 @@ class AurexGlassEngine {
   /// Returns `GlassQuality.premium` on capable devices and `GlassQuality.standard`
   /// on `lightGpu` / `reducedMotion` tiers.
   static lgw.GlassQuality qualityFor(BuildContext context, {bool premium = true}) {
-    // Always use single-pass LightweightLiquidGlass (`standard`) on Android:
+    // Drop the per-frame refraction shader on thermal/power-saver/low-RAM tiers
+    // while preserving the frosted glass look (GlassQuality.minimal).
+    if (AurexPerfTier.instance.lightGpu || AurexPerfTier.instance.reducedMotion) {
+      return lgw.GlassQuality.minimal;
+    }
+    // Use single-pass LightweightLiquidGlass (`standard`) on Android:
     // Premium's toImageSync pass cannot capture Android WebView PlatformViews
     // (rendering a solid slab), whereas Standard uses live BackdropFilter blur
     // + Fresnel rim shader over live webpages at 120Hz.
@@ -3129,6 +3142,7 @@ class _GlassSurfaceState extends State<GlassSurface> with TickerProviderStateMix
               shape: AurexGlassEngine.shapeFor(widget.radius),
               settings: lgwSettings,
               isInteractive: _isInteractive,
+              platformViewBackdrop: AurexRouteTransitionGuard.homeHasActiveWebView && !isWindow,
               child: Container(
                 padding: widget.padding,
                 decoration: widget.borderAccent != null
