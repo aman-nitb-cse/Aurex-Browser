@@ -70,6 +70,12 @@ class AurexMotion {
   static const Duration sheetOut = Duration(milliseconds: 200);
   static const Duration routeIn = Duration(milliseconds: 260);
   static const Duration routeOut = Duration(milliseconds: 220);
+  static const Duration playerIn = Duration(milliseconds: 220);
+  static const Duration playerOut = Duration(milliseconds: 180);
+  static const Duration tabsIn = Duration(milliseconds: 300);
+  static const Duration tabsOut = Duration(milliseconds: 260);
+  static const Duration reducedIn = Duration(milliseconds: 110);
+  static const Duration reducedOut = Duration(milliseconds: 90);
 
   static const AnimationStyle sheetStyle = AnimationStyle(
     duration: Duration(milliseconds: 260),
@@ -1157,11 +1163,11 @@ class _AurexPlayerPageRoute<T> extends PageRouteBuilder<T> {
           opaque: true,
           barrierColor: Colors.black,
           transitionDuration: AurexPerfTier.instance.reducedMotion
-              ? const Duration(milliseconds: 110)
-              : const Duration(milliseconds: 220),
+              ? AurexMotion.reducedIn
+              : AurexMotion.playerIn,
           reverseTransitionDuration: AurexPerfTier.instance.reducedMotion
-              ? const Duration(milliseconds: 90)
-              : const Duration(milliseconds: 180),
+              ? AurexMotion.reducedOut
+              : AurexMotion.playerOut,
           pageBuilder: (_, __, ___) => page,
           transitionsBuilder: (ctx, anim, _, child) {
             if (MediaQuery.disableAnimationsOf(ctx) || AurexPerfTier.instance.reducedMotion) {
@@ -1362,11 +1368,11 @@ class _AurexTabsZoomRoute<T> extends PageRouteBuilder<T> {
           opaque: false,
           barrierColor: Colors.transparent,
           transitionDuration: AurexPerfTier.instance.reducedMotion
-              ? const Duration(milliseconds: 120)
-              : const Duration(milliseconds: 320),
+              ? AurexMotion.reducedIn
+              : AurexMotion.tabsIn,
           reverseTransitionDuration: AurexPerfTier.instance.reducedMotion
-              ? const Duration(milliseconds: 100)
-              : const Duration(milliseconds: 290),
+              ? AurexMotion.reducedOut
+              : AurexMotion.tabsOut,
           pageBuilder: (_, __, ___) => page,
         );
 
